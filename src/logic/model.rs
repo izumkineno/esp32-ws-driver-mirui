@@ -151,6 +151,8 @@ pub struct MonitorModel {
     pub mp3_rate: u32,
     #[observe]
     pub mp3_frames: u32,
+    #[observe]
+    pub mp3_total_s: u32,
     /// Last absolute finger y of the SD-list drag (surface px);
     /// set by `begin_sd_drag`, consumed by `sd_drag_to`. Also
     /// reused as the text-page swipe baseline (DragStart/DragEnd).
@@ -196,6 +198,7 @@ impl MonitorModel {
             mp3_pos_s: 0,
             mp3_rate: 0,
             mp3_frames: 0,
+            mp3_total_s: 0,
             sd_drag_last_y: 0,
         }
     }
@@ -311,6 +314,10 @@ impl MonitorModel {
 
     pub fn set_mp3_frames(&mut self, v: u32) {
         self.mp3_frames = v;
+    }
+
+    pub fn set_mp3_total_s(&mut self, v: u32) {
+        self.mp3_total_s = v;
     }
 
     /// Finger landed: cancel any running fling and take the
@@ -488,6 +495,7 @@ impl MonitorHandle {
     pub fn set_mp3_pos_s(&self, v: u32) { self.model.set_mp3_pos_s(v); }
     pub fn set_mp3_rate(&self, v: u32) { self.model.set_mp3_rate(v); }
     pub fn set_mp3_frames(&self, v: u32) { self.model.set_mp3_frames(v); }
+    pub fn set_mp3_total_s(&self, v: u32) { self.model.set_mp3_total_s(v); }
     pub fn begin_sd_drag(&self, y: i32) { self.model.begin_sd_drag(y); }
     pub fn sd_drag_to(&self, y: i32) { self.model.sd_drag_to(y); }
     pub fn sd_scroll(&self) -> i32 { self.model.sd_scroll() }
@@ -498,4 +506,5 @@ impl MonitorHandle {
     pub fn mp3_pos_s(&self) -> u32 { self.model.mp3_pos_s() }
     pub fn mp3_rate(&self) -> u32 { self.model.mp3_rate() }
     pub fn mp3_frames(&self) -> u32 { self.model.mp3_frames() }
+    pub fn mp3_total_s(&self) -> u32 { self.model.mp3_total_s() }
 }

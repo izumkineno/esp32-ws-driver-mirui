@@ -42,6 +42,11 @@ const INPUT_WIN: usize = 16384;
 const PCM_MAX: usize = nanomp3_core::MAX_SAMPLES_PER_FRAME;
 /// Per-tick budgets: one sector fill, two frames.
 const MAX_FRAMES_PER_TICK: u32 = 2;
+/// Decode only with at least this much buffered (or at EOF):
+/// minimp3 skips a frame cut off at the window end as junk, so
+/// decoding right after a single 512 B fill would eat every
+/// frame boundary. 4 KiB guarantees a whole frame plus margin.
+const MIN_DECODE_BUFFER: usize = 4096;
 /// `[MP3]` stats line period while playing.
 const LOG_PERIOD_US: u64 = 2_000_000;
 
@@ -55,6 +60,7 @@ struct Mp3Player {
     file: Option<FileRef>,
     state: u8,
     frames: u32,
+    total_s: u32,
     /// Per-channel samples produced so far.
     samples_total: u64,
     rate: u32,
@@ -64,7 +70,7 @@ struct Mp3Player {
     fed_bytes: u64,
     eof: bool,
     last_log_us: u64,
-    last_synced: (u8, u32, u32, u32),
+    last_synced: (u8, u32, u32, u32, u32),
 }
 
 const EMPTY_PLAYER: Mp3Player = Mp3Player {
@@ -77,6 +83,7 @@ const EMPTY_PLAYER: Mp3Player = Mp3Player {
     file: None,
     state: ST_IDLE,
     frames: 0,
+    total_s: 0,
     samples_total: 0,
     rate: 0,
     rms_acc: 0,
@@ -85,7 +92,7 @@ const EMPTY_PLAYER: Mp3Player = Mp3Player {
     fed_bytes: 0,
     eof: false,
     last_log_us: 0,
-    last_synced: (ST_IDLE, 0, 0, 0),
+    last_synced: (ST_IDLE, 0, 0, 0, 0),
 };
 
 /// CPU0 single-threaded player (mirrors the `ui::home` texture
@@ -154,6 +161,7 @@ fn reset_stats(p: &mut Mp3Player) {
     p.input_len = 0;
     p.input_pos = 0;
     p.frames = 0;
+    p.total_s = 0;
     p.samples_total = 0;
     p.rate = 0;
     p.rms_acc = 0;
@@ -166,6 +174,68 @@ fn reset_stats(p: &mut Mp3Player) {
     }
 }
 
+/// Total duration from the first frame's Xing/Info header (exact
+/// frame count), when present. `win` starts at or before the
+/// first frame (ID3 junk before the sync is skipped by the scan).
+fn xing_total_s(win: &[u8]) -> Option<u32> {
+    let mut i = 0usize;
+    while i + 4 <= win.len() {
+        if win[i] == 0xFF && win[i + 1] & 0xE0 == 0xE0 {
+            let h = &win[i..i + 4];
+            let ver = (h[1] >> 3) & 3; // 3=MPEG1 2=MPEG2 0=MPEG2.5 (1=reserved)
+            let layer_bits = (h[1] >> 1) & 3; // 3=L1 2=L2 1=L3 (0=reserved)
+            let sr_idx = (h[2] >> 2) & 3;
+            if ver == 1 || layer_bits == 0 || sr_idx == 3 {
+                i += 1;
+                continue;
+            }
+            let rate: u32 = match (ver, sr_idx) {
+                (3, 0) => 44100,
+                (3, 1) => 48000,
+                (3, 2) => 32000,
+                (2, 0) => 22050,
+                (2, 1) => 24000,
+                (2, 2) => 16000,
+                (_, 0) => 11025,
+                (_, 1) => 12000,
+                _ => 8000,
+            };
+            let spf: u64 = match layer_bits {
+                3 => 384,
+                2 => 1152,
+                _ => {
+                    if ver == 3 {
+                        1152
+                    } else {
+                        576
+                    }
+                }
+            };
+            let mono = (h[3] >> 6) == 3;
+            let side = if ver == 3 {
+                if mono { 17 } else { 32 }
+            } else if mono {
+                9
+            } else {
+                17
+            };
+            let x = i + 4 + side;
+            if x + 12 <= win.len() && (&win[x..x + 4] == b"Xing" || &win[x..x + 4] == b"Info") {
+                let flags = u32::from_be_bytes(win[x + 4..x + 8].try_into().ok()?);
+                if flags & 1 != 0 {
+                    let frames = u32::from_be_bytes(win[x + 8..x + 12].try_into().ok()?);
+                    if frames > 0 {
+                        return Some(u32::try_from(frames as u64 * spf / rate as u64).unwrap_or(u32::MAX));
+                    }
+                }
+            }
+            return None; // first frame carries no Xing header
+        }
+        i += 1;
+    }
+    None
+}
+
 fn pos_s(p: &Mp3Player) -> u32 {
     if p.rate == 0 {
         return 0;
@@ -175,7 +245,7 @@ fn pos_s(p: &Mp3Player) -> u32 {
 
 /// Publish only the fields that changed since the last sync.
 fn sync(p: &mut Mp3Player, handle: &MonitorHandle) {
-    let cur = (p.state, pos_s(p), p.rate, p.frames);
+    let cur = (p.state, pos_s(p), p.rate, p.frames, p.total_s);
     let prev = p.last_synced;
     if cur == prev {
         return;
@@ -191,6 +261,9 @@ fn sync(p: &mut Mp3Player, handle: &MonitorHandle) {
     }
     if cur.3 != prev.3 {
         handle.set_mp3_frames(cur.3);
+    }
+    if cur.4 != prev.4 {
+        handle.set_mp3_total_s(cur.4);
     }
     p.last_synced = cur;
 }
@@ -332,10 +405,7 @@ pub fn tick(browser: &mut SdBrowser, handle: &MonitorHandle) {
     let mut filled = false;
     let mut decoded: u32 = 0;
     while decoded < MAX_FRAMES_PER_TICK {
-        if p.input_pos >= p.input_len {
-            if p.eof {
-                break;
-            }
+        if p.input_len - p.input_pos < MIN_DECODE_BUFFER && !p.eof {
             if filled {
                 break;
             }
@@ -349,10 +419,18 @@ pub fn tick(browser: &mut SdBrowser, handle: &MonitorHandle) {
                     return;
                 }
             }
-            if p.input_pos >= p.input_len {
+            if p.input_len - p.input_pos < MIN_DECODE_BUFFER && !p.eof {
                 break;
             }
-            continue;
+        }
+        if p.total_s == 0 && p.frames == 0 {
+            let t = p
+                .input_win
+                .as_deref()
+                .and_then(|w| xing_total_s(&w[p.input_pos..p.input_len]));
+            if let Some(t) = t {
+                p.total_s = t;
+            }
         }
         let decoder = p.decoder.as_deref_mut().expect("ensure_alloc above");
         let win = p.input_win.as_deref().expect("ensure_alloc above");
@@ -376,6 +454,15 @@ pub fn tick(browser: &mut SdBrowser, handle: &MonitorHandle) {
                 p.samples_total = p.samples_total.saturating_add(info.samples_produced as u64);
                 if p.rate == 0 {
                     p.rate = info.sample_rate;
+                }
+                if p.total_s == 0 && info.bitrate > 0 {
+                    // Fallback estimate (no Xing header): file size
+                    // at the first frame's bitrate. Exact for CBR,
+                    // a few percent off for VBR (ID3 bytes included).
+                    if let Some(f) = p.file.as_ref() {
+                        let est = (f.size * 8) / (info.bitrate as u64 * 1000);
+                        p.total_s = u32::try_from(est).unwrap_or(u32::MAX);
+                    }
                 }
                 for &s in &pcm[..out_len.min(PCM_MAX)] {
                     let v = s as i64;
@@ -453,9 +540,10 @@ pub fn tick(browser: &mut SdBrowser, handle: &MonitorHandle) {
                 0
             };
             esp_println::println!(
-                "[MP3] frames={} pos={}s rate={} rms={} peak={} fed={}B",
+                "[MP3] frames={} pos={}s total={}s rate={} rms={} peak={} fed={}B",
                 p.frames,
                 pos_s(p),
+                p.total_s,
                 p.rate,
                 rms,
                 p.peak,

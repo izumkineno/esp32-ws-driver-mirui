@@ -1122,6 +1122,8 @@ struct HomeMp3 {
     pub mp3_rate: Fixed,
     #[property]
     pub mp3_frames: Fixed,
+    #[property]
+    pub mp3_total_s: Fixed,
 }
 
 #[view(component = HomeMp3, name = "HomeMp3", priority = 60)]
@@ -1210,6 +1212,7 @@ pub(crate) fn home_mp3_render(
     let pos_s = mp3.mp3_pos_s.to_int().max(0) as u32;
     let rate = mp3.mp3_rate.to_int().max(0) as u32;
     let frames = mp3.mp3_frames.to_int().max(0) as u32;
+    let total_s = mp3.mp3_total_s.to_int().max(0) as u32;
 
     let state_label: &[u8] = match mp3_state {
         1 => b"PLAYING",
@@ -1227,6 +1230,14 @@ pub(crate) fn home_mp3_render(
     let sec = pos_s % 60;
     t.push_byte(b'0' + (sec / 10) as u8);
     t.push_byte(b'0' + (sec % 10) as u8);
+    if total_s > 0 {
+        t.push_byte(b'/');
+        t.push_u32(total_s / 60);
+        t.push_byte(b':');
+        let tsec = total_s % 60;
+        t.push_byte(b'0' + (tsec / 10) as u8);
+        t.push_byte(b'0' + (tsec % 10) as u8);
+    }
     let tb = t.as_bytes();
     stamp!(cx - text_w(tb, 2) / 2, 106, tb, 2, text_c);
 
@@ -1418,7 +1429,8 @@ pub(crate) fn build_home(model: model!(MonitorModel)) {
                     mp3_state: ${ if model.page() == PAGE_MP3 { Fixed::from_int(i32::from(model.mp3_state())) } else { Fixed::ZERO } },
                     mp3_pos_s: ${ if model.page() == PAGE_MP3 { Fixed::from_int(model.mp3_pos_s() as i32) } else { Fixed::ZERO } },
                     mp3_rate: ${ if model.page() == PAGE_MP3 { Fixed::from_int(model.mp3_rate() as i32) } else { Fixed::ZERO } },
-                    mp3_frames: ${ if model.page() == PAGE_MP3 { Fixed::from_int(model.mp3_frames() as i32) } else { Fixed::ZERO } }
+                    mp3_frames: ${ if model.page() == PAGE_MP3 { Fixed::from_int(model.mp3_frames() as i32) } else { Fixed::ZERO } },
+                    mp3_total_s: ${ if model.page() == PAGE_MP3 { Fixed::from_int(model.mp3_total_s() as i32) } else { Fixed::ZERO } }
                 ) on Tap {
                     if model.page() == PAGE_MP3 {
                         let y_local = event.y.to_int() - TAP_TOP_INSET;

@@ -259,18 +259,18 @@ impl SdProbe {
     }
 
     /// `sdmmc_host_set_card_clk(slot=1, 400 kHz)` port: disable card
-    /// clock, program dividers (host 10 x card 20 -> 400 kHz from the
+    /// clock, program dividers (host 10 x card 40 -> 400 kHz from the
     /// 160 MHz PLL), re-enable with low-power gating, response
     /// timeout 255.
     fn set_card_clock_400khz(&self, delay: &mut Delay) {
         clear_bits(SDMMC_BASE, REG_CLKENA, 1 << SLOT);
         self.clock_update(delay);
 
-        // Card divider stage: clksrc.card1 = 1, clkdiv.div1 = 20.
+        // Card divider stage: clksrc.card1 = 1, clkdiv.div1 = 40 (host 10 x card 40 = 400 kHz from 160 MHz init clock; 20 gave 800 kHz, above spec, which a hot-inserted card in a bad state may not answer).
         let clksrc = rd(SDMMC_BASE, REG_CLKSRC);
         wr(SDMMC_BASE, REG_CLKSRC, (clksrc & !(0x3 << 2)) | (1 << 2));
         let clkdiv = rd(SDMMC_BASE, REG_CLKDIV);
-        wr(SDMMC_BASE, REG_CLKDIV, (clkdiv & !(0xff << 8)) | (20 << 8));
+        wr(SDMMC_BASE, REG_CLKDIV, (clkdiv & !(0xff << 8)) | (40 << 8));
 
         self.set_host_clock_div(delay, 10);
         self.clock_update(delay);
@@ -499,25 +499,36 @@ impl SdProbe {
         // CMD0 (GO_IDLE_STATE): no response; peripheral sends the
         // 80-clock init sequence first (send_init). IDF then waits
         // SDMMC_GO_IDLE_DELAY_MS (20 ms).
-        self.send_cmd(&mut delay, 0, 0, CmdResp::None).map_err(|_| SdFail::Cmd0Timeout)?;
-        delay.delay_micros(20_000);
-
-        // CMD8 (SEND_IF_COND): v2 cards echo 0x1AA. A v1 card answers
-        // with the error/illegal bits set instead; those proceed
-        // down the SDSC path (no HCS in ACMD41).
-        let resp = match self.send_cmd(&mut delay, 8, 0x1AA, CmdResp::ShortCrc) {
-            Ok(r) => r,
-            Err(e) => {
-                esp_println::println!(
-                    "[SD] CMD8 fail {:?} RINTSTS={:#010x} STATUS={:#010x} RESP0={:#010x}",
-                    e,
-                    rd(SDMMC_BASE, REG_RINTSTS),
-                    rd(SDMMC_BASE, REG_STATUS),
-                    rd(SDMMC_BASE, REG_RESP0)
-                );
-                return Err(e);
+        // CMD0 + CMD8, retried as a pair: a card that powered up
+        // mid-probe (hot insertion) or missed the first 80-clock
+        // sequence may ignore the first CMD8; re-issuing CMD0
+        // (with its hardware 80-clock init) recovers it.
+        let mut resp = [0u32; 4];
+        let mut ok8 = false;
+        for _ in 0..3 {
+            self.send_cmd(&mut delay, 0, 0, CmdResp::None).map_err(|_| SdFail::Cmd0Timeout)?;
+            delay.delay_micros(20_000);
+            match self.send_cmd(&mut delay, 8, 0x1AA, CmdResp::ShortCrc) {
+                Ok(r) => {
+                    resp = r;
+                    ok8 = true;
+                    break;
+                }
+                Err(e) => {
+                    esp_println::println!(
+                        "[SD] CMD8 fail {:?} RINTSTS={:#010x} STATUS={:#010x} RESP0={:#010x}",
+                        e,
+                        rd(SDMMC_BASE, REG_RINTSTS),
+                        rd(SDMMC_BASE, REG_STATUS),
+                        rd(SDMMC_BASE, REG_RESP0)
+                    );
+                    delay.delay_micros(50_000);
+                }
             }
-        };
+        }
+        if !ok8 {
+            return Err(SdFail::Cmd8Timeout);
+        }
         let r7 = resp[0];
         let hcs = if r7 & 0x8000_0040 != 0 {
             false // error or illegal-command: v1 card
