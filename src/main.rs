@@ -36,10 +36,10 @@ use crate::logic::model::MonitorSnapshot;
 /// rate halves that duty; fling physics measures real dt, so feel
 /// stays timed correctly. Frames that overrun the budget sleep 0 —
 /// no pacing debt is carried into the next frame.
-/// Frame pacing budget (40 Hz): bounds drag sample quantization and
-/// touch-to-photon latency while presenting. Scroll busy is ~21 ms,
-/// so periods below ~25 ms become busy-bound (cpu0 saturates).
-const FRAME_BUDGET_US: u64 = 25_000;
+/// Frame pacing budget (30 Hz). 25 ms was measured saturating
+/// scroll cpu0 at 98% (busy + flush-wait feedback eats the slack:
+/// flush stretches 8->11 ms), while 33 ms leaves headroom (~66%).
+const FRAME_BUDGET_US: u64 = 33_333;
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
