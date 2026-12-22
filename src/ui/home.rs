@@ -63,7 +63,7 @@ fn isqrt_u32(n: u32) -> u32 {
     let mut y = (x + 1) / 2;
     while y < x {
         x = y;
-        y = (x + n / x) / 2;
+        y = (x + n / x.max(1)) / 2;
     }
     x
 }
@@ -756,7 +756,7 @@ pub(crate) fn home_monitor_render(
                             v.push_u32(sd_total as u32);
                             v.push_str("MiB");
                         }
-                        bar_num = (sd_total - free) * 100 / sd_total.max(1);
+                        bar_num = ((sd_total - free) * 100) / (sd_total | 1);
                         bar_den = 100;
                     } else if sd_total >= 1024 {
                         // GiB with one decimal: 30436 MiB -> "29.7 GB".
@@ -812,7 +812,7 @@ pub(crate) fn home_monitor_render(
             fill_rect!(bx, y + 18, bw, 6, track, 0);
             if draw_fill {
                 let bn = bar_num.clamp(0, bar_den.max(1));
-                let fw = (bn * bw) / bar_den.max(1);
+                let fw = (bn * bw).checked_div(bar_den.max(1)).unwrap_or(0);
                 fill_rect!(bx, y + 18, fw, 6, fill, 0);
             }
         }
