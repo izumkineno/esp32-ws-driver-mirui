@@ -573,7 +573,11 @@ unsafe impl Send for DisplayTransfer {}
 /// commands, stays on CPU0 in [`init`]). Call exactly once, after
 /// `esp_hal::init`. The returned handle is the only way CPU0 talks
 /// to the panel afterwards.
-pub fn start_flush_core(cpu_ctrl: CPU_CTRL<'static>, display: St77916Display) -> FlushHandle {
+pub fn start_flush_core(
+    cpu_ctrl: CPU_CTRL<'static>,
+    display: St77916Display,
+    sampler: crate::drivers::touch::TouchSampler<'static>,
+) -> FlushHandle {
     // SAFETY: called once before any other access; the queue and
     // stack statics are single-instance by design (a second call
     // fails in `start_app_core` with `CoreAlreadyRunning`).
@@ -583,7 +587,7 @@ pub fn start_flush_core(cpu_ctrl: CPU_CTRL<'static>, display: St77916Display) ->
     let mut cpu_control = CpuControl::new(cpu_ctrl);
     let guard = cpu_control
         .start_app_core(stack, move || {
-            flush_worker(queue, transfer.0);
+            flush_worker(queue, transfer.0, sampler);
         })
         .expect("DISPLAY: failed to start CPU1 flush core");
     // The worker runs for the lifetime of the firmware; forgetting
@@ -596,10 +600,27 @@ pub fn start_flush_core(cpu_ctrl: CPU_CTRL<'static>, display: St77916Display) ->
 /// CPU1 worker: spin-wait for jobs, flush them one by one. Never
 /// returns. No logging, no embassy/rtos APIs — atomics and
 /// `Instant::now()` only (see the systimer note above).
-fn flush_worker(queue: &'static FlushQueue, mut display: St77916Display) -> ! {
+fn flush_worker(
+    queue: &'static FlushQueue,
+    mut display: St77916Display,
+    mut sampler: crate::drivers::touch::TouchSampler<'static>,
+) -> ! {
+    let tq = crate::drivers::touch::touch_queue();
+    let mut last_sample_us = Instant::now().duration_since_epoch().as_micros();
     loop {
-        while !queue.pending.load(Ordering::Acquire) {
+        if !queue.pending.load(Ordering::Acquire) {
+            // Idle between flush jobs: sample touch on CPU1 (~1 ms
+            // cadence) so edge-detection latency no longer depends
+            // on CPU0's step rate. During a job (~8 ms SPI writes)
+            // sampling pauses; CST816S holds the contact level, so
+            // edges land on the next tick instead of being lost.
+            let now_us = Instant::now().duration_since_epoch().as_micros();
+            if now_us.saturating_sub(last_sample_us) >= 1_000 {
+                sampler.sample(tq);
+                last_sample_us = now_us;
+            }
             core::hint::spin_loop();
+            continue;
         }
         queue.pending.store(false, Ordering::Relaxed);
         // Copy the job out first; the producer cannot overwrite the

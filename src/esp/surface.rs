@@ -70,8 +70,8 @@ use mirui::{
         RenderError,
     },
     surface::{
-        BackbufferPersistence, DisplayInfo, FramebufferAccess, InputEvent, RedrawStrategy,
-        SafeAreaInsets, Surface,
+        BackbufferPersistence, DisplayInfo, FramebufferAccess, InputEvent, PointerButton,
+        PointerKind, RedrawStrategy, SafeAreaInsets, Surface,
     },
     types::{Fixed, PhysicalRect},
 };
@@ -79,7 +79,7 @@ use mirui::{
 use crate::drivers::{
     backlight::Backlight,
     display::{self, FlushHandle},
-    touch::{map_touch_sample, Cst816Touch},
+    touch::{touch_queue, TouchEdge},
 };
 
 const PHYS_W: u16 = display::LCD_WIDTH as u16;
@@ -190,7 +190,6 @@ pub struct BoardSurface {
     /// usize`, taken once in `new`) handed to `FlushHandle::submit`
     /// without re-borrowing `buffer` at submit time.
     fb_ptr: usize,
-    touch: Cst816Touch<'static>,
     backlight: Backlight<'static>,
     buffer: &'static mut AlignedFb,
     /// S3 shadow: PSRAM copy of the last successfully flushed
@@ -214,15 +213,6 @@ pub struct BoardSurface {
     /// A mid-frame ack (queue-full / `end_flush` wait) failed; the
     /// error is re-reported as `Err` by the next `begin_flush`.
     deferred_err: bool,
-    pending_events: [Option<InputEvent>; 8],
-    event_head: usize,
-    event_len: usize,
-    was_touching: bool,
-    drain_exhausted: bool,
-    /// Last contact coordinates, reused for the PointerUp event coords
-    /// (a no-touch `read()` carries no coordinates).
-    last_x: u16,
-    last_y: u16,
     /// `board_uptime` micros of the last `FLUSH_MS` log line (1 s throttle).
     last_flush_log_us: u64,
 }
@@ -237,11 +227,7 @@ impl BoardSurface {
     /// Heap totals must have been captured before this call (board.rs
     /// does, pre-allocation) so the drop-band assert below measures
     /// exactly this allocation.
-    pub fn new(
-        handle: FlushHandle,
-        touch: Cst816Touch<'static>,
-        backlight: Backlight<'static>,
-    ) -> Self {
+    pub fn new(handle: FlushHandle, backlight: Backlight<'static>) -> Self {
         let external_before =
             esp_alloc::HEAP.free_caps(esp_alloc::MemoryCapability::External.into());
         let fb = alloc_framebuffer();
@@ -294,7 +280,6 @@ impl BoardSurface {
         Self {
             handle,
             fb_ptr,
-            touch,
             backlight,
             buffer: fb,
             shadow,
@@ -305,46 +290,10 @@ impl BoardSurface {
             submitted_len: 0,
             in_flight: false,
             deferred_err: false,
-            pending_events: [const { None }; 8],
-            event_head: 0,
-            event_len: 0,
-            was_touching: false,
-            drain_exhausted: false,
-            last_x: 0,
-            last_y: 0,
             last_flush_log_us: 0,
         }
     }
 
-    /// Queues one input event (ring drops when full; by construction at
-    /// most one event is queued per drain, so the ring never fills).
-    /// Pattern from mirui porting.md `push_input`.
-    fn push_input(&mut self, event: InputEvent) {
-        // Ring-full is unreachable by construction (at most one event
-        // queued per drain; see `poll_event`), so a full ring in debug
-        // builds is a programming error worth surfacing; release builds
-        // keep the documented drop rather than overwriting queued input.
-        debug_assert!(
-            self.event_len < self.pending_events.len(),
-            "SURFACE: push_input ring full (unreachable by construction)"
-        );
-        if self.event_len < self.pending_events.len() {
-            let slot = (self.event_head + self.event_len) % self.pending_events.len();
-            self.pending_events[slot] = Some(event);
-            self.event_len += 1;
-        }
-    }
-
-    /// Pops the oldest queued event, if any (no hardware access).
-    fn pop_input(&mut self) -> Option<InputEvent> {
-        if self.event_len == 0 {
-            return None;
-        }
-        let event = self.pending_events[self.event_head].take();
-        self.event_head = (self.event_head + 1) % self.pending_events.len();
-        self.event_len -= 1;
-        event
-    }
 
     /// Clears the validity bits of every scan block intersecting
     /// `rect`, word-wise (a rect row spans at most
@@ -563,78 +512,38 @@ impl Surface for BoardSurface {
         // which returns Err so mirui retries the frame.
     }
 
-    /// Reset-on-`None` read-once-per-drain machine (plan Step 3 / §9;
-    /// the host drains `poll_event` to `None` in a loop and the trait
-    /// has no drain-begin hook, so the `None` return is the only
-    /// drain-boundary signal):
-    /// (a) ring non-empty -> pop, return one event (no HW access);
-    /// (b) ring empty + `drain_exhausted == false` -> set it true,
-    ///     exactly one CST816 I2C read + edge-detect, queue the event
-    ///     (if any) and return the first queued event — or, if the read
-    ///     queued nothing (idle no-touch, or I2C `Err`), clear the flag
-    ///     (clear-on-no-event) and return `None`. On `Err` the flag was
-    ///     still set true for the attempt, `was_touching` is held
-    ///     unchanged (no false PointerUp / spurious brightness cycle),
-    ///     and nothing is queued, then clear-on-no-event applies.
-    /// (b) reads hardware on every drain, no decimation: idle steps
-    /// run at ~10 ms, so skipping reads would miss short taps whose
-    /// down-edge falls between polls (one 6-byte read ~0.2 ms).
-    /// (c) ring empty + `drain_exhausted == true` -> clear, return
-    ///     `None` (host stops draining this step).
-    /// The flag is cleared ONLY on a `None`-returning call ((b) no-event
-    /// or (c)), so the next drain's first call reads hardware again:
-    /// <= 1 HW read per drain, always terminates in `None`, one idle
-    /// sample per idle drain.
+    /// Pops one edge from the CPU1 touch queue (the sampler on
+    /// CPU1 polls the CST816S ~every 1 ms and edge-detects there);
+    /// `None` when empty, which ends the host's drain for this
+    /// step. Edges queued mid-drain are picked up by the same drain
+    /// or the next step. Coordinates are identity-mapped (panel
+    /// MADCTL 0x00), matching the former `map_touch_sample`.
     fn poll_event(&mut self) -> Option<InputEvent> {
-        // (a) Ring non-empty: pop without touching hardware.
-        if self.event_len > 0 {
-            return self.pop_input();
-        }
-
-        // (c) Ring empty and exhausted: end this drain.
-        if self.drain_exhausted {
-            self.drain_exhausted = false;
-            return None;
-        }
-
-        // (b) Exactly one hardware read for this drain.
-        self.drain_exhausted = true;
-        match self.touch.read() {
-            Ok(sample) => {
-                let (touching, x, y) = match sample {
-                    Some(point) => {
-                        self.last_x = point.x;
-                        self.last_y = point.y;
-                        (true, point.x, point.y)
-                    }
-                    None => (false, self.last_x, self.last_y),
-                };
-                match map_touch_sample(touching, self.was_touching, i32::from(x), i32::from(y)) {
-                    Some(event) => {
-                        self.push_input(event);
-                        self.was_touching = touching;
-                        // Backlight-cycle side effect removed in this
-                        // firmware: taps navigate pages instead.
-                        self.pop_input()
-                    }
-                    None => {
-                        self.was_touching = touching;
-                        self.drain_exhausted = false;
-                        None
-                    }
-                }
-            }
-            Err(e) => {
-                // Hold `was_touching`, queue nothing; clear-on-no-event.
-                esp_println::println!(
-                    "[WARN][{}] TOUCH: read failed: {:?} (was_touching held)",
-                    module_path!(),
-                    e
-                );
-                self.drain_exhausted = false;
-                None
-            }
-        }
+        let ev = touch_queue().pop()?;
+        let x = Fixed::from_int(ev.x);
+        let y = Fixed::from_int(ev.y);
+        Some(match ev.edge {
+            TouchEdge::Down => InputEvent::PointerDown {
+                kind: PointerKind::Touch,
+                id: 0,
+                button: PointerButton::Primary,
+                x,
+                y,
+            },
+            TouchEdge::Move => InputEvent::PointerMove {
+                kind: PointerKind::Touch,
+                id: 0,
+                x,
+                y,
+            },
+            TouchEdge::Up => InputEvent::PointerUp {
+                kind: PointerKind::Touch,
+                id: 0,
+                button: PointerButton::Primary,
+                x,
+                y,
+            },
+        })
     }
 
     fn persistence(&self) -> BackbufferPersistence {

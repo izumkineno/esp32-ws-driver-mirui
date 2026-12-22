@@ -1,4 +1,4 @@
-//! CST816S single-point capacitive touch driver + mirui input mapping.
+//! CST816S single-point capacitive touch driver + CPU1 sampler.
 //!
 //! Hardware dependencies: CST816S controller at I2C address 0x15 on the
 //! shared I2C0 bus (pins + reset pulse sequenced in `board.rs`); TP_INT
@@ -7,19 +7,19 @@
 //! Construct only AFTER the EXIO_PIN1 touch-reset pulse (board.rs).
 //!
 //! Porting notes (migration): the wire protocol below is controller-
-//! specific; [`map_touch_sample`] is the mirui-facing edge-detect mapping
-//! and is the only mirui-coupled item in this module. Moving to another
-//! touch controller means replacing `read()`'s register parsing and
-//! keeping `map_touch_sample`'s semantics.
+//! specific; [`TouchSampler`] is the cross-core edge-detect layer
+//! (samples on CPU1, edges queued in [`TouchQueue`] for CPU0).
+//! Moving to another touch controller means replacing `read()`'s
+//! register parsing and keeping `TouchSampler`'s semantics.
 
 use esp_hal::{
     gpio::{Input, InputConfig, InputPin, Pull},
     i2c::master::{Error as I2cError, I2c},
     Blocking,
 };
-use mirui::{
-    surface::{InputEvent, PointerButton, PointerKind},
-    types::Fixed,
+use core::{
+    cell::UnsafeCell,
+    sync::atomic::{AtomicU16, Ordering},
 };
 
 pub const CST816S_ADDRESS: u8 = 0x15;
@@ -105,50 +105,169 @@ impl<'d> Cst816Touch<'d> {
     }
 
     /// TP_INT asserted level (low with touch data / finger down).
-    /// Kept for a future INT-driven sampler; the surface currently
-    /// polls the controller on every drain (see surface.rs).
+    /// Kept for a future INT-gated sampler; `TouchSampler`
+    /// currently polls registers unconditionally (~1 ms on CPU1).
     #[allow(dead_code)]
     pub fn interrupt_asserted(&self) -> bool {
         self.interrupt.is_low()
     }
+
 }
 
-/// Edge-detects one touch sample into a mirui pointer event, with
-/// `was_touching` = previous sample's touching state (owned by the
-/// surface). Semantics verbatim from mirui docs
-/// (`E:/Code/ESP32/mirui/docs/zh/porting.md:394-418`,
-/// `map_touch_sample`):
-/// `(false,true)` -> PointerDown, `(true,true)` -> PointerMove,
-/// `(true,false)` -> PointerUp, `(false,false)` -> `None`.
-///
-/// Coordinates are identity-mapped (`Fixed::from_int`): panel MADCTL is
-/// 0x00 (plan §4.6d), so raw CST816S pixels are already logical pixels at
-/// scale `Fixed::ONE`. For a release sample the caller passes the last
-/// known contact coordinates (a `read() -> Ok(None)` carries none).
-pub fn map_touch_sample(touching: bool, was_touching: bool, x: i32, y: i32) -> Option<InputEvent> {
-    let x = Fixed::from_int(x);
-    let y = Fixed::from_int(y);
-    match (was_touching, touching) {
-        (false, true) => Some(InputEvent::PointerDown {
-            kind: PointerKind::Touch,
-            id: 0,
-            button: PointerButton::Primary,
-            x,
-            y,
-        }),
-        (true, true) => Some(InputEvent::PointerMove {
-            kind: PointerKind::Touch,
-            id: 0,
-            x,
-            y,
-        }),
-        (true, false) => Some(InputEvent::PointerUp {
-            kind: PointerKind::Touch,
-            id: 0,
-            button: PointerButton::Primary,
-            x,
-            y,
-        }),
-        (false, false) => None,
+/// One edge-detected touch transition, produced on CPU1 by
+/// [`TouchSampler`] and consumed on CPU0 by the surface's
+/// `poll_event` (which maps edges onto mirui `InputEvent`s).
+/// Coordinates are panel pixels; `Up` carries the last contact point.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TouchEdge {
+    Down,
+    Move,
+    Up,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TouchEvent {
+    pub edge: TouchEdge,
+    pub x: i32,
+    pub y: i32,
+}
+
+/// Ring capacity in edges. CPU0 drains at step rate (<= 25 ms);
+/// the sampler emits at most one edge per ~1 ms tick and only on
+/// coordinate change, so 32 leaves comfortable headroom.
+pub const TOUCH_QUEUE_CAP: usize = 32;
+
+/// SPSC ring (CPU1 producer, CPU0 consumer) of touch edges.
+/// Monotonic u16 head/tail counters (wrapping); occupancy is their
+/// wrapping difference, slot index is counter % capacity. A full
+/// ring drops the newest event: a dropped edge self-heals (the
+/// sampler's `was_touching` still tracks the finger; an unpaired
+/// Up is ignored by the recognizer, and the next Down re-syncs).
+pub struct TouchQueue {
+    buf: UnsafeCell<[TouchEvent; TOUCH_QUEUE_CAP]>,
+    head: AtomicU16,
+    tail: AtomicU16,
+}
+
+// SAFETY: single-producer / single-consumer discipline below orders
+// slot access through the Release-store / Acquire-load head-tail
+// handshake, so concurrent `&TouchQueue` sharing cannot alias a
+// live slot unsynchronized.
+unsafe impl Sync for TouchQueue {}
+
+impl TouchQueue {
+    /// Producer side (CPU1): enqueue one edge; `false` when full.
+    pub fn push(&self, ev: TouchEvent) -> bool {
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Acquire);
+        if head.wrapping_sub(tail) >= TOUCH_QUEUE_CAP as u16 {
+            return false;
+        }
+        // SAFETY: slot is free (occupancy < capacity) and only the
+        // producer writes it; the consumer reads only slots below
+        // the published head.
+        unsafe {
+            *self.buf.get().cast::<TouchEvent>().add((head as usize) % TOUCH_QUEUE_CAP) = ev;
+        }
+        self.head.store(head.wrapping_add(1), Ordering::Release);
+        true
+    }
+
+    /// Consumer side (CPU0): dequeue the oldest edge, if any.
+    pub fn pop(&self) -> Option<TouchEvent> {
+        let tail = self.tail.load(Ordering::Relaxed);
+        let head = self.head.load(Ordering::Acquire);
+        if head == tail {
+            return None;
+        }
+        // SAFETY: slot below the Acquire-loaded head was published
+        // by the producer's Release store and stays ours until we
+        // Release-store the advanced tail.
+        let ev = unsafe {
+            *self.buf.get().cast::<TouchEvent>().add((tail as usize) % TOUCH_QUEUE_CAP)
+        };
+        self.tail.store(tail.wrapping_add(1), Ordering::Release);
+        Some(ev)
+    }
+
+    /// True when an unconsumed edge is queued (CPU0 wake check).
+    pub fn is_pending(&self) -> bool {
+        self.head.load(Ordering::Acquire) != self.tail.load(Ordering::Relaxed)
+    }
+}
+
+static mut TOUCH_QUEUE: TouchQueue = TouchQueue {
+    buf: UnsafeCell::new([TouchEvent {
+        edge: TouchEdge::Down,
+        x: 0,
+        y: 0,
+    }; TOUCH_QUEUE_CAP]),
+    head: AtomicU16::new(0),
+    tail: AtomicU16::new(0),
+};
+
+/// The single cross-core touch queue (CPU1 sampler -> CPU0 surface).
+pub fn touch_queue() -> &'static TouchQueue {
+    // SAFETY: static single instance, same pattern as FLUSH_QUEUE.
+    unsafe { &*core::ptr::addr_of!(TOUCH_QUEUE) }
+}
+
+/// CPU1-side touch sampler: owns the CST816S driver, polls it, and
+/// edge-detects samples into [`TouchQueue`] events. Edge semantics
+/// mirror mirui's porting-doc `map_touch_sample`: first contact ->
+/// Down, coordinate change -> Move (unchanged samples emit
+/// nothing), release -> Up at the last contact coordinates. I2C
+/// errors hold state (no false Up).
+pub struct TouchSampler<'d> {
+    touch: Cst816Touch<'d>,
+    was_touching: bool,
+    last_x: u16,
+    last_y: u16,
+}
+
+impl<'d> TouchSampler<'d> {
+    pub fn new(touch: Cst816Touch<'d>) -> Self {
+        Self {
+            touch,
+            was_touching: false,
+            last_x: 0,
+            last_y: 0,
+        }
+    }
+
+    /// One poll: read the controller once and queue any edge.
+    pub fn sample(&mut self, queue: &TouchQueue) {
+        match self.touch.read() {
+            Ok(Some(point)) => {
+                let edge = if !self.was_touching {
+                    Some(TouchEdge::Down)
+                } else if point.x != self.last_x || point.y != self.last_y {
+                    Some(TouchEdge::Move)
+                } else {
+                    None
+                };
+                self.last_x = point.x;
+                self.last_y = point.y;
+                self.was_touching = true;
+                if let Some(edge) = edge {
+                    queue.push(TouchEvent {
+                        edge,
+                        x: i32::from(point.x),
+                        y: i32::from(point.y),
+                    });
+                }
+            }
+            Ok(None) => {
+                if self.was_touching {
+                    self.was_touching = false;
+                    queue.push(TouchEvent {
+                        edge: TouchEdge::Up,
+                        x: i32::from(self.last_x),
+                        y: i32::from(self.last_y),
+                    });
+                }
+            }
+            Err(_) => {}
+        }
     }
 }

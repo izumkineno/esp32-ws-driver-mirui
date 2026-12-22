@@ -58,7 +58,7 @@ use esp_hal::{
 use crate::drivers::{
     backlight::Backlight,
     display::{self, FlushHandle},
-    touch::Cst816Touch,
+    touch::{Cst816Touch, TouchSampler},
 };
 use super::surface::BoardSurface;
 use mirui::prelude::plugin::Plugin;
@@ -277,13 +277,6 @@ pub fn init(peripherals: Peripherals) -> BoardPeripherals {
         "[INFO][{}] BOARD: ST77916 panel initialized",
         module_path!()
     );
-    // Move the initialized panel to CPU1: the flush worker owns the
-    // QSPI bus from here on; CPU0 only submits jobs via the handle.
-    let flush = display::start_flush_core(peripherals.CPU_CTRL, display);
-    esp_println::println!(
-        "[INFO][{}] BOARD: CPU1 flush core started",
-        module_path!()
-    );
 
     // Touch reset pulse on EXIO_PIN1 while keeping LCD reset released,
     // then hand the I2C bus to the touch driver — mirror esp_slint
@@ -300,9 +293,19 @@ pub fn init(peripherals: Peripherals) -> BoardPeripherals {
         module_path!()
     );
 
+    // Move panel + touch sampler to CPU1: the flush worker owns the
+    // QSPI bus and samples CST816S between jobs; CPU0 submits flush
+    // jobs via the handle and drains touch edges from the queue.
+    let sampler = TouchSampler::new(touch);
+    let flush = display::start_flush_core(peripherals.CPU_CTRL, display, sampler);
+    esp_println::println!(
+        "[INFO][{}] BOARD: CPU1 flush core started",
+        module_path!()
+    );
+
     // Surface construction allocates + asserts the PSRAM framebuffer
     // (plan Option A1, §4.6f) — after the totals capture above.
-    let surface = BoardSurface::new(FlushHandle(flush.0), touch, backlight);
+    let surface = BoardSurface::new(FlushHandle(flush.0), backlight);
 
     BoardPeripherals {
         flush,

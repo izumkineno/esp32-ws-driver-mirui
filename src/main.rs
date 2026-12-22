@@ -152,9 +152,16 @@ async fn main(_spawner: Spawner) -> ! {
                 }
             }
             Ok(StepOutcome::Idle) => {
-                // Short idle tick: touch is polled once per step, so
-                // this sleep bounds tap-detection latency (~4 ms).
-                Timer::after_millis(4).await;
+                // CPU1 samples touch into a queue; wake the step
+                // as soon as an edge lands (1 ms slices, ~8 ms cap
+                // so clock/snapshot publishing stay fed). With no
+                // touch this steps at ~125 Hz worst case.
+                for _ in 0..8 {
+                    if crate::drivers::touch::touch_queue().is_pending() {
+                        break;
+                    }
+                    Timer::after_millis(1).await;
+                }
             }
             Ok(StepOutcome::Quit) => break,
             Err(e) => {
