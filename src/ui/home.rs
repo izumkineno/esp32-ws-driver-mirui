@@ -672,9 +672,9 @@ pub(crate) fn home_monitor_render(
     let uptime = demo.uptime_s.to_int().max(0);
 
     // Seven metric rows: label left, value right, bar under
-    // the text line. SD has no used figure (full bar + OK when
-    // present, no bar when absent); a battery reporting
-    // state none below 2500 mV reads as absent (NO BATT).
+    // the text line. SD has no used figure (probe reads capacity
+    // only, no filesystem): empty bar + capacity text, never a
+    // full bar implying 100% used; no bar when absent. A battery
     let labels: [&[u8]; 7] = [b"CPU0", b"CPU1", b"HEAP", b"PSRAM", b"FLASH", b"SD", b"BATTERY"];
     let mut y = MONITOR_ROW_Y0;
     for i in 0..7usize {
@@ -734,8 +734,7 @@ pub(crate) fn home_monitor_render(
                         v.push_u32(sd_total as u32);
                         v.push_str(" MiB OK");
                     }
-                    bar_num = 1;
-                    bar_den = 1;
+                    draw_fill = false;
                 } else {
                     v.push_str("NO CARD");
                     dim = true;
