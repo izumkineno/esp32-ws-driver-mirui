@@ -286,12 +286,23 @@ pub fn init(peripherals: Peripherals) -> BoardPeripherals {
     tca9554::write_output(&mut i2c, tca9554::LCD_RESET_BIT | tca9554::TOUCH_RESET_BIT | tca9554::SD_D3_BIT);
     delay.delay_millis(50);
 
-    let touch = Cst816Touch::new(i2c, peripherals.GPIO4)
-        .expect("TOUCH: CST816S identification/init failed");
-    esp_println::println!(
-        "[INFO][{}] BOARD: CST816S touch initialized",
-        module_path!()
-    );
+    let touch = match Cst816Touch::new(i2c, peripherals.GPIO4) {
+        Ok(t) => {
+            esp_println::println!(
+                "[INFO][{}] BOARD: CST816S touch initialized",
+                module_path!()
+            );
+            Some(t)
+        }
+        Err(e) => {
+            esp_println::println!(
+                "[ERROR][{}] BOARD: CST816S touch init failed ({:?}); continuing without touch",
+                module_path!(),
+                e
+            );
+            None
+        }
+    };
 
     // Move panel + touch sampler to CPU1: the flush worker owns the
     // QSPI bus and samples CST816S between jobs; CPU0 submits flush
@@ -337,9 +348,33 @@ mod tca9554 {
     const OUTPUT_REG: u8 = 0x01;
     const CONFIG_REG: u8 = 0x03;
 
+    fn write_retry(i2c: &mut I2c<'_, Blocking>, reg: u8, value: u8) {
+        let mut delay = esp_hal::delay::Delay::new();
+        for attempt in 0..5 {
+            match i2c.write(ADDRESS, &[reg, value]) {
+                Ok(()) => return,
+                Err(e) => {
+                    esp_println::println!(
+                        "[WARN][{}] TCA9554 write reg=0x{:02X} attempt {} failed: {:?}",
+                        module_path!(),
+                        reg,
+                        attempt,
+                        e
+                    );
+                    delay.delay_millis(10);
+                }
+            }
+        }
+        esp_println::println!(
+            "[ERROR][{}] TCA9554 write reg=0x{:02X} gave up after retries (reset lines may be stuck)",
+            module_path!(),
+            reg
+        );
+    }
+
     pub fn configure(i2c: &mut I2c<'_, Blocking>) {
-        i2c.write(ADDRESS, &[CONFIG_REG, 0x00]).unwrap();
-        i2c.write(ADDRESS, &[OUTPUT_REG, SD_D3_BIT]).unwrap();
+        write_retry(i2c, CONFIG_REG, 0x00);
+        write_retry(i2c, OUTPUT_REG, SD_D3_BIT);
         esp_println::println!(
             "[INFO][{}] GPIO: TCA9554 configured at address 0x{:02X}",
             module_path!(),
@@ -348,7 +383,7 @@ mod tca9554 {
     }
 
     pub fn write_output(i2c: &mut I2c<'_, Blocking>, value: u8) {
-        i2c.write(ADDRESS, &[OUTPUT_REG, value]).unwrap();
+        write_retry(i2c, OUTPUT_REG, value);
         esp_println::println!(
             "[DEBUG][{}] GPIO: TCA9554 output set to 0x{:02X}",
             module_path!(),

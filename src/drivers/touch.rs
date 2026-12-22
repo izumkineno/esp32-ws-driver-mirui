@@ -219,14 +219,14 @@ pub fn touch_queue() -> &'static TouchQueue {
 /// nothing), release -> Up at the last contact coordinates. I2C
 /// errors hold state (no false Up).
 pub struct TouchSampler<'d> {
-    touch: Cst816Touch<'d>,
+    touch: Option<Cst816Touch<'d>>,
     was_touching: bool,
     last_x: u16,
     last_y: u16,
 }
 
 impl<'d> TouchSampler<'d> {
-    pub fn new(touch: Cst816Touch<'d>) -> Self {
+    pub fn new(touch: Option<Cst816Touch<'d>>) -> Self {
         Self {
             touch,
             was_touching: false,
@@ -237,7 +237,10 @@ impl<'d> TouchSampler<'d> {
 
     /// One poll: read the controller once and queue any edge.
     pub fn sample(&mut self, queue: &TouchQueue) {
-        match self.touch.read() {
+        let Some(touch) = self.touch.as_mut() else {
+            return;
+        };
+        match touch.read() {
             Ok(Some(point)) => {
                 let edge = if !self.was_touching {
                     Some(TouchEdge::Down)

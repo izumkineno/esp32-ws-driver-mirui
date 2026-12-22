@@ -46,7 +46,6 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     esp_println::println!("[ERROR][{}] PANIC: {}", module_path!(), info);
     loop {}
 }
-
 // This creates the application descriptor required by the esp-idf bootloader.
 esp_bootloader_esp_idf::esp_app_desc!();
 
