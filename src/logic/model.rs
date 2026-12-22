@@ -18,6 +18,8 @@ pub struct MonitorSnapshot {
     pub flash_total_kib: u32,
     pub sd_present: bool,
     pub sd_total_mib: u32,
+    pub sd_free_mib: u32,
+    pub sd_free_known: bool,
     pub battery_mv: u16,
     pub battery_pct: u8,
     /// 0 = none/unknown, 1 = discharging, 2 = charging, 3 = full.
@@ -84,6 +86,10 @@ pub struct MonitorModel {
     #[observe]
     pub sd_total_mib: u32,
     #[observe]
+    pub sd_free_mib: u32,
+    #[observe]
+    pub sd_free_known: bool,
+    #[observe]
     pub battery_mv: u16,
     #[observe]
     pub battery_pct: u8,
@@ -126,6 +132,8 @@ impl MonitorModel {
             flash_total_kib: s.flash_total_kib,
             sd_present: s.sd_present,
             sd_total_mib: s.sd_total_mib,
+            sd_free_mib: s.sd_free_mib,
+            sd_free_known: s.sd_free_known,
             battery_mv: s.battery_mv,
             battery_pct: s.battery_pct,
             battery_state: s.battery_state,
@@ -153,6 +161,8 @@ impl MonitorModel {
         self.flash_total_kib = s.flash_total_kib;
         self.sd_present = s.sd_present;
         self.sd_total_mib = s.sd_total_mib;
+        self.sd_free_mib = s.sd_free_mib;
+        self.sd_free_known = s.sd_free_known;
         self.battery_mv = s.battery_mv;
         self.battery_pct = s.battery_pct;
         self.battery_state = s.battery_state;

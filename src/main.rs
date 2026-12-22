@@ -88,8 +88,17 @@ async fn main(_spawner: Spawner) -> ! {
         }
     };
     let mut sd_fail: Option<drivers::sd_card::SdFail> = None;
+    let mut sd_free_mib: Option<u32> = None;
     let mut sd_mib = match sd_probe.probe() {
-        Ok(m) => Some(m),
+        Ok(info) => {
+            sd_free_mib = info.free_mib;
+            esp_println::println!(
+                "[SD] card detected: {} MiB free {:?}",
+                info.total_mib,
+                info.free_mib
+            );
+            Some(info.total_mib)
+        }
         Err(e) => {
             sd_fail = Some(e);
             esp_println::println!("[SD] probe failed: {:?}", e);
@@ -126,6 +135,8 @@ async fn main(_spawner: Spawner) -> ! {
         flash_total_kib,
         sd_present: sd_mib.is_some(),
         sd_total_mib: sd_mib.unwrap_or(0),
+        sd_free_mib: sd_free_mib.unwrap_or(0),
+        sd_free_known: sd_free_mib.is_some(),
         battery_mv: b_mv,
         battery_pct: b_pct,
         battery_state: b_state,
@@ -200,9 +211,14 @@ async fn main(_spawner: Spawner) -> ! {
             // SD retry every 5 s while absent; cached forever once found.
             if sd_mib.is_none() && now_us.saturating_sub(last_sd_us) >= 5_000_000 {
                 match sd_probe.probe() {
-                    Ok(m) => {
-                        sd_mib = Some(m);
-                        esp_println::println!("[SD] card detected: {} MiB", m);
+                    Ok(info) => {
+                        sd_mib = Some(info.total_mib);
+                        sd_free_mib = info.free_mib;
+                        esp_println::println!(
+                            "[SD] card detected: {} MiB free {:?}",
+                            info.total_mib,
+                            info.free_mib
+                        );
                     }
                     Err(e) => {
                         if sd_fail != Some(e) {
@@ -226,6 +242,8 @@ async fn main(_spawner: Spawner) -> ! {
                 flash_total_kib,
                 sd_present: sd_mib.is_some(),
                 sd_total_mib: sd_mib.unwrap_or(0),
+                sd_free_mib: sd_free_mib.unwrap_or(0),
+                sd_free_known: sd_free_mib.is_some(),
                 battery_mv: mv,
                 battery_pct: pct,
                 battery_state: state,
@@ -235,7 +253,10 @@ async fn main(_spawner: Spawner) -> ! {
             if now_us.saturating_sub(last_log_us) >= 5_000_000 {
                 last_log_us = now_us;
                 let sd_text = if snap.sd_present {
-                    alloc::format!("{}MiB", snap.sd_total_mib)
+                    match sd_free_mib {
+                        Some(f) => alloc::format!("{}MiB free{}MiB", snap.sd_total_mib, f),
+                        None => alloc::format!("{}MiB", snap.sd_total_mib),
+                    }
                 } else {
                     match sd_fail {
                         Some(f) => alloc::format!("none:{:?}", f),

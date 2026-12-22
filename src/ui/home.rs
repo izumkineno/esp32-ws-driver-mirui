@@ -556,6 +556,10 @@ struct HomeMonitor {
     #[property]
     pub sd_total: Fixed,
     #[property]
+    pub sd_free: Fixed,
+    #[property]
+    pub sd_free_known: Fixed,
+    #[property]
     pub battery_mv: Fixed,
     #[property]
     pub battery_pct: Fixed,
@@ -666,15 +670,18 @@ pub(crate) fn home_monitor_render(
     let flash_total = demo.flash_total.to_int().max(0);
     let sd_present = demo.sd_present.to_int() != 0;
     let sd_total = demo.sd_total.to_int().max(0);
+    let sd_free = demo.sd_free.to_int().max(0);
+    let sd_free_known = demo.sd_free_known.to_int() != 0;
     let battery_mv = demo.battery_mv.to_int().max(0);
     let battery_pct = demo.battery_pct.to_int().max(0);
     let battery_state = demo.battery_state.to_int().max(0) as u8;
     let uptime = demo.uptime_s.to_int().max(0);
 
     // Seven metric rows: label left, value right, bar under
-    // the text line. SD has no used figure (probe reads capacity
-    // only, no filesystem): empty bar + capacity text, never a
-    // full bar implying 100% used; no bar when absent. A battery
+    // the text line. SD shows free/total with a used-fraction bar
+    // when the filesystem exposes free space (FAT32 FSInfo /
+    // exFAT); capacity-only with an empty bar otherwise; no bar
+    // when absent. A battery
     let labels: [&[u8]; 7] = [b"CPU0", b"CPU1", b"HEAP", b"PSRAM", b"FLASH", b"SD", b"BATTERY"];
     let mut y = MONITOR_ROW_Y0;
     for i in 0..7usize {
@@ -723,18 +730,41 @@ pub(crate) fn home_monitor_render(
             }
             5 => {
                 if sd_present {
-                    if sd_total >= 1024 {
+                    if sd_free_known && sd_total > 0 {
+                        let free = sd_free.min(sd_total);
+                        if sd_total >= 1024 {
+                            // GiB with one decimal: "0.4/29.7GB".
+                            let ft = ((free as u32) * 10 + 512) / 1024;
+                            let tt = ((sd_total as u32) * 10 + 512) / 1024;
+                            v.push_u32(ft / 10);
+                            v.push_byte(b'.');
+                            v.push_u32(ft % 10);
+                            v.push_byte(b'/');
+                            v.push_u32(tt / 10);
+                            v.push_byte(b'.');
+                            v.push_u32(tt % 10);
+                            v.push_str("GB");
+                        } else {
+                            v.push_u32(free as u32);
+                            v.push_byte(b'/');
+                            v.push_u32(sd_total as u32);
+                            v.push_str("MiB");
+                        }
+                        bar_num = (sd_total - free) * 100 / sd_total;
+                        bar_den = 100;
+                    } else if sd_total >= 1024 {
                         // GiB with one decimal: 30436 MiB -> "29.7 GB".
                         let tenths = ((sd_total as u32) * 10 + 512) / 1024;
                         v.push_u32(tenths / 10);
                         v.push_byte(b'.');
                         v.push_u32(tenths % 10);
                         v.push_str(" GB OK");
+                        draw_fill = false;
                     } else {
                         v.push_u32(sd_total as u32);
                         v.push_str(" MiB OK");
+                        draw_fill = false;
                     }
-                    draw_fill = false;
                 } else {
                     v.push_str("NO CARD");
                     dim = true;
@@ -856,6 +886,8 @@ pub(crate) fn build_home(model: model!(MonitorModel)) {
                     flash_total: ${ if model.page() == PAGE_LIST { Fixed::ZERO } else { Fixed::from_int(model.flash_total_kib() as i32) } },
                     sd_present: ${ if model.page() == PAGE_LIST { Fixed::ZERO } else { Fixed::from_int(if model.sd_present() { 1 } else { 0 }) } },
                     sd_total: ${ if model.page() == PAGE_LIST { Fixed::ZERO } else { Fixed::from_int(model.sd_total_mib() as i32) } },
+                    sd_free: ${ if model.page() == PAGE_LIST { Fixed::ZERO } else { Fixed::from_int(model.sd_free_mib() as i32) } },
+                    sd_free_known: ${ if model.page() == PAGE_LIST { Fixed::ZERO } else { Fixed::from_int(if model.sd_free_known() { 1 } else { 0 }) } },
                     battery_mv: ${ if model.page() == PAGE_LIST { Fixed::ZERO } else { Fixed::from_int(i32::from(model.battery_mv())) } },
                     battery_pct: ${ if model.page() == PAGE_LIST { Fixed::ZERO } else { Fixed::from_int(i32::from(model.battery_pct())) } },
                     battery_state: ${ if model.page() == PAGE_LIST { Fixed::ZERO } else { Fixed::from_int(i32::from(model.battery_state())) } },

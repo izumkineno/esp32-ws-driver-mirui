@@ -2,8 +2,9 @@
 //! register-level port of the ESP-IDF `sdmmc_host` + `sdmmc` init path
 //! (slot 1, GPIO matrix routing, 400 kHz probing clock, CMD0 with the
 //! peripheral's built-in 80-clock init sequence, then CMD8 -> CMD55 ->
-//! ACMD41 -> CMD2 -> CMD3 -> CMD9 -> CMD7). Returns total capacity in
-//! MiB parsed from the CSD; failures name the stage that failed.
+//! ACMD41 -> CMD2 -> CMD3 -> CMD9 -> CMD7 -> CMD17), returns total
+//! capacity in MiB from the CSD plus free MiB when the filesystem
+//! exposes it (FAT32 FSInfo free-cluster count, exFAT percent-in-use).
 //!
 //! The earlier GPIO bitbang version never elicited a response from the
 //! reference card despite pad-level-verified waveforms, so the probe
@@ -44,6 +45,8 @@ pub enum SdFail {
     Cmd9Timeout,
     /// CSD parsed to zero capacity.
     CsdEmpty,
+    /// CMD17 block read failed (timeout / CRC).
+    BlockRead,
 }
 
 // ---------------------------------------------------------------------------
@@ -64,6 +67,9 @@ const REG_CMD: usize = 0x2c;
 const REG_RESP0: usize = 0x30;
 const REG_RINTSTS: usize = 0x44;
 const REG_STATUS: usize = 0x48;
+const REG_BLKSIZ: usize = 0x1c;
+const REG_BYTCNT: usize = 0x20;
+const REG_FIFO: usize = 0x200;
 const REG_VERID: usize = 0x6c;
 const REG_CLOCK: usize = 0x800;
 
@@ -92,6 +98,7 @@ const SIG_CONST_ZERO: u32 = 0x3c;
 // CMD register fields (sdmmc_hw_cmd_t).
 const CMD_INDEX_MASK: u32 = 0x3f;
 const CMD_RESPONSE_EXPECT: u32 = 1 << 6;
+const CMD_DATA_EXPECTED: u32 = 1 << 9;
 const CMD_RESPONSE_LONG: u32 = 1 << 7;
 const CMD_CHECK_RESPONSE_CRC: u32 = 1 << 8;
 const CMD_WAIT_COMPLETE: u32 = 1 << 13;
@@ -106,6 +113,8 @@ const INT_RESP_ERR: u32 = 1 << 1;
 const INT_CMD_DONE: u32 = 1 << 2;
 const INT_RCRC: u32 = 1 << 6;
 const INT_RTO: u32 = 1 << 8;
+const INT_DCRC: u32 = 1 << 7;
+const INT_DTO: u32 = 1 << 9;
 
 // STATUS register.
 const STATUS_DATA_BUSY: u32 = 1 << 9;
@@ -130,6 +139,14 @@ fn set_bits(base: usize, off: usize, mask: u32) {
 #[inline(always)]
 fn clear_bits(base: usize, off: usize, mask: u32) {
     wr(base, off, rd(base, off) & !mask);
+}
+
+/// Probe result: total capacity and, when the on-card filesystem
+/// exposes it (FAT32 FSInfo, exFAT percent-in-use), free space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SdInfo {
+    pub total_mib: u32,
+    pub free_mib: Option<u32>,
 }
 
 /// Bitbang SD probe over three already-picked pins.
@@ -361,11 +378,109 @@ impl SdProbe {
         ])
     }
 
+    /// Read one 512-byte block (CMD17) through the PIO FIFO: poll
+    /// STATUS.fifo_count and pop words from the FIFO port until the
+    /// block is full, then wait for DTO. `arg` is already in card
+    /// addressing (block number for SDHC, byte address for SDSC).
+    fn read_block(&self, delay: &mut Delay, arg: u32, buf: &mut [u8]) -> Result<(), SdFail> {
+        debug_assert_eq!(buf.len(), 512);
+        if !self.wait_command_taken(delay) {
+            return Err(SdFail::BlockRead);
+        }
+        wr(SDMMC_BASE, REG_RINTSTS, 0xffff_ffff);
+        // FIFO reset (ctrl.fifo_reset, self-clearing).
+        set_bits(SDMMC_BASE, REG_CTRL, 1 << 1);
+        for _ in 0..10_000 {
+            if rd(SDMMC_BASE, REG_CTRL) & (1 << 1) == 0 {
+                break;
+            }
+            delay.delay_micros(10);
+        }
+        wr(SDMMC_BASE, REG_BLKSIZ, buf.len() as u32);
+        wr(SDMMC_BASE, REG_BYTCNT, buf.len() as u32);
+        wr(SDMMC_BASE, REG_CMDARG, arg);
+        let cmd = 17
+            | (SLOT << 16)
+            | CMD_USE_HOLD_REG
+            | CMD_RESPONSE_EXPECT
+            | CMD_CHECK_RESPONSE_CRC
+            | CMD_DATA_EXPECTED
+            | CMD_WAIT_COMPLETE
+            | CMD_START;
+        wr(SDMMC_BASE, REG_CMD, cmd);
+
+        let mut filled = 0usize;
+        for _ in 0..5000 {
+            let st = rd(SDMMC_BASE, REG_RINTSTS);
+            if st & (INT_RTO | INT_RCRC | INT_DCRC | INT_RESP_ERR) != 0 {
+                return Err(SdFail::BlockRead);
+            }
+            let mut count = ((rd(SDMMC_BASE, REG_STATUS) >> 17) & 0x1FFF) as usize;
+            while count > 0 && filled < buf.len() {
+                let w = rd(SDMMC_BASE, REG_FIFO).to_le_bytes();
+                let n = (buf.len() - filled).min(4);
+                buf[filled..filled + n].copy_from_slice(&w[..n]);
+                filled += n;
+                count -= 1;
+            }
+            if filled >= buf.len() {
+                break;
+            }
+            delay.delay_micros(100);
+        }
+        if filled < buf.len() {
+            return Err(SdFail::BlockRead);
+        }
+        // Drain to data-transfer-over; a data CRC error still fails.
+        for _ in 0..1000 {
+            let st = rd(SDMMC_BASE, REG_RINTSTS);
+            if st & INT_DCRC != 0 {
+                return Err(SdFail::BlockRead);
+            }
+            if st & INT_DTO != 0 {
+                break;
+            }
+            delay.delay_micros(100);
+        }
+        Ok(())
+    }
+
+    /// Free space in MiB from the on-card filesystem, if readable:
+    /// volume boot sector at LBA 0 (or behind an MBR partition),
+    /// then FAT32 FSInfo or exFAT percent-in-use. Any failure or
+    /// unsupported layout yields None (capacity-only display).
+    fn read_free_mib(&self, delay: &mut Delay, ccs: bool) -> Option<u32> {
+        let addr = |lba: u32| if ccs { lba } else { lba * 512 };
+        let mut sector0 = [0u8; 512];
+        self.read_block(delay, addr(0), &mut sector0).ok()?;
+        let vol_lba = volume_lba(&sector0)?;
+        let mut vol = [0u8; 512];
+        if vol_lba == 0 {
+            vol.copy_from_slice(&sector0);
+        } else {
+            self.read_block(delay, addr(vol_lba), &mut vol).ok()?;
+        }
+        if &vol[3..11] == b"EXFAT   " {
+            return exfat_free_mib(&vol);
+        }
+        if u16le(&vol, 11) != 512 {
+            return None;
+        }
+        let fsinfo_sector = u32::from(u16le(&vol, 48));
+        if fsinfo_sector == 0 || fsinfo_sector > 16 {
+            return None;
+        }
+        let mut fsinfo = [0u8; 512];
+        self.read_block(delay, addr(vol_lba + fsinfo_sector), &mut fsinfo)
+            .ok()?;
+        fat32_free_mib(&vol, &fsinfo)
+    }
+
     /// Probe for a card and return its capacity in MiB, or the stage
     /// that failed. Runs the full host bring-up plus the SD init
     /// sequence on every call, so periodic retries while absent are
     /// safe (CMD0 restarts the card).
-    pub fn probe(&mut self) -> Result<u32, SdFail> {
+    pub fn probe(&mut self) -> Result<SdInfo, SdFail> {
         let mut delay = Delay::new();
         self.host_init(&mut delay);
 
@@ -393,6 +508,7 @@ impl SdProbe {
         // errors. OCR bit 31 set means initialization complete.
         let acmd41_arg: u32 = if hcs { 0x4030_0000 } else { 0x0030_0000 };
         let mut ready = false;
+        let mut ccs = false;
         let mut errors = 0u32;
         for _ in 0..300 {
             match self.send_cmd(&mut delay, 55, 0, CmdResp::ShortCrc) {
@@ -413,6 +529,7 @@ impl SdProbe {
             match self.send_cmd(&mut delay, 41, acmd41_arg, CmdResp::Short) {
                 Ok(r) => {
                     if r[0] & 0x8000_0000 != 0 {
+                        ccs = r[0] & (1 << 30) != 0;
                         ready = true;
                         break;
                     }
@@ -478,7 +595,12 @@ impl SdProbe {
             }
             delay.delay_micros(100);
         }
-        Ok(mib)
+        // Filesystem free space (best effort; never fails probe).
+        let free_mib = self.read_free_mib(&mut delay, ccs);
+        Ok(SdInfo {
+            total_mib: mib,
+            free_mib,
+        })
     }
 }
 
@@ -516,4 +638,80 @@ fn csd_capacity_mib(csd: &[u8; 16]) -> u32 {
         let bytes = (c_size + 1) * mult * bl_len;
         (bytes / (1024 * 1024)) as u32
     }
+}
+
+fn u16le(b: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([b[off], b[off + 1]])
+}
+
+fn u32le(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+/// LBA of the volume boot sector: 0 for a superfloppy layout, the
+/// first partition's LBA start behind an MBR. A plausible BPB
+/// (jump opcode + power-of-two sector size + nonzero clusters)
+/// wins over the MBR signature, since FAT boot sectors also end
+/// in 0x55AA.
+fn volume_lba(b: &[u8; 512]) -> Option<u32> {
+    let bps = u16le(b, 11);
+    let plausible_bpb = (b[0] == 0xEB || b[0] == 0xE9)
+        && (512..=4096).contains(&bps)
+        && bps.is_power_of_two()
+        && b[13] != 0;
+    if plausible_bpb {
+        return Some(0);
+    }
+    if b[510] == 0x55 && b[511] == 0xAA {
+        let ptype = b[446 + 4];
+        let lba = u32le(b, 446 + 8);
+        if ptype != 0 && lba > 0 {
+            return Some(lba);
+        }
+    }
+    None
+}
+
+/// FAT32 free MiB from the FSInfo sector (free cluster count at
+/// offset 488, guarded by both signatures and the BPB cluster
+/// total). None for FAT12/16 (no FSInfo) or any inconsistency.
+fn fat32_free_mib(vol: &[u8; 512], fsinfo: &[u8; 512]) -> Option<u32> {
+    if u32le(fsinfo, 0) != 0x4161_5252 || u32le(fsinfo, 484) != 0x6141_7272 {
+        return None;
+    }
+    let free_clusters = u64::from(u32le(fsinfo, 488));
+    if free_clusters == 0xFFFF_FFFF {
+        return None;
+    }
+    let spc = u64::from(vol[13]);
+    if spc == 0 {
+        return None;
+    }
+    let reserved = u64::from(u16le(vol, 14));
+    let nfats = u64::from(vol[16]);
+    let total16 = u64::from(u16le(vol, 19));
+    let total32 = u64::from(u32le(vol, 32));
+    let total = if total16 > 0 { total16 } else { total32 };
+    let fat_size = u64::from(u32le(vol, 36));
+    let data_sectors = total.checked_sub(reserved + nfats * fat_size)?;
+    let clusters = data_sectors / spc;
+    if clusters == 0 || free_clusters > clusters {
+        return None;
+    }
+    // Bytes/sector is 512 here (checked by the caller).
+    Some(((free_clusters * spc * 512) / (1024 * 1024)) as u32)
+}
+
+/// exFAT free MiB from the boot sector's PercentInUse byte
+/// (offset 110) over the cluster heap (cluster count at 92,
+/// sector/cluster shifts at 108/109).
+fn exfat_free_mib(vol: &[u8; 512]) -> Option<u32> {
+    let pct_in_use = u64::from(vol[110]);
+    let clusters = u64::from(u32le(vol, 92));
+    let shift = u32::from(vol[108]) + u32::from(vol[109]);
+    if pct_in_use > 100 || clusters == 0 || shift > 31 {
+        return None;
+    }
+    let total_mib = clusters * (1u64 << shift) / (1024 * 1024);
+    Some((total_mib * (100 - pct_in_use) / 100) as u32)
 }
