@@ -23,6 +23,8 @@ use esp_hal::{
 /// Probe failure stage, for caller-side logging/diagnosis.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SdFail {
+    /// CMD0 (GO_IDLE) itself failed: no CMD_DONE / timeout error.
+    Cmd0Timeout,
     /// CMD8 got no response (no card / dead bus).
     Cmd8Timeout,
     /// CMD8 echo mismatch (not an error/illegal response).
@@ -497,13 +499,25 @@ impl SdProbe {
         // CMD0 (GO_IDLE_STATE): no response; peripheral sends the
         // 80-clock init sequence first (send_init). IDF then waits
         // SDMMC_GO_IDLE_DELAY_MS (20 ms).
-        self.send_cmd(&mut delay, 0, 0, CmdResp::None)?;
+        self.send_cmd(&mut delay, 0, 0, CmdResp::None).map_err(|_| SdFail::Cmd0Timeout)?;
         delay.delay_micros(20_000);
 
         // CMD8 (SEND_IF_COND): v2 cards echo 0x1AA. A v1 card answers
         // with the error/illegal bits set instead; those proceed
         // down the SDSC path (no HCS in ACMD41).
-        let resp = self.send_cmd(&mut delay, 8, 0x1AA, CmdResp::ShortCrc)?;
+        let resp = match self.send_cmd(&mut delay, 8, 0x1AA, CmdResp::ShortCrc) {
+            Ok(r) => r,
+            Err(e) => {
+                esp_println::println!(
+                    "[SD] CMD8 fail {:?} RINTSTS={:#010x} STATUS={:#010x} RESP0={:#010x}",
+                    e,
+                    rd(SDMMC_BASE, REG_RINTSTS),
+                    rd(SDMMC_BASE, REG_STATUS),
+                    rd(SDMMC_BASE, REG_RESP0)
+                );
+                return Err(e);
+            }
+        };
         let r7 = resp[0];
         let hcs = if r7 & 0x8000_0040 != 0 {
             false // error or illegal-command: v1 card
