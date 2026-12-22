@@ -21,45 +21,37 @@
 //! vsync-less transport, so the theoretical mid-flush tear is
 //! accepted in exchange for halving framebuffer PSRAM (259,200 B).
 //!
-//! Flush path is a compile-time split (2026-12-20): `flush-shadow`
-//! builds (boot-bar tests) always take the S3 shadow-diff scan in
-//! its own `#[inline(never)]` function (`flush_scan`) — a second
-//! PSRAM buffer (`shadow`) retains the last successfully flushed
-//! bytes, gated by per-64B-block validity bits (`shadow_valid`);
-//! `flush` memcmps the rect against it and writes only the changed
-//! bbox when that suffices. All other builds push mirui's dirty
-//! rect directly (`flush_direct`): measured scan+copy cost
-//! ~7.9 ms/101 KiB while every large frame pushed full-area anyway
-//! (IMAGE 24.23 -> 16.46 ms, COMPLEX 33.50 -> 25.27, RING
-//! 18.70 -> 16.71; BAR pure-scan 1.302 ms vs pure-direct 1.47 ms).
-//! Runtime selection between the paths (area threshold, page
-//! flag, split functions with corrected IRAM patterns,
-//! tail-ordered direct symbols) measured BAR at 1.62-1.76 ms
-//! across six structures — a both-path binary
-//! loses the pure-scan layout — so the split stays compile-time,
-//! per test build. The shadow is updated ONLY after a successful
-//! write; there is no fullscreen-clear hook on this surface: a
-//! clear is drawn into the framebuffer by the renderer and reaches
-//! `flush` as dirty rects.
+//! Flush path (CPU1 offload): `flush` only queues the dirty rect
+//! (<= 8 rects) on CPU0; `end_flush` submits ONE job (fb pointer +
+//! rects) to the CPU1 flush core (`drivers::display::start_flush_core`),
+//! which streams each rect via `write_window` in order. The single
+//! in-flight slot is acknowledged at the next `begin_flush` (or
+//! mid-frame when the queue fills): only then is the shadow
+//! validity of the submitted rects invalidated (direct-path
+//! bookkeeping) and transport errors surfaced to mirui.
 //!
-//! Cache-coherence invariant (plan §4.2 / Step 5): v1 transport is
-//! CPU-driven blocking SPI with NO DMA channel, so the CPU reads
-//! cache-coherent memory directly and no Clean D-Cache is required. If
-//! the async-DMA follow-up (plan B2, trigger: measured `full_est` >
-//! 50 ms) is ever adopted, `begin_flush` must Clean D-Cache over the
-//! dirty rect and wait for the previous transfer before starting DMA
-//! (mirui porting.md D-Cache rules).
+//! The S3 shadow-diff scan was retired with the offload: `flush`
+//! always pushes mirui's dirty rect directly (no `flush-shadow`
+//! build in this firmware). The shadow buffer/validity bits are
+//! kept allocated and invalidated on ack so a future scan path can
+//! reuse them; today nothing reads the shadow bytes.
+//!
+//! PSRAM coherence note: CPU0 renders into the framebuffer while a
+//! CPU1 job may still be reading rects submitted for the previous
+//! frame. The single-slot queue guarantees CPU1 never reads rects
+//! outside the submitted set; the mid-flush tearing already
+//! accepted for single-buffer operation is unchanged.
 //!
 //! Porting notes (migration): this module is the mirui-facing seam —
 //! `Surface`/`FramebufferAccess` impls, the `poll_event`
 //! read-once-per-drain machine, PointerUp->backlight cycling, and the
 //! `FLUSH_MS`/`FLUSH_ERR` instrumentation. Swapping a panel/touch
 //! *controller* touches this file as well as the driver file: the
-//! concrete `St77916Display`/`Cst816Touch`/`Backlight` fields on
+//! concrete `FlushHandle`/`Cst816Touch`/`Backlight` fields on
 //! `BoardSurface`, the `BoardSurface::new` constructor parameters, and
-//! the `flush` (`display.write_window`) / `poll_event` (`touch.read()`
-//! + `backlight.cycle()`) call sites. Swapping the transport to DMA
-//! starts at `begin_flush`/`flush` here.
+//! the `flush`/`end_flush` (queue + `FlushHandle::submit`) /
+//! `poll_event` (`touch.read()` + `backlight.cycle()`) call sites.
+//! Swapping the transport to DMA starts at `begin_flush`/`flush` here.
 //!
 //! Firmware-target policy (not shared `app/` behaviour): PointerUp ->
 //! backlight-cycle (in `poll_event`) and the round-panel safe-area
@@ -86,7 +78,7 @@ use mirui::{
 
 use crate::drivers::{
     backlight::Backlight,
-    display::{self, St77916Display},
+    display::{self, FlushHandle},
     touch::{map_touch_sample, Cst816Touch},
 };
 
@@ -138,6 +130,8 @@ fn rect_chunks(area: PhysicalRect) -> u64 {
 const FULL_FRAME_CHUNKS: u64 = 4050;
 
 const FLUSH_LOG_INTERVAL_US: u64 = 1_000_000;
+/// Max rects per `FlushHandle` job (Contract: 至多 8 个 rect).
+const MAX_FLUSH_RECTS: usize = 8;
 
 #[repr(C, align(32))]
 struct AlignedFb(pub [u8; FB_LEN]);
@@ -186,10 +180,16 @@ fn alloc_shadow_valid() -> &'static mut [u64; SHADOW_VALID_WORDS] {
 }
 
 /// Tier-2 board surface: single PSRAM framebuffer presented through
-/// the blocking QSPI display, polled CST816S touch in, LEDC backlight
-/// cycled on touch release.
+/// the CPU1 flush core (see `FlushHandle`), polled CST816S touch in,
+/// LEDC backlight cycled on touch release.
 pub struct BoardSurface {
-    display: St77916Display,
+    /// CPU0 end of the single-slot CPU1 flush queue. The display
+    /// itself is owned exclusively by the CPU1 worker.
+    handle: FlushHandle,
+    /// Cached framebuffer address (`&mut buffer.0 as *mut u8 as
+    /// usize`, taken once in `new`) handed to `FlushHandle::submit`
+    /// without re-borrowing `buffer` at submit time.
+    fb_ptr: usize,
     touch: Cst816Touch<'static>,
     backlight: Backlight<'static>,
     buffer: &'static mut AlignedFb,
@@ -202,6 +202,18 @@ pub struct BoardSurface {
     /// `row * BLOCKS_PER_ROW + k`); clear = the block's shadow
     /// bytes are unknown/stale, so the block counts as changed.
     shadow_valid: &'static mut [u64; SHADOW_VALID_WORDS],
+    /// Rects queued by `flush` on CPU0, not yet submitted. Elements
+    /// are `(x, y, w, h)` — `write_window`'s area decomposed.
+    pending_rects: [(u16, u16, u16, u16); MAX_FLUSH_RECTS],
+    pending_len: usize,
+    /// Copy of the rects of the in-flight CPU1 job, kept so the ack
+    /// path can invalidate their shadow blocks on success.
+    submitted_rects: [(u16, u16, u16, u16); MAX_FLUSH_RECTS],
+    submitted_len: usize,
+    in_flight: bool,
+    /// A mid-frame ack (queue-full / `end_flush` wait) failed; the
+    /// error is re-reported as `Err` by the next `begin_flush`.
+    deferred_err: bool,
     pending_events: [Option<InputEvent>; 8],
     event_head: usize,
     event_len: usize,
@@ -228,13 +240,14 @@ impl BoardSurface {
     /// does, pre-allocation) so the drop-band assert below measures
     /// exactly this allocation.
     pub fn new(
-        display: St77916Display,
+        handle: FlushHandle,
         touch: Cst816Touch<'static>,
         backlight: Backlight<'static>,
     ) -> Self {
         let external_before =
             esp_alloc::HEAP.free_caps(esp_alloc::MemoryCapability::External.into());
         let fb = alloc_framebuffer();
+        let fb_ptr = &mut fb.0 as *mut u8 as usize;
         let external_after =
             esp_alloc::HEAP.free_caps(esp_alloc::MemoryCapability::External.into());
         let drop = external_before.saturating_sub(external_after);
@@ -281,12 +294,19 @@ impl BoardSurface {
         );
 
         Self {
-            display,
+            handle,
+            fb_ptr,
             touch,
             backlight,
             buffer: fb,
             shadow,
             shadow_valid,
+            pending_rects: [(0, 0, 0, 0); MAX_FLUSH_RECTS],
+            pending_len: 0,
+            submitted_rects: [(0, 0, 0, 0); MAX_FLUSH_RECTS],
+            submitted_len: 0,
+            in_flight: false,
+            deferred_err: false,
             pending_events: [const { None }; 8],
             event_head: 0,
             event_len: 0,
@@ -329,54 +349,12 @@ impl BoardSurface {
         event
     }
 
-    /// S3: copies `rect` from the framebuffer into the shadow and
-    /// marks every scan block fully covered by the rect valid.
-    /// Called ONLY after `write_window(rect)` succeeded, so the
-    /// shadow never claims bytes the panel did not receive; edge
-    /// blocks only partially covered keep their previous bit
-    /// (conservative: a later flush re-sends them).
-    fn copy_to_shadow(&mut self, rect: PhysicalRect) {
-        if rect.is_empty() {
-            return;
-        }
-        let x0 = rect.x() as usize;
-        let y0 = rect.y() as usize;
-        let w = rect.width() as usize;
-        let h = rect.height() as usize;
-        let seg_lo = x0 * 2;
-        let seg_hi = seg_lo + w * 2;
-        {
-            let fb = &self.buffer.0;
-            let shadow = &mut self.shadow.0;
-            for row in 0..h {
-                let start = (y0 + row) * ROW_STRIDE_BYTES + seg_lo;
-                shadow[start..start + w * 2].copy_from_slice(&fb[start..start + w * 2]);
-            }
-        }
-        let first_k = seg_lo / SCAN_CHUNK_BYTES;
-        let last_k = (seg_hi - 1) / SCAN_CHUNK_BYTES;
-        for row in 0..h {
-            let y = y0 + row;
-            for k in first_k..=last_k {
-                let (blk_lo, blk_hi) = block_range(k);
-                if blk_lo >= seg_lo && blk_hi <= seg_hi {
-                    let bit = y * BLOCKS_PER_ROW + k;
-                    self.shadow_valid[bit >> 6] |= 1u64 << (bit & 63);
-                }
-            }
-        }
-    }
-
-    /// S3: clears the validity bits of every scan block intersecting
+    /// Clears the validity bits of every scan block intersecting
     /// `rect`, word-wise (a rect row spans at most
-    /// BLOCKS_PER_ROW = 12 bits, i.e. <= 2 words). The direct-push
-    /// path uses this instead of `copy_to_shadow`: cleared bits
-    /// force the next small-area scan to re-send those blocks,
-    /// preserving the invariant that a scan may only skip blocks
-    /// whose shadow bytes the panel provably shows. Clearing is
-    /// always safe (worst case: a redundant re-send), so unlike
-    /// `copy_to_shadow` it does not need the write to have
-    /// succeeded — it is still called from the Ok arm for symmetry.
+    /// BLOCKS_PER_ROW = 12 bits, i.e. <= 2 words), called from the
+    /// CPU1 ack Ok arm only: the panel provably shows those blocks,
+    /// and clearing forces any future scan to re-send them rather
+    /// than trusting stale shadow bytes.
     fn invalidate_rect(&mut self, rect: PhysicalRect) {
         if rect.is_empty() {
             return;
@@ -406,175 +384,102 @@ impl BoardSurface {
 }
 
 impl BoardSurface {
-    /// Scan path of `flush`, split into its own `#[inline(never)]`
-    /// function so the scan/copy hot loop keeps the pure-scan code
-    /// layout (measured 1.302 ms) inside a binary that also
-    /// contains the direct path. IRAM placement via build.rs
-    /// patterns (`flush_scan`/`write_pushed`/`copy_to_shadow`).
-    #[inline(never)]
-    fn flush_scan(
-        &mut self,
-        area: PhysicalRect,
-        scanned_chunks: u64,
-    ) -> Result<(), RenderError> {
-        let x0 = area.x() as usize;
-        let y0 = area.y() as usize;
-        let w = area.width() as usize;
-        let h = area.height() as usize;
-        let scanned_bytes = w * h * 2;
-        // S3 scan: memcmp the pushed rect against the shadow in
-        // 64 B blocks (the chunk size display.rs streams, per
-        // row, at ROW_STRIDE_BYTES). A block counts as changed
-        // when its validity bit is clear or its bytes differ.
-        let mut changed_bytes = 0usize;
-        let mut bbox: Option<(usize, usize, usize, usize)> = None;
-        {
-            let fb = &self.buffer.0;
-            let shadow = &self.shadow.0;
-            for row in 0..h {
-                let y = y0 + row;
-                let seg_lo = x0 * 2;
-                let seg_hi = seg_lo + w * 2;
-                let row_base = y * ROW_STRIDE_BYTES;
-                let first_k = seg_lo / SCAN_CHUNK_BYTES;
-                let last_k = (seg_hi - 1) / SCAN_CHUNK_BYTES;
-                for k in first_k..=last_k {
-                    let (blk_lo, blk_hi) = block_range(k);
-                    let lo = blk_lo.max(seg_lo);
-                    let hi = blk_hi.min(seg_hi);
-                    let bit = y * BLOCKS_PER_ROW + k;
-                    let valid = (self.shadow_valid[bit >> 6] >> (bit & 63)) & 1 == 1;
-                    if !valid
-                        || fb[row_base + lo..row_base + hi]
-                            != shadow[row_base + lo..row_base + hi]
-                    {
-                        changed_bytes += hi - lo;
-                        let px_lo = lo / 2;
-                        let px_hi = hi / 2;
-                        bbox = Some(match bbox {
-                            None => (px_lo, y, px_hi, y + 1),
-                            Some((bx0, by0, bx1, by1)) => (
-                                bx0.min(px_lo),
-                                by0.min(y),
-                                bx1.max(px_hi),
-                                by1.max(y + 1),
-                            ),
-                        });
-                    }
-                }
-            }
+    /// Hands the queued rects to the CPU1 flush core as ONE job.
+    /// Precondition (enforced by callers): no job is in flight —
+    /// the queue is single-slot, so a second submit would overwrite
+    /// the running job. Copies the rects into `submitted_rects`
+    /// first so the ack path can do its bookkeeping after the
+    /// pending queue has been reused.
+    fn submit_pending(&mut self) {
+        if self.pending_len == 0 {
+            return;
         }
-        // Write decision: nothing changed -> skip SPI entirely;
-        // changed >= 7/8 -> legacy full-area write; otherwise a
-        // single bbox write. `t0` brackets only the write.
-        let t0 = Instant::now();
-        let (write_rect, pushed_chunks) = if changed_bytes == 0 {
-            (None, 0)
-        } else if changed_bytes * 8 >= scanned_bytes * 7 {
-            (Some(area), scanned_chunks)
-        } else {
-            match bbox {
-                Some((bx0, by0, bx1, by1)) => match PhysicalRect::new(
-                    bx0 as u16,
-                    by0 as u16,
-                    (bx1 - bx0) as u16,
-                    (by1 - by0) as u16,
-                ) {
-                    Some(rect) => (Some(rect), rect_chunks(rect)),
-                    None => (Some(area), scanned_chunks),
-                },
-                None => (Some(area), scanned_chunks),
-            }
-        };
-        self.write_pushed(area, write_rect, pushed_chunks, scanned_chunks, t0, false)
+        debug_assert!(!self.in_flight, "SURFACE: submit while job in flight");
+        self.submitted_rects = self.pending_rects;
+        self.submitted_len = self.pending_len;
+        self.handle
+            .submit(self.fb_ptr, &self.pending_rects[..self.pending_len]);
+        self.in_flight = true;
+        self.pending_len = 0;
     }
 
-    /// Direct path of `flush`: push mirui's dirty rect as-is.
-    #[inline(never)]
-    fn flush_direct(
-        &mut self,
-        area: PhysicalRect,
-        scanned_chunks: u64,
-    ) -> Result<(), RenderError> {
-        let t0 = Instant::now();
-        self.write_pushed(area, Some(area), scanned_chunks, scanned_chunks, t0, true)
-    }
-
-    /// Shared write tail for both flush paths: stream the rect,
-    /// maintain the shadow on success (copy for scan, invalidate
-    /// for direct), and emit the throttled FLUSH_MS log line.
-    fn write_pushed(
-        &mut self,
-        area: PhysicalRect,
-        write_rect: Option<PhysicalRect>,
-        pushed_chunks: u64,
-        scanned_chunks: u64,
-        t0: Instant,
-        direct: bool,
-    ) -> Result<(), RenderError> {
-        let result = match write_rect {
-            Some(rect) => {
-                let fb = &self.buffer.0;
-                self.display.write_window(rect, fb)
-            }
-            None => Ok(()),
-        };
-        let dt_us = Instant::now().duration_since_epoch().as_micros()
-            - t0.duration_since_epoch().as_micros();
+    /// Waits for the in-flight CPU1 job and applies its outcome.
+    /// Ok: shadow validity of every submitted rect is invalidated
+    /// (the direct-push bookkeeping the old synchronous
+    /// `write_pushed` Ok arm did) and the throttled `FLUSH_MS`
+    /// line is logged with the worker-measured `last_flush_us`.
+    /// Err: shadow untouched (retry re-sends), `FLUSH_ERR` logged
+    /// with the worker error count, `Err(BackendFailure)` returned
+    /// so mirui rejects and retries the whole frame.
+    fn ack_in_flight(&mut self) -> Result<(), RenderError> {
+        if !self.in_flight {
+            return Ok(());
+        }
+        let submitted = self.submitted_rects;
+        let count = self.submitted_len;
+        let result = self.handle.wait_done();
+        self.in_flight = false;
+        self.submitted_len = 0;
         match result {
             Ok(()) => {
-                // Shadow maintenance ONLY here, after a successful
-                // write: a partial SPI error leaves the shadow
-                // untouched (no partial marking either), so the
-                // stale bytes still compare as changed and mirui's
-                // retry re-sends them. Direct-push areas invalidate
-                // their blocks instead of copying (see the callers).
-                if let Some(rect) = write_rect {
-                    if direct {
+                let mut pushed_chunks = 0u64;
+                for &(x, y, w, h) in &submitted[..count] {
+                    if let Some(rect) = PhysicalRect::new(x, y, w, h) {
+                        pushed_chunks += rect_chunks(rect);
                         self.invalidate_rect(rect);
-                    } else {
-                        self.copy_to_shadow(rect);
                     }
                 }
-                // FLUSH_MS instrumentation (plan Step 3): at most one
-                // aggregate line per second. `full_est` scales this
-                // write's measured time by FULL_FRAME_CHUNKS /
-                // scanned chunks; `chunks` reports what was actually
-                // pushed (0 on a diff-skip, bbox chunks on a bbox
-                // write, scanned chunks on a direct/full write).
-                let now_us = t0.duration_since_epoch().as_micros();
+                let dt_us = self.handle.last_flush_us();
+                let now_us = Instant::now().duration_since_epoch().as_micros();
                 if now_us >= self.last_flush_log_us + FLUSH_LOG_INTERVAL_US {
                     self.last_flush_log_us = now_us;
+                    let scanned_chunks = pushed_chunks.max(1);
                     let full_est_us =
-                        dt_us.saturating_mul(FULL_FRAME_CHUNKS) / scanned_chunks.max(1);
+                        dt_us.saturating_mul(FULL_FRAME_CHUNKS) / scanned_chunks;
                     esp_println::println!(
-                        "FLUSH_MS last={}ms full_est={}ms chunks={} scanned={}",
+                        "FLUSH_MS last={}ms full_est={}ms chunks={} scanned={} rects={} err_count={}",
                         dt_us / 1000,
                         full_est_us / 1000,
                         pushed_chunks,
-                        scanned_chunks
+                        pushed_chunks,
+                        count,
+                        self.handle.error_count()
                     );
                 }
                 Ok(())
             }
-            Err(e) => {
-                // Never swallowed silently: a silent retry loop would be
-                // indistinguishable from a byte-order fault (plan §4.1).
-                // `PhysicalRect` has no `byte_len()` (mirui
-                // types/physical_rect.rs); RGB565 bytes = w*h*2.
-                // Scan path: shadow deliberately NOT updated, so the
-                // retry re-sends. Direct path: nothing recorded.
-                let byte_len = area.width() as usize * area.height() as usize * 2;
+            Err(()) => {
+                // Never swallowed silently: a silent retry loop would
+                // be indistinguishable from a byte-order fault.
+                let byte_len: usize = submitted[..count]
+                    .iter()
+                    .map(|&(_, _, w, h)| w as usize * h as usize * 2)
+                    .sum();
                 esp_println::println!(
-                    "[WARN][{}] FLUSH_ERR area={:?} len={} err={:?}",
+                    "[WARN][{}] FLUSH_ERR rects={} len={} err_count={}",
                     module_path!(),
-                    area,
+                    count,
                     byte_len,
-                    e
+                    self.handle.error_count()
                 );
                 Err(RenderError::BackendFailure)
             }
         }
+    }
+
+    /// Frees the single queue slot if a job is in flight, then
+    /// submits the pending rects. Used mid-frame (`flush` queue
+    /// full) and by `end_flush`. A failed ack is stashed in
+    /// `deferred_err` (`flush`/`end_flush` always return Ok here);
+    /// the next `begin_flush` re-reports it as `Err`.
+    fn submit_pending_after_ack(&mut self) {
+        if self.pending_len == 0 {
+            return;
+        }
+        if self.in_flight && self.ack_in_flight().is_err() {
+            self.deferred_err = true;
+        }
+        self.submit_pending();
     }
 }
 
@@ -605,13 +510,20 @@ impl Surface for BoardSurface {
     }
 
     fn begin_flush(&mut self) -> Result<(), RenderError> {
-        // Synchronous GDMA transport (`display.rs` SpiDmaBus): no
-        // transfer is ever outstanding when this runs, so nothing to
-        // wait for. No D-Cache Clean either: the DMA source is the
-        // DRAM bounce buffer the CPU filled this call, never the
-        // PSRAM framebuffer directly. (An async path reading PSRAM
-        // directly would have to Clean here or at issue time.)
-        Ok(())
+        // Acknowledge the previous frame's CPU1 job: Ok invalidates
+        // the submitted rects' shadow blocks (and logs FLUSH_MS);
+        // Err returns BackendFailure so mirui rejects this frame
+        // and retries it whole (the failed rects were not recorded
+        // as pushed). A mid-frame ack failure stashed by `flush` /
+        // `end_flush` is re-reported here (it was already logged as
+        // FLUSH_ERR at ack time). No D-Cache Clean: CPU1 still
+        // copies from the PSRAM framebuffer into the DRAM bounce
+        // buffer itself, cache-coherently.
+        if self.deferred_err {
+            self.deferred_err = false;
+            return Err(RenderError::BackendFailure);
+        }
+        self.ack_in_flight()
     }
 
     fn flush(&mut self, area: PhysicalRect) -> Result<(), RenderError> {
@@ -623,25 +535,35 @@ impl Surface for BoardSurface {
                 && area.y() as u32 + area.height() as u32 <= PHYS_H as u32,
             "SURFACE: flush area outside panel bounds"
         );
-
-        let scanned_chunks = rect_chunks(area);
-        // Direct push: this firmware has no `flush-shadow` build, so
-        // the scan path (`flush_scan`, kept for reference) is not
-        // selected.
-        self.flush_direct(area, scanned_chunks)
+        // Queue full: free the single CPU1 slot (wait + ack the
+        // in-flight job, if any) and submit the full batch, so this
+        // rect always has a pending slot. Transport errors are NOT
+        // reported from here — `flush` always returns Ok and the
+        // failure surfaces at the next `begin_flush` (deferred_err
+        // for a mid-frame ack, direct ack otherwise).
+        if self.pending_len >= MAX_FLUSH_RECTS {
+            self.submit_pending_after_ack();
+        }
+        self.pending_rects[self.pending_len] =
+            (area.x(), area.y(), area.width(), area.height());
+        self.pending_len += 1;
+        Ok(())
     }
 
     fn end_flush(&mut self) -> Result<(), RenderError> {
-        // Single buffer: the frame is already in place when `flush`
-        // returns (mirui's mirror step is a no-op at count 1), so
-        // there is no presentation swap to do here.
+        // Single buffer: the frame is already in place. Submit the
+        // queued rects as one CPU1 job (waiting out any in-flight
+        // job first when this frame overflowed the queue mid-way);
+        // the job's outcome is acknowledged at `begin_flush`.
+        self.submit_pending_after_ack();
         Ok(())
     }
 
     fn abort_flush(&mut self) {
-        // Blocking transport: nothing in flight to release. Already
-        // written pixels are not rolled back; the App retains the dirty
-        // rect and retries next frame.
+        // No-op by design: an in-flight CPU1 job keeps running to
+        // completion (its pixels land on the panel), and any
+        // failure it reports is deferred to the next `begin_flush`,
+        // which returns Err so mirui retries the frame.
     }
 
     /// Reset-on-`None` read-once-per-drain machine (plan Step 3 / §9;

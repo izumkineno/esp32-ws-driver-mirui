@@ -6,8 +6,9 @@
 //! `try_step`, internal heap and PSRAM usage, flash partition size
 //! (read once at boot), SD card capacity (1-bit bitbang probe,
 //! cached on success, retried every 5 s while absent), battery
-//! ADC (1 Hz), and uptime. CPU1 reads 0 — this is a single-task
-//! firmware; the field is structural.
+//! ADC (1 Hz), and uptime. CPU1 runs the display flush worker; its
+//! busy fraction comes from the flush queue's cumulative `busy_us`
+//! delta over the same 1 s window.
 
 #![no_std]
 #![no_main]
@@ -57,6 +58,7 @@ async fn main(_spawner: Spawner) -> ! {
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
     let peripherals = esp_hal::init(config);
     let board_parts = esp::board::init(peripherals);
+    let flush = board_parts.flush;
     let heap_internal_total = board_parts.heap_internal_total;
     let psram_total = board_parts.psram_total;
     esp_println::println!(
@@ -123,6 +125,7 @@ async fn main(_spawner: Spawner) -> ! {
     let mut window_busy_us: u64 = 0;
     let boot_us = esp::board::board_uptime_ns() / 1000;
     let mut last_snap_us = boot_us;
+    let mut last_cpu1_busy_us: u64 = flush.busy_us();
     let mut last_sd_us = boot_us;
     let mut last_log_us = boot_us;
     let mut last_tick_us = boot_us;
@@ -164,6 +167,16 @@ async fn main(_spawner: Spawner) -> ! {
         let elapsed_us = now_us.saturating_sub(last_snap_us);
         if elapsed_us >= 1_000_000 {
             let cpu0 = logic::monitor::cpu_pct(window_busy_us, elapsed_us);
+            // CPU1 busy over this window: delta of the flush
+            // worker's cumulative busy counter (its own Instant
+            // accounting inside the job loop).
+            let cpu1_busy_now = flush.busy_us();
+            // busy_us counter is u32-backed (no AtomicU64 on Xtensa):
+            // delta in wrapping u32 space, then widen.
+            let cpu1_busy_delta =
+                (cpu1_busy_now as u32).wrapping_sub(last_cpu1_busy_us as u32) as u64;
+            let cpu1 = logic::monitor::cpu_pct(cpu1_busy_delta, elapsed_us);
+            last_cpu1_busy_us = cpu1_busy_now;
             // SD retry every 5 s while absent; cached forever once found.
             if sd_mib.is_none() && now_us.saturating_sub(last_sd_us) >= 5_000_000 {
                 match sd_probe.probe() {
@@ -184,7 +197,7 @@ async fn main(_spawner: Spawner) -> ! {
             let (pct, state) = gauge.update(mv);
             let snap = MonitorSnapshot {
                 cpu0_pct: cpu0,
-                cpu1_pct: 0,
+                cpu1_pct: cpu1,
                 heap_used_kib: used_kib(heap_internal_total, esp_alloc::MemoryCapability::Internal),
                 heap_total_kib: heap_internal_total / 1024,
                 psram_used_kib: used_kib(psram_total, esp_alloc::MemoryCapability::External),

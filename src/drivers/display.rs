@@ -25,6 +25,10 @@
 //! surface format `RGB565Swapped`<->`RGB565` for green breakup (plan
 //! §4.1) — both are one-line changes at the cited sites.
 
+use core::{
+    cell::UnsafeCell,
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering},
+};
 use esp_hal::{
     delay::Delay,
     dma::{DmaDescriptor, DmaRxBuf, DmaTxBuf},
@@ -32,9 +36,10 @@ use esp_hal::{
         interconnect::{PeripheralInput, PeripheralOutput},
         Level, Output, OutputConfig, OutputPin,
     },
-    peripherals::{DMA_CH1, SPI2},
+    peripherals::{CPU_CTRL, DMA_CH1, SPI2},
     spi::master::{Address, Command, Config as SpiConfig, DataMode, Spi, SpiDmaBus},
-    time::Rate,
+    system::{CpuControl, Stack},
+    time::{Instant, Rate},
     Blocking,
 };
 use mirui::types::PhysicalRect;
@@ -70,7 +75,8 @@ struct DmaBounce<const N: usize>([u8; N]);
 
 static mut TX_BOUNCE: DmaBounce<DMA_TX_BUF_BYTES> = DmaBounce([0; DMA_TX_BUF_BYTES]);
 static mut TX_DESCRIPTORS: [DmaDescriptor; 16] = [DmaDescriptor::EMPTY; 16];
-/// `write_window` gather staging (CPU-only): consecutive
+/// `write_window` gather staging (CPU1-only after the flush-core
+/// handover; see the single-accessor note below): consecutive
 /// framebuffer rows are copied into one chunk here, then a single
 /// `half_duplex_write` hands the chunk to `SpiDmaBus`, which copies
 /// it into `TX_BOUNCE`. Plain static `.bss` (internal DRAM) is
@@ -79,6 +85,12 @@ static mut TX_DESCRIPTORS: [DmaDescriptor; 16] = [DmaDescriptor::EMPTY; 16];
 static mut CHUNK_BUF: DmaBounce<CHUNK_BUF_BYTES> = DmaBounce([0; CHUNK_BUF_BYTES]);
 static mut RX_BOUNCE: DmaBounce<DMA_RX_BUF_BYTES> = DmaBounce([0; DMA_RX_BUF_BYTES]);
 static mut RX_DESCRIPTORS: [DmaDescriptor; 2] = [DmaDescriptor::EMPTY; 2];
+/// Single-accessor invariant for `TX_BOUNCE` / `CHUNK_BUF` /
+/// `RX_BOUNCE` / the descriptor sets above: `dma_bus()` only borrows
+/// them to build the bus during [`init`] on CPU0, strictly before
+/// CPU1 is started. From [`start_flush_core`] on, the whole
+/// `St77916Display` (which owns the only `&'static mut` views of
+/// these statics) lives on CPU1 and CPU0 never touches them again.
 
 /// Builds the synchronous DMA bus over an already pin-routed
 /// blocking SPI (all runtime + init transfers are sync-waited, so
@@ -290,7 +302,13 @@ impl St77916Display {
     /// `physical_size` before calling `flush`); empty rects are a no-op
     /// (the `x0 + w - 1` window math would underflow). Debug builds
     /// assert the bounds below; release builds rely on mirui clipping.
-    pub fn write_window(
+    /// CPU1 ONLY since the flush-core migration: call this only from
+    /// the [`flush_worker`] loop (via [`FlushHandle::submit`]); CPU0
+    /// must never call it (single-accessor invariant above). Errors
+    /// propagate to the submitter as the job result — no logging on
+    /// this path, because the bare CPU1 core must not touch
+    /// `esp_println!` (interrupts off, cross-core logging unproven).
+    pub(crate) fn write_window(
         &mut self,
         area: PhysicalRect,
         fb: &[u8],
@@ -325,11 +343,6 @@ impl St77916Display {
             &[],
         );
         if let Err(error) = command_result {
-            esp_println::println!(
-                "[WARN][{}] DISPLAY: color command failed: {:?}",
-                module_path!(),
-                error
-            );
             self.cs.set_high();
             return Err(error);
         }
@@ -379,11 +392,6 @@ impl St77916Display {
                 )
             };
             if let Err(error) = write_result {
-                esp_println::println!(
-                    "[WARN][{}] DISPLAY: pixel write failed: {:?}",
-                    module_path!(),
-                    error
-                );
                 self.cs.set_high();
                 return Err(error);
             }
@@ -392,6 +400,270 @@ impl St77916Display {
 
         self.cs.set_high();
         Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CPU1 flush core: single-slot SPSC queue over the same synchronous
+// `write_window` loop, moved wholesale onto the app core.
+//
+// Protocol (one job in flight at most):
+// - CPU0 producer (`submit`): writes the job, then `pending` Release.
+// - CPU1 consumer (`flush_worker`): Acquire-loads `pending`, reads the
+//   job, runs every rect through `write_window` in order (stopping at
+//   the first error; no SPI traffic is inserted between jobs), then
+//   Release-stores the outcome into `done` (0 none / 1 ok / 2 err).
+// - CPU0 consumer (`poll_done`/`wait_done`): Acquire-swaps `done` back
+//   to 0 and maps it to `Option<Result>`. Only after that take may the
+//   producer write the next job — that is what makes the plain
+//   `UnsafeCell<FlushJob>` race-free without locks.
+// The worker is a bare loop: no embassy/esp_rtos, no `esp_println!`;
+// only atomics, `spin_loop` and `Instant::now()` (systimer register
+// reads on ESP32-S3; the timestamp scaler is written once by
+// `esp_hal::init` on CPU0 before CPU1 starts and read-only after).
+// ---------------------------------------------------------------------------
+
+/// Framebuffer length in bytes, derived from the panel geometry
+/// (the worker rebuilds `&[u8]` of exactly this length from the raw
+/// PSRAM pointer carried in each job).
+pub const FB_LEN: usize = LCD_WIDTH * LCD_HEIGHT * 2;
+/// Maximum rects per flush job (queue slot capacity).
+pub const FLUSH_MAX_RECTS: usize = 8;
+/// CPU1 stack size. The worker's live frames are shallow
+/// (`write_window` stages chunks in the static `CHUNK_BUF`, not on
+/// the stack), so the esp-hal example's 8 KiB leaves ample headroom.
+const FLUSH_CORE_STACK_BYTES: usize = 8192;
+
+const FLUSH_DONE_NONE: u8 = 0;
+const FLUSH_DONE_OK: u8 = 1;
+const FLUSH_DONE_ERR: u8 = 2;
+
+/// One flush job: PSRAM framebuffer address (`*mut u8 as usize`,
+/// stored so the slot stays a plain-word copy) plus up to
+/// [`FLUSH_MAX_RECTS`] rects as `(x0, y0, w, h)` — the same meaning
+/// as `write_window`'s `PhysicalRect` fields.
+struct FlushJob {
+    fb: usize,
+    n_rects: u8,
+    rects: [(u16, u16, u16, u16); FLUSH_MAX_RECTS],
+}
+
+/// Single-slot SPSC queue (see the protocol note above). Lives in
+/// one `static mut`, mirroring the DMA bounce statics.
+pub struct FlushQueue {
+    job: UnsafeCell<FlushJob>,
+    pending: AtomicBool,
+    done: AtomicU8,
+    busy_us: AtomicU32,
+    last_flush_us: AtomicU32,
+    error_count: AtomicU32,
+}
+
+// SAFETY: `job` is only touched under the pending/done atomic
+// handshake (producer writes while `done == 0` and no job is in
+// flight; worker reads after Acquire-loading `pending` and before
+// Release-storing `done`), so concurrent `&FlushQueue` sharing
+// across cores cannot alias the slot unsynchronized.
+unsafe impl Sync for FlushQueue {}
+
+static mut FLUSH_QUEUE: FlushQueue = FlushQueue {
+    job: UnsafeCell::new(FlushJob {
+        fb: 0,
+        n_rects: 0,
+        rects: [(0, 0, 0, 0); FLUSH_MAX_RECTS],
+    }),
+    pending: AtomicBool::new(false),
+    done: AtomicU8::new(FLUSH_DONE_NONE),
+    busy_us: AtomicU32::new(0),
+    last_flush_us: AtomicU32::new(0),
+    error_count: AtomicU32::new(0),
+};
+
+static mut FLUSH_CORE_STACK: Stack<FLUSH_CORE_STACK_BYTES> = Stack::new();
+
+/// CPU0-side handle to the flush queue. Single producer: call
+/// `submit` only from one context, and only after the previous job
+/// was taken via `poll_done`/`wait_done`.
+pub struct FlushHandle(pub &'static FlushQueue);
+
+impl FlushHandle {
+    /// Queues one flush job and returns immediately. `rects` holds
+    /// at most [`FLUSH_MAX_RECTS`] panel-clipped `(x0, y0, w, h)`
+    /// rects; `fb` is the PSRAM framebuffer as `*mut u8 as usize`
+    /// and must stay alive + unmodified until the job is taken.
+    /// Precondition: the previous job's result has been taken
+    /// (via `wait_done`/`poll_done`) before resubmitting — the
+    /// assert below catches the finished-but-untaken case.
+    pub fn submit(&self, fb: usize, rects: &[(u16, u16, u16, u16)]) {
+        assert!(
+            rects.len() <= FLUSH_MAX_RECTS,
+            "DISPLAY: flush job exceeds FLUSH_MAX_RECTS"
+        );
+        assert_eq!(
+            self.0.done.load(Ordering::Acquire),
+            FLUSH_DONE_NONE,
+            "DISPLAY: submit while previous flush job not taken"
+        );
+        let n = rects.len();
+        // SAFETY: single producer + previous result taken
+        // (precondition), so the worker is not reading the slot.
+        let job = unsafe { &mut *self.0.job.get() };
+        job.fb = fb;
+        job.n_rects = n as u8;
+        job.rects[..n].copy_from_slice(rects);
+        self.0.pending.store(true, Ordering::Release);
+    }
+
+    /// Non-blocking result take: `None` = no job finished yet (or
+    /// the result was already taken); `Some(Ok(()))` / `Some(Err(()))`
+    /// = the finished job's outcome, consumed exactly once.
+    pub fn poll_done(&self) -> Option<Result<(), ()>> {
+        match self.0.done.swap(FLUSH_DONE_NONE, Ordering::Acquire) {
+            FLUSH_DONE_NONE => None,
+            FLUSH_DONE_OK => Some(Ok(())),
+            _ => Some(Err(())),
+        }
+    }
+
+    /// Spins (`spin_loop`) until the in-flight job's result lands,
+    /// then returns it (consuming the `done` state like `poll_done`).
+    pub fn wait_done(&self) -> Result<(), ()> {
+        loop {
+            if let Some(result) = self.poll_done() {
+                return result;
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    /// Cumulative CPU1 busy time (microseconds) across finished jobs.
+    pub fn busy_us(&self) -> u64 {
+        // u32-backed counter (Xtensa has no AtomicU64); wraps every
+        // ~71 min of busy time — callers must delta in wrapping space.
+        self.0.busy_us.load(Ordering::Relaxed) as u64
+    }
+
+    /// Duration (microseconds) of the most recent finished job.
+    pub fn last_flush_us(&self) -> u64 {
+        self.0.last_flush_us.load(Ordering::Relaxed) as u64
+    }
+
+    /// Number of failed jobs since boot.
+    pub fn error_count(&self) -> u32 {
+        self.0.error_count.load(Ordering::Relaxed)
+    }
+}
+
+/// Ownership-transfer wrapper for the display hand-off below.
+struct DisplayTransfer(St77916Display);
+
+// SAFETY: sound under the single-accessor invariant — the display
+// is moved wholesale into the CPU1 closure before the core starts
+// (the `start_app_core` entry-pointer Release/Acquire pair orders
+// the hand-off), is never touched from CPU0 again, and its
+// `&'static mut` DMA views (`TX_BOUNCE`, descriptor sets) have no
+// other accessor after that point. It is also never dropped on
+// CPU1 (the worker loop is diverging), so no peripheral-guard
+// teardown runs on the bare core. If `St77916Display` itself
+// proves `Send`, this wrapper is a no-op and can be dropped.
+unsafe impl Send for DisplayTransfer {}
+
+/// Starts CPU1 as the flush core, taking exclusive ownership of an
+/// already-initialized `display` (panel init, including its probe
+/// commands, stays on CPU0 in [`init`]). Call exactly once, after
+/// `esp_hal::init`. The returned handle is the only way CPU0 talks
+/// to the panel afterwards.
+pub fn start_flush_core(cpu_ctrl: CPU_CTRL<'static>, display: St77916Display) -> FlushHandle {
+    // SAFETY: called once before any other access; the queue and
+    // stack statics are single-instance by design (a second call
+    // fails in `start_app_core` with `CoreAlreadyRunning`).
+    let queue: &'static FlushQueue = unsafe { &*core::ptr::addr_of_mut!(FLUSH_QUEUE) };
+    let stack = unsafe { &mut *core::ptr::addr_of_mut!(FLUSH_CORE_STACK) };
+    let transfer = DisplayTransfer(display);
+    let mut cpu_control = CpuControl::new(cpu_ctrl);
+    let guard = cpu_control
+        .start_app_core(stack, move || {
+            flush_worker(queue, transfer.0);
+        })
+        .expect("DISPLAY: failed to start CPU1 flush core");
+    // The worker runs for the lifetime of the firmware; forgetting
+    // the guard keeps CPU1 unparked (dropping it would park the
+    // flush core with no way to hand the display back).
+    core::mem::forget(guard);
+    FlushHandle(queue)
+}
+
+/// CPU1 worker: spin-wait for jobs, flush them one by one. Never
+/// returns. No logging, no embassy/rtos APIs — atomics and
+/// `Instant::now()` only (see the systimer note above).
+fn flush_worker(queue: &'static FlushQueue, mut display: St77916Display) -> ! {
+    loop {
+        while !queue.pending.load(Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+        queue.pending.store(false, Ordering::Relaxed);
+        // Copy the job out first; the producer cannot overwrite the
+        // slot until we Release-store `done` below and CPU0 takes it.
+        let (fb_addr, n_rects, rects) = unsafe {
+            let job = &*queue.job.get();
+            (
+                job.fb,
+                (job.n_rects as usize).min(FLUSH_MAX_RECTS),
+                job.rects,
+            )
+        };
+        let t0 = Instant::now().duration_since_epoch().as_micros();
+        // Validate every rect up front: a bad rect must fail the job
+        // before any SPI traffic (and must never panic this bare
+        // core via out-of-panel slicing in `write_window`).
+        let mut areas = [PhysicalRect::EMPTY; FLUSH_MAX_RECTS];
+        let mut ok = n_rects == 0 || fb_addr != 0;
+        if ok {
+            for (slot, &(x, y, w, h)) in areas[..n_rects].iter_mut().zip(rects.iter()) {
+                let inside = x as u32 + w as u32 <= LCD_WIDTH as u32
+                    && y as u32 + h as u32 <= LCD_HEIGHT as u32;
+                match PhysicalRect::new(x, y, w, h) {
+                    Some(area) if inside => *slot = area,
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if ok && n_rects > 0 {
+            // SAFETY: producer guarantees the framebuffer is a live
+            // `FB_LEN` PSRAM allocation, unmodified until this job's
+            // `done` is taken on CPU0.
+            let fb =
+                unsafe { core::slice::from_raw_parts(fb_addr as *const u8, FB_LEN) };
+            for area in &areas[..n_rects] {
+                if display.write_window(*area, fb).is_err() {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        let elapsed = Instant::now()
+            .duration_since_epoch()
+            .as_micros()
+            .saturating_sub(t0);
+        // Stats first (Relaxed), outcome last (Release): a CPU0
+        // observer that Acquire-takes `done` sees fresh counters.
+        let elapsed32 = elapsed.min(u32::MAX as u64) as u32;
+        queue.last_flush_us.store(elapsed32, Ordering::Relaxed);
+        queue.busy_us.fetch_add(elapsed32, Ordering::Relaxed);
+        if !ok {
+            queue.error_count.fetch_add(1, Ordering::Relaxed);
+        }
+        queue.done.store(
+            if ok {
+                FLUSH_DONE_OK
+            } else {
+                FLUSH_DONE_ERR
+            },
+            Ordering::Release,
+        );
     }
 }
 

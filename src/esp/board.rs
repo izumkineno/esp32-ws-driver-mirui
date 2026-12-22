@@ -55,8 +55,12 @@ use esp_hal::{
     time::Rate,
 };
 
-use crate::drivers::{backlight::Backlight, display, touch::Cst816Touch};
-use crate::esp::surface::BoardSurface;
+use crate::drivers::{
+    backlight::Backlight,
+    display::{self, FlushHandle},
+    touch::Cst816Touch,
+};
+use super::surface::BoardSurface;
 use mirui::prelude::plugin::Plugin;
 use mirui::prelude::*;
 
@@ -67,9 +71,14 @@ pub const FLASH_TOTAL_BYTES: u32 = 16 * 1024 * 1024;
 
 /// Everything [`init`] built, handed to firmware `main` (wave 2 wiring).
 pub struct BoardPeripherals {
-    /// Fully constructed Tier-2 mirui surface (display + touch +
-    /// backlight + double PSRAM framebuffers). Pass to `App::builder`.
+    /// Fully constructed Tier-2 mirui surface (CPU1 flush handle +
+    /// touch + backlight + double PSRAM framebuffers). Pass to
+    /// `App::builder`.
     pub surface: BoardSurface,
+    /// CPU0 end of the CPU1 flush queue (same static queue the
+    /// surface submits through), for the cpu1 busy accounting in
+    /// firmware `main`.
+    pub flush: FlushHandle,
     /// Internal-heap free bytes captured immediately after BOTH heap
     /// registrations and BEFORE any framebuffer allocation (plan Step 3
     /// capture point) — the sampler's `heap_internal_total` source.
@@ -268,6 +277,13 @@ pub fn init(peripherals: Peripherals) -> BoardPeripherals {
         "[INFO][{}] BOARD: ST77916 panel initialized",
         module_path!()
     );
+    // Move the initialized panel to CPU1: the flush worker owns the
+    // QSPI bus from here on; CPU0 only submits jobs via the handle.
+    let flush = display::start_flush_core(peripherals.CPU_CTRL, display);
+    esp_println::println!(
+        "[INFO][{}] BOARD: CPU1 flush core started",
+        module_path!()
+    );
 
     // Touch reset pulse on EXIO_PIN1 while keeping LCD reset released,
     // then hand the I2C bus to the touch driver — mirror esp_slint
@@ -286,9 +302,10 @@ pub fn init(peripherals: Peripherals) -> BoardPeripherals {
 
     // Surface construction allocates + asserts the PSRAM framebuffer
     // (plan Option A1, §4.6f) — after the totals capture above.
-    let surface = BoardSurface::new(display, touch, backlight);
+    let surface = BoardSurface::new(FlushHandle(flush.0), touch, backlight);
 
     BoardPeripherals {
+        flush,
         surface,
         heap_internal_total,
         psram_total,
