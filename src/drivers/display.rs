@@ -42,19 +42,41 @@ use mirui::types::PhysicalRect;
 pub const LCD_WIDTH: usize = 360;
 pub const LCD_HEIGHT: usize = 360;
 
-/// GDMA bounce capacities. TX holds one full panel row
-/// (360 px * 2 B = 720 B) so `write_window` issues one DMA transfer
-/// per row instead of 64 B FIFO chunks; RX only serves the 4-byte
-/// ID probe during init. Each GDMA descriptor covers <= 4095 B, so
-/// the descriptor counts below are comfortably above the minimum.
-const DMA_TX_BUF_BYTES: usize = 1024;
+/// GDMA bounce capacities. TX holds one gather chunk (see
+/// `write_window`) so pixel data issues one DMA transfer per chunk
+/// of up to 45 full-width rows (360 px * 2 B = 720 B/row, 32400 B)
+/// instead of one per row; RX only serves the 4-byte ID probe
+/// during init. Each GDMA descriptor covers <= 4095 B, so a 32 KiB
+/// TX bounce needs >= 9 descriptors (8 * 4095 = 32760 B); 16 are
+/// provided for headroom, which also covers burst alignment
+/// shrinking the per-descriptor chunk below 4095 B.
+///
+/// `DMA_MAX_XFER_BYTES` is esp-hal's hard per-transfer cap:
+/// `SpiDma` rejects larger writes with
+/// `Error::MaxDmaTransferSizeExceeded` (`MAX_DMA_SIZE` = 32736,
+/// esp-hal-1.1.1 `src/spi/master/dma.rs:29,382-384`), which is
+/// *below* the 32 KiB capacities here. Chunk row counts are
+/// therefore derived from this cap: the literal
+/// `32768 / (w * 2)` rows would produce a 32768 B chunk whenever
+/// `w * 2` divides 32768 (e.g. w = 64/128/256 with enough height)
+/// and fail mid-rect. At full width both formulas give 45 rows.
+const DMA_MAX_XFER_BYTES: usize = 32736;
+const CHUNK_BUF_BYTES: usize = 32 * 1024;
+const DMA_TX_BUF_BYTES: usize = CHUNK_BUF_BYTES;
 const DMA_RX_BUF_BYTES: usize = 64;
 
 #[repr(align(4))]
 struct DmaBounce<const N: usize>([u8; N]);
 
 static mut TX_BOUNCE: DmaBounce<DMA_TX_BUF_BYTES> = DmaBounce([0; DMA_TX_BUF_BYTES]);
-static mut TX_DESCRIPTORS: [DmaDescriptor; 4] = [DmaDescriptor::EMPTY; 4];
+static mut TX_DESCRIPTORS: [DmaDescriptor; 16] = [DmaDescriptor::EMPTY; 16];
+/// `write_window` gather staging (CPU-only): consecutive
+/// framebuffer rows are copied into one chunk here, then a single
+/// `half_duplex_write` hands the chunk to `SpiDmaBus`, which copies
+/// it into `TX_BOUNCE`. Plain static `.bss` (internal DRAM) is
+/// enough — this buffer is never DMA-accessed directly, unlike
+/// `TX_BOUNCE`, which must stay in DMA-capable DRAM.
+static mut CHUNK_BUF: DmaBounce<CHUNK_BUF_BYTES> = DmaBounce([0; CHUNK_BUF_BYTES]);
 static mut RX_BOUNCE: DmaBounce<DMA_RX_BUF_BYTES> = DmaBounce([0; DMA_RX_BUF_BYTES]);
 static mut RX_DESCRIPTORS: [DmaDescriptor; 2] = [DmaDescriptor::EMPTY; 2];
 
@@ -251,14 +273,18 @@ impl St77916Display {
     /// Streams one physical rect of the RGB565Swapped framebuffer
     /// (`fb`, row stride = [`LCD_WIDTH`] * 2 bytes) to the panel.
     ///
-    /// Per-row GDMA transfer (plan B2 sync): CS goes low before the
-    /// 0x2C memory-write command and stays low across EVERY row of
-    /// the rect; it goes high after the last row — and, on any row
-    /// or command error, BEFORE the error propagates (mirroring
-    /// esp_slint `display/mod.rs:278-299`; never leave CS low
-    /// mid-rect, which would corrupt the next command). Each row
-    /// (<= 720 B) is one synchronous DMA transfer out of the bounce
-    /// buffer (`SpiDmaBus` copies the row slice in and waits).
+    /// Per-chunk GDMA transfer (plan B2 sync): CS goes low before
+    /// the 0x2C memory-write command and stays low across EVERY
+    /// chunk of the rect; it goes high after the last chunk — and,
+    /// on any chunk or command error, BEFORE the error propagates
+    /// (mirroring esp_slint `display/mod.rs:278-299`; never leave
+    /// CS low mid-rect, which would corrupt the next command).
+    /// Consecutive rows are sent as one synchronous DMA transfer
+    /// (`SpiDmaBus` copies the chunk into the bounce buffer and
+    /// waits), so a full-width rect costs 8 transfers instead of
+    /// 360. Full-width rows are contiguous in `fb` and stream
+    /// straight from it; partial-width rows are gathered into
+    /// `CHUNK_BUF` first.
     ///
     /// `area` must lie inside the panel (mirui clips dirty rects to
     /// `physical_size` before calling `flush`); empty rects are a no-op
@@ -309,16 +335,50 @@ impl St77916Display {
         }
 
         let row_stride = LCD_WIDTH * 2;
-        for row in 0..h {
-            let row_start = (y0 + row) * row_stride + x0 * 2;
-            let row_bytes = &fb[row_start..row_start + w * 2];
-            if let Err(error) = self.spi.half_duplex_write(
-                DataMode::Quad,
-                Command::None,
-                Address::None,
-                0,
-                row_bytes,
-            ) {
+        let row_bytes_len = w * 2;
+        // Rows per DMA chunk. The count is derived from the smaller
+        // of the gather capacity and esp-hal's per-transfer cap
+        // (`DMA_MAX_XFER_BYTES` < `CHUNK_BUF_BYTES`; see the const
+        // docs), so `chunk_bytes` below can never exceed either
+        // buffer. `w >= 1` here (non-empty rect) and post-clip
+        // `w <= LCD_WIDTH`, so `row_bytes_len <= 720` and this is
+        // >= 45 in practice; `max(1, ..)` only guards the division.
+        let rows_per_chunk =
+            core::cmp::min(CHUNK_BUF_BYTES, DMA_MAX_XFER_BYTES) / row_bytes_len;
+        let rows_per_chunk = rows_per_chunk.max(1);
+        let chunk_buf = unsafe { &mut (*core::ptr::addr_of_mut!(CHUNK_BUF)).0 };
+        let mut row = 0usize;
+        while row < h {
+            let chunk_rows = core::cmp::min(rows_per_chunk, h - row);
+            let chunk_bytes = chunk_rows * row_bytes_len;
+            // Full-width rects are contiguous in `fb`: stream the span
+            // straight from the framebuffer (the bus still copies it
+            // into the bounce, but the gather copy is skipped).
+            let contiguous = x0 == 0 && w == LCD_WIDTH;
+            let write_result = if contiguous {
+                let start = (y0 + row) * row_stride;
+                self.spi.half_duplex_write(
+                    DataMode::Quad,
+                    Command::None,
+                    Address::None,
+                    0,
+                    &fb[start..start + chunk_bytes],
+                )
+            } else {
+                for i in 0..chunk_rows {
+                    let row_start = (y0 + row + i) * row_stride + x0 * 2;
+                    chunk_buf[i * row_bytes_len..(i + 1) * row_bytes_len]
+                        .copy_from_slice(&fb[row_start..row_start + row_bytes_len]);
+                }
+                self.spi.half_duplex_write(
+                    DataMode::Quad,
+                    Command::None,
+                    Address::None,
+                    0,
+                    &chunk_buf[..chunk_bytes],
+                )
+            };
+            if let Err(error) = write_result {
                 esp_println::println!(
                     "[WARN][{}] DISPLAY: pixel write failed: {:?}",
                     module_path!(),
@@ -327,6 +387,7 @@ impl St77916Display {
                 self.cs.set_high();
                 return Err(error);
             }
+            row += chunk_rows;
         }
 
         self.cs.set_high();

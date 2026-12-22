@@ -27,6 +27,16 @@ use mirui::prelude::*;
 
 use crate::logic::model::MonitorSnapshot;
 
+/// 30 Hz presented-frame budget (1000/30 ms). Without pacing a page
+/// that presents on every `try_step` spins at full speed and burns
+/// CPU: measured scroll load (full-frame flush ~11 ms + render per
+/// presented frame) sat at 60-98% cpu0 even with a 60 Hz cap, since
+/// one step nearly fills the 16.7 ms budget. Halving the present
+/// rate halves that duty; fling physics measures real dt, so feel
+/// stays timed correctly. Frames that overrun the budget sleep 0 —
+/// no pacing debt is carried into the next frame.
+const FRAME_BUDGET_US: u64 = 33_333;
+
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     esp_println::println!("[ERROR][{}] PANIC: {}", module_path!(), info);
@@ -122,9 +132,21 @@ async fn main(_spawner: Spawner) -> ! {
         let step_us = (esp::board::board_uptime_ns() / 1000).saturating_sub(step_start_us);
         window_busy_us += step_us;
         match result {
-            Ok(StepOutcome::Presented) => {}
+            Ok(StepOutcome::Presented) => {
+                // Frame pacing: sleep out the remainder of the 30 Hz
+                // budget so back-to-back presented frames don't spin.
+                // `step_us` is the elapsed time since `step_start_us`
+                // and was already added to `window_busy_us` above, so
+                // this sleep stays outside the busy accounting.
+                // `tick_scroll` below measures dt after this sleep, so
+                // physics sees the real elapsed time. Overruns sleep 0.
+                let remaining_us = FRAME_BUDGET_US.saturating_sub(step_us);
+                if remaining_us > 0 {
+                    Timer::after_micros(remaining_us).await;
+                }
+            }
             Ok(StepOutcome::Idle) => {
-                Timer::after_millis(5).await;
+                Timer::after_millis(10).await;
             }
             Ok(StepOutcome::Quit) => break,
             Err(e) => {
