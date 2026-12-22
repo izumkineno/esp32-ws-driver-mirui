@@ -215,6 +215,18 @@ async fn main(_spawner: Spawner) -> ! {
             let cpu1 = logic::monitor::cpu_pct(cpu1_busy_delta, elapsed_us);
             last_cpu1_busy_us = cpu1_busy_now;
             // SD retry every 5 s while absent; cached forever once found.
+            // Liveness: a card pulled while mounted is only
+            // noticed on the next SD operation; probe one root
+            // sector per 5 s so idle pages refresh to NO CARD.
+            if browser.is_mounted() && now_us.saturating_sub(last_sd_us) >= 5_000_000 {
+                if !browser.verify_alive(&handle) {
+                    sd_mib = None;
+                    sd_free_mib = None;
+                    sd_fail = Some(crate::drivers::sd_card::SdFail::BlockRead);
+                    esp_println::println!("[SD] card lost (liveness check failed)");
+                }
+                last_sd_us = now_us;
+            }
             if !browser.is_mounted() && now_us.saturating_sub(last_sd_us) >= 5_000_000 {
                 match browser.ensure_present() {
                     Ok(info) => {

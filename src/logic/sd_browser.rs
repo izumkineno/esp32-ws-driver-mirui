@@ -242,6 +242,28 @@ impl SdBrowser {
         self.mounted
     }
 
+    /// One-sector liveness probe for the mounted card (root dir
+    /// first sector). On failure the mount is invalidated so the
+    /// main loop's 5 s retry reprobes on reinsertion. Called
+    /// periodically from the 1 Hz snapshot block while mounted.
+    pub fn verify_alive(&mut self, handle: &MonitorHandle) -> bool {
+        if !self.mounted {
+            return false;
+        }
+        let alive = match self.fs_probe() {
+            Some((fs, probe)) => {
+                let rl = fs.root_lba();
+                let mut b = [0u8; 512];
+                probe.read_sector(rl, &mut b).is_ok()
+            }
+            None => false,
+        };
+        if !alive {
+            self.invalidate(handle);
+        }
+        alive
+    }
+
     /// Drop all mounted state after a card IO failure (card pulled
     /// or unreadable): clears mirrors/cursors so the main loop's
     /// 5 s ensure_present retry reprobes on reinsertion.
