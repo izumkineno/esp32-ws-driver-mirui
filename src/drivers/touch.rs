@@ -105,8 +105,9 @@ impl<'d> Cst816Touch<'d> {
     }
 
     /// TP_INT asserted level (low with touch data / finger down).
-    /// Free register read - lets the surface skip the I2C sample read
-    /// on idle drains.
+    /// Kept for a future INT-driven sampler; the surface currently
+    /// polls the controller on every drain (see surface.rs).
+    #[allow(dead_code)]
     pub fn interrupt_asserted(&self) -> bool {
         self.interrupt.is_low()
     }

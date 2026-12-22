@@ -225,8 +225,6 @@ pub struct BoardSurface {
     last_y: u16,
     /// `board_uptime` micros of the last `FLUSH_MS` log line (1 s throttle).
     last_flush_log_us: u64,
-    /// Idle-drain counter for the every-16th failsafe touch poll.
-    idle_polls: u32,
 }
 
 impl BoardSurface {
@@ -315,7 +313,6 @@ impl BoardSurface {
             last_x: 0,
             last_y: 0,
             last_flush_log_us: 0,
-            idle_polls: 0,
         }
     }
 
@@ -579,9 +576,9 @@ impl Surface for BoardSurface {
     ///     still set true for the attempt, `was_touching` is held
     ///     unchanged (no false PointerUp / spurious brightness cycle),
     ///     and nothing is queued, then clear-on-no-event applies.
-    /// (b) is gated: when idle (not `was_touching`, TP_INT not asserted)
-    /// only every 16th drain performs the hardware read; other drains
-    /// return `None` immediately (input-phase cost without I2C).
+    /// (b) reads hardware on every drain, no decimation: idle steps
+    /// run at ~10 ms, so skipping reads would miss short taps whose
+    /// down-edge falls between polls (one 6-byte read ~0.2 ms).
     /// (c) ring empty + `drain_exhausted == true` -> clear, return
     ///     `None` (host stops draining this step).
     /// The flag is cleared ONLY on a `None`-returning call ((b) no-event
@@ -602,18 +599,6 @@ impl Surface for BoardSurface {
 
         // (b) Exactly one hardware read for this drain.
         self.drain_exhausted = true;
-        // Interrupt/decimation gate: skip the I2C sample on idle drains
-        // unless TP_INT asserts, a finger is already down, or the
-        // every-16th-drain failsafe poll fires (covers short INT pulses
-        // missed between drains).
-        self.idle_polls = self.idle_polls.wrapping_add(1);
-        if !self.was_touching
-            && self.idle_polls % 16 != 0
-            && !self.touch.interrupt_asserted()
-        {
-            self.drain_exhausted = false;
-            return None;
-        }
         match self.touch.read() {
             Ok(sample) => {
                 let (touching, x, y) = match sample {
