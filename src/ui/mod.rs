@@ -1,7 +1,7 @@
 //! UI layer: the two-page home screen (function list + resource
-//! monitor) as one paint-only mirui component (`home`), its 5x7
-//! bitmap text helpers (`text`), and the app-facing install entry
-//! points (`install`, `font_manager`).
+//! monitor) as four paint-only mirui band components (`home`),
+//! its 5x7 bitmap text helpers (`text`), and the app-facing
+//! install entry points (`install`, `font_manager`).
 
 pub mod home;
 pub mod text;
@@ -22,15 +22,19 @@ pub fn font_manager() -> FontManager {
     ResourceManager::new(MaxSize::Bytes(32 * 1024), Font::default())
 }
 
-/// Register the model seeded with `initial`, register the single
-/// home view, and compose it full-area. Returns the model handle
-/// (the main loop's write path for snapshots and page changes).
+/// Register the model seeded with `initial`, register the four
+/// home band views, and compose them full-area. Returns the
+/// model handle (the main loop's write path for snapshots and
+/// page changes).
 pub fn install<B: Surface, F: RendererFactory<B>>(
     app: &mut App<B, F>,
     initial: MonitorSnapshot,
 ) -> MonitorHandle {
     let handle = app.add_model(MonitorModel::from_snapshot(&initial)).finish();
-    app.with_widget(home::home_demo_render::view());
+    app.with_widget(home::home_header_render::view());
+    app.with_widget(home::home_list_render::view());
+    app.with_widget(home::home_footer_render::view());
+    app.with_widget(home::home_monitor_render::view());
     let root = app.spawn_root().id();
     app.compose(root, home::build_home(handle.clone()));
     MonitorHandle { model: handle }
