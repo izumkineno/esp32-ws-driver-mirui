@@ -51,26 +51,19 @@ impl<'d> BatteryReader<'d> {
     }
 }
 
-/// Running-app partition size in KiB, parsed from the ESP partition
-/// table at flash offset 0x8000 via the ROM spiflash reader (the
-/// bootloader boots the first APP-type entry). Returns 0 on any
-/// failure. No esp-storage dependency: esp-storage 0.10 pairs with a
-/// newer esp-hal than 1.1.1 (requires Rust 1.95), so the table is
-/// parsed directly — entry layout: magic u16 (0x50AA), type u8,
-/// subtype u8, offset u32 LE, size u32 LE, 32 bytes each.
-pub fn flash_used_kib() -> u32 {
+/// (offset, size) of the first APP partition (the bootloader boots
+/// it), parsed from the ESP partition table at flash offset 0x8000
+/// via the ROM spiflash reader. `(0, 0)` on any failure. No
+/// esp-storage dependency: esp-storage 0.10 pairs with a newer
+/// esp-hal than 1.1.1 (requires Rust 1.95), so the table is parsed
+/// directly — entry layout: magic u16 (0x50AA), type u8, subtype u8,
+/// offset u32 LE, size u32 LE, 32 bytes each.
+pub fn flash_partition() -> (u32, u32) {
     const TABLE_OFFSET: u32 = 0x8000;
     const ENTRY_LEN: usize = 32;
     let mut buf = [0u8; 1024];
-    let rc = unsafe {
-        esp_hal::rom::spiflash::esp_rom_spiflash_read(
-            TABLE_OFFSET,
-            buf.as_mut_ptr() as *const u32,
-            buf.len() as u32,
-        )
-    };
-    if rc != 0 {
-        return 0;
+    if !read_flash(TABLE_OFFSET, &mut buf) {
+        return (0, 0);
     }
     for i in 0..buf.len() / ENTRY_LEN {
         let e = &buf[i * ENTRY_LEN..(i + 1) * ENTRY_LEN];
@@ -79,10 +72,54 @@ pub fn flash_used_kib() -> u32 {
             break;
         }
         if e[2] == 0x00 {
-            // APP partition: size field at offset 8.
+            let offset = u32::from_le_bytes([e[4], e[5], e[6], e[7]]);
             let size = u32::from_le_bytes([e[8], e[9], e[10], e[11]]);
-            return size / 1024;
+            return (offset, size);
         }
     }
-    0
+    (0, 0)
+}
+
+fn read_flash(offset: u32, buf: &mut [u8]) -> bool {
+    let rc = unsafe {
+        esp_hal::rom::spiflash::esp_rom_spiflash_read(
+            offset,
+            buf.as_mut_ptr() as *const u32,
+            buf.len() as u32,
+        )
+    };
+    rc == 0
+}
+
+/// Running firmware image size in KiB (ceil): parses the ESP image
+/// at the APP partition offset — 24-byte header (magic 0xE9, segment
+/// count at byte 1), 8-byte segment headers (load addr, data len),
+/// then padding to 16 bytes plus the appended 32-byte SHA-256.
+/// Validated byte-exact against the espflash-produced .bin (this is
+/// the *used* figure; the partition size is the capacity). 0 on any
+/// parse failure.
+pub fn flash_used_kib() -> u32 {
+    let (offset, size) = flash_partition();
+    if size == 0 {
+        return 0;
+    }
+    let mut hdr = [0u8; 24];
+    if !read_flash(offset, &mut hdr) || hdr[0] != 0xE9 {
+        return 0;
+    }
+    let mut pos = 24u32;
+    for _ in 0..u32::from(hdr[1]) {
+        let mut seg = [0u8; 8];
+        if !read_flash(offset + pos, &mut seg) {
+            return 0;
+        }
+        let len = u32::from_le_bytes([seg[4], seg[5], seg[6], seg[7]]);
+        pos = pos.checked_add(8 + len).unwrap_or(u32::MAX);
+        if pos >= size {
+            return 0;
+        }
+    }
+    // Pad to 16-byte boundary, then the 32-byte appended hash.
+    let total = pos.div_ceil(16) * 16 + 32;
+    total.div_ceil(1024)
 }

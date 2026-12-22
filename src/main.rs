@@ -79,6 +79,14 @@ async fn main(_spawner: Spawner) -> ! {
     let mut sd_probe =
         drivers::sd_card::SdProbe::new(board_parts.sd_clk, board_parts.sd_cmd, board_parts.sd_d0);
     let flash_used_kib = esp::power::flash_used_kib();
+    let flash_total_kib = {
+        let part_bytes = esp::power::flash_partition().1;
+        if part_bytes > 0 {
+            part_bytes / 1024
+        } else {
+            esp::board::FLASH_TOTAL_BYTES / 1024
+        }
+    };
     let mut sd_fail: Option<drivers::sd_card::SdFail> = None;
     let mut sd_mib = match sd_probe.probe() {
         Ok(m) => Some(m),
@@ -115,7 +123,7 @@ async fn main(_spawner: Spawner) -> ! {
         psram_used_kib: used_kib(psram_total, esp_alloc::MemoryCapability::External),
         psram_total_kib: psram_total / 1024,
         flash_used_kib,
-        flash_total_kib: esp::board::FLASH_TOTAL_BYTES / 1024,
+        flash_total_kib,
         sd_present: sd_mib.is_some(),
         sd_total_mib: sd_mib.unwrap_or(0),
         battery_mv: b_mv,
@@ -215,7 +223,7 @@ async fn main(_spawner: Spawner) -> ! {
                 psram_used_kib: used_kib(psram_total, esp_alloc::MemoryCapability::External),
                 psram_total_kib: psram_total / 1024,
                 flash_used_kib,
-                flash_total_kib: esp::board::FLASH_TOTAL_BYTES / 1024,
+                flash_total_kib,
                 sd_present: sd_mib.is_some(),
                 sd_total_mib: sd_mib.unwrap_or(0),
                 battery_mv: mv,
