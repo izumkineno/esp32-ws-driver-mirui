@@ -36,7 +36,10 @@ use crate::logic::model::MonitorSnapshot;
 /// rate halves that duty; fling physics measures real dt, so feel
 /// stays timed correctly. Frames that overrun the budget sleep 0 —
 /// no pacing debt is carried into the next frame.
-const FRAME_BUDGET_US: u64 = 33_333;
+/// Frame pacing budget (40 Hz): bounds drag sample quantization and
+/// touch-to-photon latency while presenting. Scroll busy is ~21 ms,
+/// so periods below ~25 ms become busy-bound (cpu0 saturates).
+const FRAME_BUDGET_US: u64 = 25_000;
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
@@ -149,7 +152,9 @@ async fn main(_spawner: Spawner) -> ! {
                 }
             }
             Ok(StepOutcome::Idle) => {
-                Timer::after_millis(10).await;
+                // Short idle tick: touch is polled once per step, so
+                // this sleep bounds tap-detection latency (~4 ms).
+                Timer::after_millis(4).await;
             }
             Ok(StepOutcome::Quit) => break,
             Err(e) => {
