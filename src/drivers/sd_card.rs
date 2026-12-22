@@ -47,6 +47,9 @@ pub enum SdFail {
     CsdEmpty,
     /// CMD17 block read failed (timeout / CRC).
     BlockRead,
+    /// Block access attempted before a successful probe selected
+    /// the card (no live session to read from).
+    NotReady,
 }
 
 // ---------------------------------------------------------------------------
@@ -157,6 +160,11 @@ pub struct SdProbe {
     cmd: Flex<'static>,
     #[allow(dead_code)]
     d0: Input<'static>,
+    /// Session state latched by probe(): sector addressing (CCS)
+    /// and whether CMD7 selected the card. read_sector() refuses
+    /// to run until present.
+    ccs: bool,
+    present: bool,
 }
 
 impl SdProbe {
@@ -201,7 +209,7 @@ impl SdProbe {
         in_sel(SIG_CARD_INT_N, SIG_CONST_ONE | (1 << 7));
         wr(GPIO_BASE, GPIO_ENABLE_W1TS, (1 << 14) | (1 << 16) | (1 << 17));
 
-        Self { clk, cmd, d0 }
+        Self { clk, cmd, d0, ccs: false, present: false }
     }
 
     /// Program the two-stage clock generator like
@@ -482,6 +490,8 @@ impl SdProbe {
     /// safe (CMD0 restarts the card).
     pub fn probe(&mut self) -> Result<SdInfo, SdFail> {
         let mut delay = Delay::new();
+        self.present = false;
+        self.ccs = false;
         self.host_init(&mut delay);
 
         // CMD0 (GO_IDLE_STATE): no response; peripheral sends the
@@ -546,6 +556,7 @@ impl SdProbe {
         if !ready {
             return Err(SdFail::Acmd41NeverReady);
         }
+        self.ccs = ccs;
 
         // CMD2 (ALL_SEND_CID): R2, contents not needed.
         self.send_cmd(&mut delay, 2, 0, CmdResp::LongCrc)
@@ -588,7 +599,7 @@ impl SdProbe {
         // CMD7 (SELECT_CARD): select and drain any busy period.
         // The capacity is already known; select failure does not
         // invalidate the probe result.
-        let _ = self.send_cmd(&mut delay, 7, rca << 16, CmdResp::ShortCrc);
+        self.present = self.send_cmd(&mut delay, 7, rca << 16, CmdResp::ShortCrc).is_ok();
         for _ in 0..1000 {
             if rd(SDMMC_BASE, REG_STATUS) & STATUS_DATA_BUSY == 0 {
                 break;
@@ -601,6 +612,29 @@ impl SdProbe {
             total_mib: mib,
             free_mib,
         })
+    }
+
+    /// Read one 512-byte sector by LBA on the probed card session.
+    /// Fails with NotReady until probe() has selected the card
+    /// (CMD7); SDSC cards take a checked byte-address argument.
+    pub fn read_sector(&mut self, lba: u32, buf: &mut [u8; 512]) -> Result<(), SdFail> {
+        if !self.present {
+            return Err(SdFail::NotReady);
+        }
+        let arg = if self.ccs {
+            lba
+        } else {
+            lba.checked_mul(512).ok_or(SdFail::BlockRead)?
+        };
+        let mut delay = Delay::new();
+        self.read_block(&mut delay, arg, buf)
+    }
+}
+
+impl crate::drivers::sd_fs::BlockDev for SdProbe {
+    fn read_sector(&mut self, lba: u32, buf: &mut [u8; 512]) -> Result<(), crate::drivers::sd_fs::FsErr> {
+        self.read_sector(lba, buf)
+            .map_err(|_| crate::drivers::sd_fs::FsErr::Io)
     }
 }
 
@@ -703,10 +737,10 @@ fn fat32_free_mib(vol: &[u8; 512], fsinfo: &[u8; 512]) -> Option<u32> {
 }
 
 /// exFAT free MiB from the boot sector's PercentInUse byte
-/// (offset 110) over the cluster heap (cluster count at 92,
+/// (offset 112) over the cluster heap (cluster count at 92,
 /// sector/cluster shifts at 108/109).
 fn exfat_free_mib(vol: &[u8; 512]) -> Option<u32> {
-    let pct_in_use = u64::from(vol[110]);
+    let pct_in_use = u64::from(vol[112]);
     let clusters = u64::from(u32le(vol, 92));
     let shift = u32::from(vol[108]) + u32::from(vol[109]);
     if pct_in_use > 100 || clusters == 0 || shift > 31 {

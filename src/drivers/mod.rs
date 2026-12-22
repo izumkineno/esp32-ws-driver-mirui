@@ -6,4 +6,5 @@
 pub mod backlight;
 pub mod display;
 pub mod sd_card;
+pub mod sd_fs;
 pub mod touch;

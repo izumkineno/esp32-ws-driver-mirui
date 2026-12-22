@@ -76,8 +76,9 @@ async fn main(_spawner: Spawner) -> ! {
     // cached for the firmware lifetime), and the boot SD probe.
     let mut battery = esp::power::BatteryReader::new(board_parts.adc1, board_parts.gpio8);
     let mut gauge = logic::monitor::BatteryGauge::new();
-    let mut sd_probe =
-        drivers::sd_card::SdProbe::new(board_parts.sd_clk, board_parts.sd_cmd, board_parts.sd_d0);
+    let mut browser = crate::logic::sd_browser::SdBrowser::new(
+        drivers::sd_card::SdProbe::new(board_parts.sd_clk, board_parts.sd_cmd, board_parts.sd_d0),
+    );
     let flash_used_kib = esp::power::flash_used_kib();
     let flash_total_kib = {
         let part_bytes = esp::power::flash_partition().1;
@@ -89,7 +90,7 @@ async fn main(_spawner: Spawner) -> ! {
     };
     let mut sd_fail: Option<drivers::sd_card::SdFail> = None;
     let mut sd_free_mib: Option<u32> = None;
-    let mut sd_mib = match sd_probe.probe() {
+    let mut sd_mib = match browser.boot_probe() {
         Ok(info) => {
             sd_free_mib = info.free_mib;
             esp_println::println!(
@@ -193,6 +194,12 @@ async fn main(_spawner: Spawner) -> ! {
         let dt_ms = (tick_now_us.saturating_sub(last_tick_us).min(50_000) / 1000) as u32;
         last_tick_us = tick_now_us;
         handle.tick_scroll(dt_ms);
+        // SD browser action queued by the UI, then the mp3 tick.
+        let (act, idx) = handle.take_sd_action();
+        if act != crate::logic::model::SD_ACT_NONE {
+            browser.do_action(act, idx, &handle);
+        }
+        crate::logic::mp3::tick(&mut browser, &handle);
         // 1 s snapshot publish.
         let now_us = esp::board::board_uptime_ns() / 1000;
         let elapsed_us = now_us.saturating_sub(last_snap_us);
@@ -209,8 +216,8 @@ async fn main(_spawner: Spawner) -> ! {
             let cpu1 = logic::monitor::cpu_pct(cpu1_busy_delta, elapsed_us);
             last_cpu1_busy_us = cpu1_busy_now;
             // SD retry every 5 s while absent; cached forever once found.
-            if sd_mib.is_none() && now_us.saturating_sub(last_sd_us) >= 5_000_000 {
-                match sd_probe.probe() {
+            if !browser.is_mounted() && now_us.saturating_sub(last_sd_us) >= 5_000_000 {
+                match browser.ensure_present() {
                     Ok(info) => {
                         sd_mib = Some(info.total_mib);
                         sd_free_mib = info.free_mib;

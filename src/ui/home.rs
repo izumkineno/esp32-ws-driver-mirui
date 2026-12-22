@@ -17,9 +17,15 @@ use mirui::ui::theme::{ColorToken, ThemedColor};
 use crate::logic::model::{
     MonitorModel, BATTERY_STATE_CHARGING, BATTERY_STATE_DISCHARGING,
     BATTERY_STATE_FULL, BATTERY_STATE_NONE, LIST_ITEM_COUNT, LIST_MAX_SCROLL,
-    LIST_ROW_H, LIST_VIEWPORT_H, PAGE_LIST, PAGE_MONITOR,
+    LIST_ROW_H, LIST_VIEWPORT_H, PAGE_LIST, PAGE_MONITOR, PAGE_MP3, PAGE_SD,
+    PAGE_TEXT, SD_ACT_ACTIVATE, SD_ACT_BACK, SD_ACT_LEAVE, SD_ACT_MOUNT, SD_ACT_MP3_STOP,
+    SD_ACT_MP3_TOGGLE, SD_ACT_TEXT_NEXT, SD_ACT_TEXT_PREV, SD_ROW_H, SD_VIEW_H,
 };
-use super::text::{glyph, NumBuf};
+use crate::logic::sd_browser::{
+    dir_depth, entry_count, entry_kind, entry_name, text_name, text_window, ENTRY_KIND_DIR,
+    ENTRY_KIND_MP3, ENTRY_KIND_TXT,
+};
+use super::text::{glyph, norm_byte, NumBuf};
 
 /// Re-exported so callers can name the install return type here or
 /// via `crate::logic::model` interchangeably (same item).
@@ -83,7 +89,7 @@ fn chord_hw(cy: i32, y_center: i32, half_h: i32) -> i32 {
 const LIST_ITEMS: [(&[u8], &[u8], bool); 8] = [
     (b"RESOURCE MONITOR", b">", true),
     (b"BATTERY INFO", b"--", false),
-    (b"STORAGE CARD", b"--", false),
+    (b"SD VIEWER", b">", true),
     (b"POWER", b"--", false),
     (b"SYSTEM INFO", b"--", false),
     (b"DISPLAY", b"--", false),
@@ -176,7 +182,7 @@ fn paint_row_tex(buf: &mut [u8], idx: usize, pal: &RowPalette, cx: i32, text_hw:
     tex_fill(buf, 0, 0, ROW_TEX_W as i32, ROW_TEX_H as i32, pal.bg);
     let c = if bright { pal.text } else { pal.sub };
     stamp_tex(buf, cx - text_hw + 8, 12, label, 2, c);
-    let rc = if idx == 0 { pal.accent } else { c };
+    let rc = if bright { pal.accent } else { c };
     stamp_tex(buf, cx + text_hw - 8 - list_text_w(right, 2), 12, right, 2, rc);
     if (idx as u32) + 1 < LIST_ITEM_COUNT {
         tex_fill(buf, cx - sep_hw + 8, 54, 2 * sep_hw - 16, 2, pal.outline);
@@ -821,6 +827,442 @@ pub(crate) fn home_monitor_render(
     stamp!((w - text_w(upb, 2)) / 2, 310, upb, 2, subtext);
 }
 
+/// Full-area SD file browser page (PAGE_SD): title + back hint,
+/// scrollable entry rows (drag/tap handled in `build_home`),
+/// drag hint footer. Names/kinds come from the `sd_browser`
+/// static mirror; stamps go through `norm_byte`.
+#[component]
+#[derive(Default)]
+struct HomeSd {
+    #[property]
+    pub sd_scroll: Fixed,
+    #[property]
+    pub sd_count: Fixed,
+}
+
+#[view(component = HomeSd, name = "HomeSd", priority = 60)]
+pub(crate) fn home_sd_render(
+    sd: component!(),
+    theme: res!(mirui::ui::Theme),
+    paint: paint!(),
+) {
+    let rect = paint.rect();
+    let state = paint.state();
+    let x0 = rect.x.to_int();
+    let y0 = rect.y.to_int();
+    let w = rect.w.to_int().max(1);
+    let h = rect.h.to_int().max(1);
+    let bg = ThemedColor::Token(ColorToken::Surface).resolve_in(&theme, state);
+    let text_c = ThemedColor::Token(ColorToken::OnSurface).resolve_in(&theme, state);
+    let subtext = ThemedColor::Token(ColorToken::OnSurfaceVariant).resolve_in(&theme, state);
+    let outline = ThemedColor::Token(ColorToken::Outline).resolve_in(&theme, state);
+    let cx = 180 - x0;
+    let cy = 180 - y0;
+    let mut clip_y0: i32 = 0;
+    let mut clip_y1: i32 = h;
+
+    macro_rules! fill_rect {
+        ($x:expr, $y:expr, $w:expr, $h:expr, $color:expr, $radius:expr) => {{
+            let (cx0, cy0, fw) = ($x, $y, $w);
+            let top = cy0.max(clip_y0);
+            let bottom = (cy0 + $h).min(clip_y1);
+            let fh = bottom - top;
+            if fw > 0 && fh > 0 {
+                paint.draw(&DrawCommand::Fill {
+                    area: Rect {
+                        x: Fixed::from_int(x0 + cx0),
+                        y: Fixed::from_int(y0 + top),
+                        w: Fixed::from_int(fw),
+                        h: Fixed::from_int(fh),
+                    },
+                    transform: paint.transform(),
+                    quad: None,
+                    color: $color,
+                    radius: Fixed::from_int($radius),
+                    opa: 255,
+                });
+            }
+        }};
+    }
+    macro_rules! stamp {
+        ($x:expr, $y:expr, $bytes:expr, $scale:expr, $color:expr $(,)?) => {{
+            let mut sx = $x;
+            for &raw in $bytes.iter() {
+                let c = norm_byte(raw);
+                let rows = glyph(c);
+                for (row, bits) in rows.iter().enumerate() {
+                    let mut col = 0i32;
+                    while col < 5 {
+                        if bits & (1u8 << (4 - col)) == 0 {
+                            col += 1;
+                            continue;
+                        }
+                        let run_start = col;
+                        while col < 5 && (bits & (1u8 << (4 - col))) != 0 {
+                            col += 1;
+                        }
+                        let run = col - run_start;
+                        fill_rect!(sx + run_start * $scale, $y + row as i32 * $scale, run * $scale, $scale, $color, 0);
+                    }
+                }
+                sx += 6 * $scale;
+            }
+        }};
+    }
+    let text_w = |bytes: &[u8], scale: i32| -> i32 {
+        if bytes.is_empty() { 0 } else { bytes.len() as i32 * 6 * scale - scale }
+    };
+
+    fill_rect!(0, 0, w, h, bg, 0);
+
+    let hw_back = chord_hw(cy, 11, 4);
+    stamp!(cx - hw_back + 8, 8, b"< LIST", 1, subtext);
+    stamp!(cx - text_w(b"SD FILES", 2) / 2, 26, b"SD FILES", 2, text_c);
+    let hw_div = chord_hw(cy, 45, 2);
+    fill_rect!(cx - hw_div, 44, 2 * hw_div, 2, outline, 0);
+
+    let scroll = sd.sd_scroll.to_int().max(0);
+    let count = sd.sd_count.to_int().max(0) as u32;
+    clip_y0 = 56;
+    clip_y1 = 56 + SD_VIEW_H;
+    if count == 0 {
+        let label: &[u8] = if entry_count() == 0 { b"NO SD" } else { b"EMPTY" };
+        stamp!(cx - text_w(label, 1) / 2, 56 + 120, label, 1, subtext);
+    } else {
+        for i in 0..count {
+            let ry = 56 + i as i32 * SD_ROW_H - scroll;
+            if ry + SD_ROW_H <= 56 || ry >= 56 + SD_VIEW_H {
+                continue;
+            }
+            // Square layout: fixed right edge, no chord adaptation.
+            let max_chars = 42usize;
+            if max_chars == 0 {
+                continue;
+            }
+            let mut buf = [0u8; 28];
+            let mut n = 0usize;
+            for &b in entry_name(i) {
+                if n < buf.len() {
+                    buf[n] = b;
+                    n += 1;
+                }
+            }
+            match entry_kind(i) {
+                ENTRY_KIND_DIR => {
+                    if n < buf.len() {
+                        buf[n] = b'/';
+                        n += 1;
+                    }
+                }
+                ENTRY_KIND_MP3 => {
+                    if n < buf.len() {
+                        buf[n] = b' ';
+                        n += 1;
+                    }
+                    if n < buf.len() {
+                        buf[n] = b'>';
+                        n += 1;
+                    }
+                }
+                _ => {}
+            }
+            let show = n.min(max_chars);
+            stamp!(54, ry + 18, &buf[..show], 1, text_c);
+        }
+    }
+    clip_y0 = 0;
+    clip_y1 = h;
+    let hw320 = chord_hw(cy, 320, 2);
+    fill_rect!(cx - hw320, 320, 2 * hw320, 2, outline, 0);
+    stamp!(cx - text_w(b"DRAG TAP OPEN", 1) / 2, 326, b"DRAG TAP OPEN", 1, subtext);
+}
+
+/// Full-area text reader page (PAGE_TEXT): filename + OFF/SIZE
+/// header, 56-char rows from the `text_window()` mirror (13 px
+/// pitch, chord-inset per row), tap/swipe paging footer hint.
+#[component]
+#[derive(Default)]
+struct HomeText {
+    #[property]
+    pub text_offset: Fixed,
+    #[property]
+    pub text_size: Fixed,
+}
+
+#[view(component = HomeText, name = "HomeText", priority = 60)]
+pub(crate) fn home_text_render(
+    txt: component!(),
+    theme: res!(mirui::ui::Theme),
+    paint: paint!(),
+) {
+    let rect = paint.rect();
+    let state = paint.state();
+    let x0 = rect.x.to_int();
+    let y0 = rect.y.to_int();
+    let w = rect.w.to_int().max(1);
+    let h = rect.h.to_int().max(1);
+    let bg = ThemedColor::Token(ColorToken::Surface).resolve_in(&theme, state);
+    let text_c = ThemedColor::Token(ColorToken::OnSurface).resolve_in(&theme, state);
+    let subtext = ThemedColor::Token(ColorToken::OnSurfaceVariant).resolve_in(&theme, state);
+    let outline = ThemedColor::Token(ColorToken::Outline).resolve_in(&theme, state);
+    let cx = 180 - x0;
+    let cy = 180 - y0;
+    let mut clip_y0: i32 = 0;
+    let mut clip_y1: i32 = h;
+
+    macro_rules! fill_rect {
+        ($x:expr, $y:expr, $w:expr, $h:expr, $color:expr, $radius:expr) => {{
+            let (cx0, cy0, fw) = ($x, $y, $w);
+            let top = cy0.max(clip_y0);
+            let bottom = (cy0 + $h).min(clip_y1);
+            let fh = bottom - top;
+            if fw > 0 && fh > 0 {
+                paint.draw(&DrawCommand::Fill {
+                    area: Rect {
+                        x: Fixed::from_int(x0 + cx0),
+                        y: Fixed::from_int(y0 + top),
+                        w: Fixed::from_int(fw),
+                        h: Fixed::from_int(fh),
+                    },
+                    transform: paint.transform(),
+                    quad: None,
+                    color: $color,
+                    radius: Fixed::from_int($radius),
+                    opa: 255,
+                });
+            }
+        }};
+    }
+    macro_rules! stamp {
+        ($x:expr, $y:expr, $bytes:expr, $scale:expr, $color:expr $(,)?) => {{
+            let mut sx = $x;
+            for &raw in $bytes.iter() {
+                let c = norm_byte(raw);
+                let rows = glyph(c);
+                for (row, bits) in rows.iter().enumerate() {
+                    let mut col = 0i32;
+                    while col < 5 {
+                        if bits & (1u8 << (4 - col)) == 0 {
+                            col += 1;
+                            continue;
+                        }
+                        let run_start = col;
+                        while col < 5 && (bits & (1u8 << (4 - col))) != 0 {
+                            col += 1;
+                        }
+                        let run = col - run_start;
+                        fill_rect!(sx + run_start * $scale, $y + row as i32 * $scale, run * $scale, $scale, $color, 0);
+                    }
+                }
+                sx += 6 * $scale;
+            }
+        }};
+    }
+    let text_w = |bytes: &[u8], scale: i32| -> i32 {
+        if bytes.is_empty() { 0 } else { bytes.len() as i32 * 6 * scale - scale }
+    };
+
+    fill_rect!(0, 0, w, h, bg, 0);
+
+    stamp!(100, 8, b"< LIST", 1, subtext);
+    let offset = txt.text_offset.to_int().max(0) as u32;
+    let size = txt.text_size.to_int().max(0) as u32;
+    let mut pos = NumBuf::new();
+    pos.push_u32(offset);
+    pos.push_byte(b'/');
+    pos.push_u32(size);
+    let posb = pos.as_bytes();
+    let lx = 76;
+    let rx = 284 - text_w(posb, 1);
+    let name = text_name();
+    let max_chars = (((rx - lx) / 6).max(0)) as usize;
+    let show = name.len().min(max_chars);
+    stamp!(lx, 24, &name[..show], 1, text_c);
+    stamp!(rx, 24, posb, 1, subtext);
+    fill_rect!(60, 44, 240, 2, outline, 0);
+
+    let (win, _win_pos, _win_size) = text_window();
+    clip_y0 = 56;
+    clip_y1 = 316;
+    for r in 0..20i32 {
+        let y = 56 + r * 13;
+        // Square text block: fixed margins for every row.
+        let x0r = 60;
+        let right = 300;
+        for c in 0..40usize {
+            let idx = r as usize * 40 + c;
+            if idx >= win.len() {
+                break;
+            }
+            let x = x0r + c as i32 * 6;
+            if x + 5 > right {
+                break;
+            }
+            let nb = norm_byte(win[idx]);
+            stamp!(x, y, &[nb], 1, text_c);
+        }
+    }
+    clip_y0 = 0;
+    clip_y1 = h;
+    fill_rect!(84, 320, 192, 2, outline, 0);
+    stamp!(cx - text_w(b"TAP R NEXT L PREV", 1) / 2, 326, b"TAP R NEXT L PREV", 1, subtext);
+}
+
+/// Full-area MP3 player page (PAGE_MP3): title + back hint,
+/// state/time/rate/frames lines, PLAY/PAUSE button box
+/// 264..316 (tap handled in `build_home`).
+#[component]
+#[derive(Default)]
+struct HomeMp3 {
+    #[property]
+    pub mp3_state: Fixed,
+    #[property]
+    pub mp3_pos_s: Fixed,
+    #[property]
+    pub mp3_rate: Fixed,
+    #[property]
+    pub mp3_frames: Fixed,
+}
+
+#[view(component = HomeMp3, name = "HomeMp3", priority = 60)]
+pub(crate) fn home_mp3_render(
+    mp3: component!(),
+    theme: res!(mirui::ui::Theme),
+    paint: paint!(),
+) {
+    let rect = paint.rect();
+    let state = paint.state();
+    let x0 = rect.x.to_int();
+    let y0 = rect.y.to_int();
+    let w = rect.w.to_int().max(1);
+    let h = rect.h.to_int().max(1);
+    let bg = ThemedColor::Token(ColorToken::Surface).resolve_in(&theme, state);
+    let accent = ThemedColor::Token(ColorToken::Primary).resolve_in(&theme, state);
+    let text_c = ThemedColor::Token(ColorToken::OnSurface).resolve_in(&theme, state);
+    let subtext = ThemedColor::Token(ColorToken::OnSurfaceVariant).resolve_in(&theme, state);
+    let outline = ThemedColor::Token(ColorToken::Outline).resolve_in(&theme, state);
+    let cx = 180 - x0;
+    let cy = 180 - y0;
+    let clip_y0: i32 = 0;
+    let clip_y1: i32 = h;
+
+    macro_rules! fill_rect {
+        ($x:expr, $y:expr, $w:expr, $h:expr, $color:expr, $radius:expr) => {{
+            let (cx0, cy0, fw) = ($x, $y, $w);
+            let top = cy0.max(clip_y0);
+            let bottom = (cy0 + $h).min(clip_y1);
+            let fh = bottom - top;
+            if fw > 0 && fh > 0 {
+                paint.draw(&DrawCommand::Fill {
+                    area: Rect {
+                        x: Fixed::from_int(x0 + cx0),
+                        y: Fixed::from_int(y0 + top),
+                        w: Fixed::from_int(fw),
+                        h: Fixed::from_int(fh),
+                    },
+                    transform: paint.transform(),
+                    quad: None,
+                    color: $color,
+                    radius: Fixed::from_int($radius),
+                    opa: 255,
+                });
+            }
+        }};
+    }
+    macro_rules! stamp {
+        ($x:expr, $y:expr, $bytes:expr, $scale:expr, $color:expr $(,)?) => {{
+            let mut sx = $x;
+            for &raw in $bytes.iter() {
+                let c = norm_byte(raw);
+                let rows = glyph(c);
+                for (row, bits) in rows.iter().enumerate() {
+                    let mut col = 0i32;
+                    while col < 5 {
+                        if bits & (1u8 << (4 - col)) == 0 {
+                            col += 1;
+                            continue;
+                        }
+                        let run_start = col;
+                        while col < 5 && (bits & (1u8 << (4 - col))) != 0 {
+                            col += 1;
+                        }
+                        let run = col - run_start;
+                        fill_rect!(sx + run_start * $scale, $y + row as i32 * $scale, run * $scale, $scale, $color, 0);
+                    }
+                }
+                sx += 6 * $scale;
+            }
+        }};
+    }
+    let text_w = |bytes: &[u8], scale: i32| -> i32 {
+        if bytes.is_empty() { 0 } else { bytes.len() as i32 * 6 * scale - scale }
+    };
+
+    fill_rect!(0, 0, w, h, bg, 0);
+
+    let hw_back = chord_hw(cy, 11, 4);
+    stamp!(cx - hw_back + 8, 8, b"< LIST", 1, subtext);
+    stamp!(cx - text_w(b"MP3 PLAYER", 2) / 2, 26, b"MP3 PLAYER", 2, text_c);
+    let hw_div = chord_hw(cy, 45, 2);
+    fill_rect!(cx - hw_div, 44, 2 * hw_div, 2, outline, 0);
+
+    let mp3_state = mp3.mp3_state.to_int().max(0);
+    let pos_s = mp3.mp3_pos_s.to_int().max(0) as u32;
+    let rate = mp3.mp3_rate.to_int().max(0) as u32;
+    let frames = mp3.mp3_frames.to_int().max(0) as u32;
+
+    let state_label: &[u8] = match mp3_state {
+        1 => b"PLAYING",
+        2 => b"PAUSED",
+        3 => b"DONE",
+        4 => b"ERROR",
+        _ => b"STOPPED",
+    };
+    let state_c = if mp3_state == 1 { accent } else { text_c };
+    stamp!(cx - text_w(state_label, 2) / 2, 64, state_label, 2, state_c);
+
+    let mut t = NumBuf::new();
+    t.push_u32(pos_s / 60);
+    t.push_byte(b':');
+    let sec = pos_s % 60;
+    t.push_byte(b'0' + (sec / 10) as u8);
+    t.push_byte(b'0' + (sec % 10) as u8);
+    let tb = t.as_bytes();
+    stamp!(cx - text_w(tb, 2) / 2, 106, tb, 2, text_c);
+
+    if rate == 0 {
+        stamp!(cx - text_w(b"RATE --", 2) / 2, 148, b"RATE --", 2, subtext);
+    } else {
+        let tenths = rate / 100;
+        let mut r = NumBuf::new();
+        r.push_str("RATE ");
+        r.push_u32(tenths / 10);
+        r.push_byte(b'.');
+        r.push_u32(tenths % 10);
+        r.push_str("KHZ");
+        let rb = r.as_bytes();
+        stamp!(cx - text_w(rb, 2) / 2, 148, rb, 2, text_c);
+    }
+
+    let mut f = NumBuf::new();
+    f.push_str("FRAMES ");
+    f.push_u32(frames);
+    let fb = f.as_bytes();
+    stamp!(cx - text_w(fb, 2) / 2, 190, fb, 2, text_c);
+
+    let hw_btn = chord_hw(cy, 290, 26);
+    let bx = cx - hw_btn + 8;
+    let bw = (2 * hw_btn - 16).max(0);
+    if bw > 0 {
+        fill_rect!(bx, 264, bw, 2, outline, 0);
+        fill_rect!(bx, 314, bw, 2, outline, 0);
+        fill_rect!(bx, 264, 2, 52, outline, 0);
+        fill_rect!(bx + bw - 2, 264, 2, 52, outline, 0);
+    }
+    let btn_label: &[u8] = if mp3_state == 1 { b"PAUSE" } else { b"PLAY" };
+    stamp!(cx - text_w(btn_label, 2) / 2, 283, btn_label, 2, if mp3_state == 1 { accent } else { text_c });
+}
+
 /// Four paint-only bands inside one 360x336 stack. Metric props
 /// are gated to ZERO while the list page shows (CoreDemo idiom)
 /// so a snapshot publish does not churn bindings for a page that
@@ -848,10 +1290,14 @@ pub(crate) fn build_home(model: model!(MonitorModel)) {
                         let tap_y = event.y.to_int() - TAP_TOP_INSET - LIST_BAND_TOP;
                         if tap_y >= 0 && tap_y < LIST_VIEWPORT_H_PX {
                             let content_y = tap_y + model.list_scroll();
-                            if content_y >= 0
-                                && content_y / LIST_ROW_H_PX == 0
-                            {
-                                model.goto_monitor();
+                            if content_y >= 0 {
+                                let row = content_y / LIST_ROW_H_PX;
+                                if row == 0 {
+                                    model.goto_monitor();
+                                } else if row == 2 {
+                                    model.goto_sd();
+                                    model.queue_sd_action(SD_ACT_MOUNT, 0);
+                                }
                             }
                         }
                     } else {
@@ -893,6 +1339,98 @@ pub(crate) fn build_home(model: model!(MonitorModel)) {
                     battery_state: ${ if model.page() == PAGE_LIST { Fixed::ZERO } else { Fixed::from_int(i32::from(model.battery_state())) } },
                     uptime_s: ${ if model.page() == PAGE_LIST { Fixed::ZERO } else { Fixed::from_int(model.uptime_s() as i32) } }
                 ) on Tap { model.goto_list(); }
+                HomeSd (visible: ${ model.page() == PAGE_SD }, left: 0, top: 0, width: 360, height: 336,
+                    sd_scroll: ${ if model.page() == PAGE_SD { Fixed::from_int(model.sd_scroll()) } else { Fixed::ZERO } },
+                    sd_count: ${ if model.page() == PAGE_SD { Fixed::from_int(model.sd_count() as i32) } else { Fixed::ZERO } }
+                ) on Tap {
+                    if model.page() == PAGE_SD {
+                        let y_local = event.y.to_int() - TAP_TOP_INSET;
+                        let x = event.x.to_int();
+                        if y_local < 48 && x < 150 {
+                            if dir_depth() > 0 {
+                                model.queue_sd_action(SD_ACT_BACK, 0);
+                            } else {
+                                model.goto_list();
+                            }
+                        } else if y_local >= 56 && y_local < 56 + SD_VIEW_H {
+                            let content_y = y_local - 56 + model.sd_scroll();
+                            if content_y >= 0 {
+                                let idx = (content_y / SD_ROW_H) as u32;
+                                if idx < model.sd_count() && idx < entry_count() {
+                                    match entry_kind(idx) {
+                                        ENTRY_KIND_DIR => {
+                                            model.queue_sd_action(SD_ACT_ACTIVATE, idx);
+                                        }
+                                        ENTRY_KIND_TXT => {
+                                            model.queue_sd_action(SD_ACT_ACTIVATE, idx);
+                                            model.goto_text();
+                                        }
+                                        ENTRY_KIND_MP3 => {
+                                            model.queue_sd_action(SD_ACT_ACTIVATE, idx);
+                                            model.goto_mp3();
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } on DragStart {
+                    if model.page() == PAGE_SD {
+                        model.begin_sd_drag(event.y.to_int());
+                    }
+                } on DragMove {
+                    if model.page() == PAGE_SD {
+                        model.sd_drag_to(event.y.to_int());
+                    }
+                }
+                HomeText (visible: ${ model.page() == PAGE_TEXT }, left: 0, top: 0, width: 360, height: 336,
+                    text_offset: ${ if model.page() == PAGE_TEXT { Fixed::from_int(model.text_offset() as i32) } else { Fixed::ZERO } },
+                    text_size: ${ if model.page() == PAGE_TEXT { Fixed::from_int(model.text_size() as i32) } else { Fixed::ZERO } }
+                ) on Tap {
+                    if model.page() == PAGE_TEXT {
+                        let y_local = event.y.to_int() - TAP_TOP_INSET;
+                        let x = event.x.to_int();
+                        if y_local < 48 && x < 150 {
+                            model.goto_sd();
+                            model.queue_sd_action(SD_ACT_LEAVE, 0);
+                        } else if x >= 180 {
+                            model.queue_sd_action(SD_ACT_TEXT_NEXT, 0);
+                        } else {
+                            model.queue_sd_action(SD_ACT_TEXT_PREV, 0);
+                        }
+                    }
+                } on DragStart {
+                    if model.page() == PAGE_TEXT {
+                        model.begin_sd_drag(event.y.to_int());
+                    }
+                } on DragEnd {
+                    if model.page() == PAGE_TEXT {
+                        let dy = event.y.to_int() - model.sd_drag_last_y();
+                        if dy <= -48 {
+                            model.queue_sd_action(SD_ACT_TEXT_NEXT, 0);
+                        } else if dy >= 48 {
+                            model.queue_sd_action(SD_ACT_TEXT_PREV, 0);
+                        }
+                    }
+                }
+                HomeMp3 (visible: ${ model.page() == PAGE_MP3 }, left: 0, top: 0, width: 360, height: 336,
+                    mp3_state: ${ if model.page() == PAGE_MP3 { Fixed::from_int(i32::from(model.mp3_state())) } else { Fixed::ZERO } },
+                    mp3_pos_s: ${ if model.page() == PAGE_MP3 { Fixed::from_int(model.mp3_pos_s() as i32) } else { Fixed::ZERO } },
+                    mp3_rate: ${ if model.page() == PAGE_MP3 { Fixed::from_int(model.mp3_rate() as i32) } else { Fixed::ZERO } },
+                    mp3_frames: ${ if model.page() == PAGE_MP3 { Fixed::from_int(model.mp3_frames() as i32) } else { Fixed::ZERO } }
+                ) on Tap {
+                    if model.page() == PAGE_MP3 {
+                        let y_local = event.y.to_int() - TAP_TOP_INSET;
+                        let x = event.x.to_int();
+                        if y_local < 48 && x < 150 {
+                            model.queue_sd_action(SD_ACT_MP3_STOP, 0);
+                            model.goto_sd();
+                        } else if y_local >= 264 {
+                            model.queue_sd_action(SD_ACT_MP3_TOGGLE, 0);
+                        }
+                    }
+                }
             }
         }
     };

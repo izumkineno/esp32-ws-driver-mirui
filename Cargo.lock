@@ -801,6 +801,7 @@ dependencies = [
  "esp-rtos",
  "log",
  "mirui",
+ "nanomp3-core",
 ]
 
 [[package]]
@@ -1185,6 +1186,10 @@ dependencies = [
  "ttf-parser",
  "wide",
 ]
+
+[[package]]
+name = "nanomp3-core"
+version = "0.2.0"
 
 [[package]]
 name = "nb"

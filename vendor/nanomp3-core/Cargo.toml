@@ -1,0 +1,22 @@
+# Vendored verbatim from crates.io nanomp3-core 0.2.0 (MIT OR
+# Apache-2.0, see LICENSE-*), except `rust-version` lowered from
+# 1.89 to 1.88: the firmware pins the esp toolchain (rustc
+# 1.88.0-nightly) via rust-toolchain.toml, and cargo hard-errors on
+# the upstream MSRV gate. Root Cargo.toml `[patch.crates-io]`
+# points here. Re-vendor when the esp toolchain reaches 1.89+.
+[package]
+name = "nanomp3-core"
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.88"
+description = "The no_std, allocation-free MPEG audio decoder behind nanomp3 (a bit-exact, safe Rust port of minimp3)"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/robbie01/nanomp3"
+
+[features]
+default = ["wide", "layer12"]
+wide = ["dep:wide"]
+layer12 = []
+
+[dependencies]
+wide = { version = "1", default-features = false, optional = true }

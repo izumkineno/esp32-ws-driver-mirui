@@ -32,6 +32,25 @@ pub struct MonitorSnapshot {
 /// monitor page, any tap there returns to the list.
 pub const PAGE_LIST: u8 = 0;
 pub const PAGE_MONITOR: u8 = 1;
+pub const PAGE_SD: u8 = 2;
+pub const PAGE_TEXT: u8 = 3;
+pub const PAGE_MP3: u8 = 4;
+
+/// SD browser action codes queued by the UI (`queue_sd_action`)
+/// and consumed by the main loop (`take_sd_action` -> `SdBrowser`).
+pub const SD_ACT_NONE: u32 = 0;
+pub const SD_ACT_MOUNT: u32 = 1;
+pub const SD_ACT_ACTIVATE: u32 = 2;
+pub const SD_ACT_BACK: u32 = 3;
+pub const SD_ACT_TEXT_NEXT: u32 = 4;
+pub const SD_ACT_TEXT_PREV: u32 = 5;
+pub const SD_ACT_MP3_TOGGLE: u32 = 6;
+pub const SD_ACT_MP3_STOP: u32 = 7;
+pub const SD_ACT_LEAVE: u32 = 8;
+
+/// SD list geometry: row pitch and viewport height (px).
+pub const SD_ROW_H: i32 = 44;
+pub const SD_VIEW_H: i32 = 264;
 
 /// Battery charge states carried by `MonitorSnapshot::battery_state`.
 pub const BATTERY_STATE_NONE: u8 = 0;
@@ -112,6 +131,31 @@ pub struct MonitorModel {
     /// against this stored baseline.
     #[observe]
     pub drag_last_y: i32,
+    #[observe]
+    pub sd_scroll: i32,
+    #[observe]
+    pub sd_action: u32,
+    #[observe]
+    pub sd_action_idx: u32,
+    #[observe]
+    pub sd_count: u32,
+    #[observe]
+    pub text_offset: u32,
+    #[observe]
+    pub text_size: u32,
+    #[observe]
+    pub mp3_state: u8,
+    #[observe]
+    pub mp3_pos_s: u32,
+    #[observe]
+    pub mp3_rate: u32,
+    #[observe]
+    pub mp3_frames: u32,
+    /// Last absolute finger y of the SD-list drag (surface px);
+    /// set by `begin_sd_drag`, consumed by `sd_drag_to`. Also
+    /// reused as the text-page swipe baseline (DragStart/DragEnd).
+    #[observe]
+    pub sd_drag_last_y: i32,
 }
 
 impl MonitorModel {
@@ -142,6 +186,17 @@ impl MonitorModel {
             scroll_velocity: 0,
             scroll_frac_milli: 0,
             drag_last_y: DRAG_NO_Y,
+            sd_scroll: 0,
+            sd_action: 0,
+            sd_action_idx: 0,
+            sd_count: 0,
+            text_offset: 0,
+            text_size: 0,
+            mp3_state: 0,
+            mp3_pos_s: 0,
+            mp3_rate: 0,
+            mp3_frames: 0,
+            sd_drag_last_y: 0,
         }
     }
 }
@@ -177,6 +232,85 @@ impl MonitorModel {
     /// Return to the function list (any tap on the monitor page).
     pub fn goto_list(&mut self) {
         self.page = PAGE_LIST;
+    }
+
+    /// Open the SD file-list page.
+    pub fn goto_sd(&mut self) {
+        self.page = PAGE_SD;
+    }
+
+    /// Open the text viewer page.
+    pub fn goto_text(&mut self) {
+        self.page = PAGE_TEXT;
+    }
+
+    /// Open the MP3 page.
+    pub fn goto_mp3(&mut self) {
+        self.page = PAGE_MP3;
+    }
+
+    /// Queue one SD-browser action (`SD_ACT_*`) for the main loop.
+    pub fn queue_sd_action(&mut self, act: u32, idx: u32) {
+        self.sd_action = act;
+        self.sd_action_idx = idx;
+    }
+    // NOTE: no `take_sd_action` model method — the #[model] macro
+    // only supports unit-returning methods. `MonitorHandle::`
+    // `take_sd_action` reads the two observed fields and clears
+    // them via `queue_sd_action(SD_ACT_NONE, 0)`.
+
+    /// Scroll the SD list by `dy` px, hard-clamped to
+    /// `[0, max(0, sd_count*SD_ROW_H - SD_VIEW_H)]`.
+    pub fn sd_scroll_by(&mut self, dy: i32) {
+        let max = (self.sd_count as i32).saturating_mul(SD_ROW_H) - SD_VIEW_H;
+        let max = max.max(0);
+        self.sd_scroll = self.sd_scroll.saturating_add(dy).clamp(0, max);
+    }
+
+
+    /// SD-list finger landed: store the absolute-y baseline.
+    pub fn begin_sd_drag(&mut self, y: i32) {
+        self.sd_drag_last_y = y;
+    }
+
+    /// SD-list finger moved to absolute surface y: scroll by
+    /// baseline - y (finger up = positive scroll), hard-clamped
+    /// via `sd_scroll_by`, and advance the baseline.
+    pub fn sd_drag_to(&mut self, y: i32) {
+        let delta = self.sd_drag_last_y - y;
+        self.sd_drag_last_y = y;
+        self.sd_scroll_by(delta);
+    }
+    /// Set the SD list scroll position (hard-clamped as above).
+    pub fn set_sd_scroll(&mut self, v: i32) {
+        let max = (self.sd_count as i32).saturating_mul(SD_ROW_H) - SD_VIEW_H;
+        let max = max.max(0);
+        self.sd_scroll = v.clamp(0, max);
+    }
+
+    pub fn set_sd_count(&mut self, v: u32) {
+        self.sd_count = v;
+    }
+
+    pub fn set_text_info(&mut self, offset: u32, size: u32) {
+        self.text_offset = offset;
+        self.text_size = size;
+    }
+
+    pub fn set_mp3_state(&mut self, v: u8) {
+        self.mp3_state = v;
+    }
+
+    pub fn set_mp3_pos_s(&mut self, v: u32) {
+        self.mp3_pos_s = v;
+    }
+
+    pub fn set_mp3_rate(&mut self, v: u32) {
+        self.mp3_rate = v;
+    }
+
+    pub fn set_mp3_frames(&mut self, v: u32) {
+        self.mp3_frames = v;
     }
 
     /// Finger landed: cancel any running fling and take the
@@ -340,4 +474,28 @@ impl MonitorHandle {
     pub fn tick_scroll(&self, dt_ms: u32) {
         self.model.tick_scroll(dt_ms);
     }
+
+    pub fn goto_sd(&self) { self.model.goto_sd(); }
+    pub fn goto_text(&self) { self.model.goto_text(); }
+    pub fn goto_mp3(&self) { self.model.goto_mp3(); }
+    pub fn queue_sd_action(&self, act: u32, idx: u32) { self.model.queue_sd_action(act, idx); }
+    pub fn take_sd_action(&self) -> (u32, u32) { let a = self.model.sd_action(); let i = self.model.sd_action_idx(); if a != SD_ACT_NONE { self.model.queue_sd_action(SD_ACT_NONE, 0); } (a, i) }
+    pub fn sd_scroll_by(&self, dy: i32) { self.model.sd_scroll_by(dy); }
+    pub fn set_sd_scroll(&self, v: i32) { self.model.set_sd_scroll(v); }
+    pub fn set_sd_count(&self, v: u32) { self.model.set_sd_count(v); }
+    pub fn set_text_info(&self, offset: u32, size: u32) { self.model.set_text_info(offset, size); }
+    pub fn set_mp3_state(&self, v: u8) { self.model.set_mp3_state(v); }
+    pub fn set_mp3_pos_s(&self, v: u32) { self.model.set_mp3_pos_s(v); }
+    pub fn set_mp3_rate(&self, v: u32) { self.model.set_mp3_rate(v); }
+    pub fn set_mp3_frames(&self, v: u32) { self.model.set_mp3_frames(v); }
+    pub fn begin_sd_drag(&self, y: i32) { self.model.begin_sd_drag(y); }
+    pub fn sd_drag_to(&self, y: i32) { self.model.sd_drag_to(y); }
+    pub fn sd_scroll(&self) -> i32 { self.model.sd_scroll() }
+    pub fn sd_count(&self) -> u32 { self.model.sd_count() }
+    pub fn text_offset(&self) -> u32 { self.model.text_offset() }
+    pub fn text_size(&self) -> u32 { self.model.text_size() }
+    pub fn mp3_state(&self) -> u8 { self.model.mp3_state() }
+    pub fn mp3_pos_s(&self) -> u32 { self.model.mp3_pos_s() }
+    pub fn mp3_rate(&self) -> u32 { self.model.mp3_rate() }
+    pub fn mp3_frames(&self) -> u32 { self.model.mp3_frames() }
 }

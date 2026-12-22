@@ -15,6 +15,13 @@ esp-println = { version = "0.17.0", default-features = false, features = ["esp32
 esp-rtos = { version = "0.3.0", features = ["esp32s3", "embassy", "log-04"] }
 log = "0.4"
 mirui = { path = "../mirui", default-features = false, features = ["log-max-level-off"] }
+nanomp3-core = { version = "0.2", default-features = false, features = ["layer12"] }
+
+# nanomp3-core 0.2.0 requires rustc 1.89 but rust-toolchain.toml
+# pins the esp toolchain (1.88); vendored verbatim with only the
+# rust-version gate lowered (see vendor/nanomp3-core/Cargo.toml).
+[patch.crates-io]
+nanomp3-core = { path = "vendor/nanomp3-core" }
 
 [profile.dev]
 opt-level        = "s"

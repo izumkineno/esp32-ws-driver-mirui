@@ -6,3 +6,5 @@
 
 pub mod model;
 pub mod monitor;
+pub mod mp3;
+pub mod sd_browser;
