@@ -1,0 +1,15 @@
+[build]
+target = "xtensa-esp32s3-none-elf"
+
+[target.'cfg(target_arch = "xtensa")']
+runner    = "espflash flash --monitor --flash-size 16mb"
+rustflags = [
+  "-C", "link-arg=-nostartfiles",
+]
+
+[env]
+ESP_LOG = "info"
+ESP_HAL_CONFIG_USE_RWTEXT_LD_HOOK = "true"
+
+[unstable]
+build-std = ["core", "alloc"]

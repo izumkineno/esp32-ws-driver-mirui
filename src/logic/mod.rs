@@ -1,0 +1,8 @@
+//! Application logic: the monitor state model (`model`) and the
+//! pure calculations behind the resource page (`monitor`: CPU
+//! busy-window percentage, battery charge curve and trend state).
+//! No esp-hal or mirui rendering dependencies beyond the model
+//! macros in `model`.
+
+pub mod model;
+pub mod monitor;

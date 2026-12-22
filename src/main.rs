@@ -1,0 +1,215 @@
+//! ESP32-S3 driver-mirui firmware: function-list first page plus a
+//! resource monitor page (`ui`/`model`) over the copied board
+//! drivers (display/touch/backlight/surface verbatim from
+//! targets/esp32s3-mirui-core). The main loop publishes a 1 Hz
+//! [`MonitorSnapshot`]: CPU0 busy fraction measured around
+//! `try_step`, internal heap and PSRAM usage, flash partition size
+//! (read once at boot), SD card capacity (1-bit bitbang probe,
+//! cached on success, retried every 5 s while absent), battery
+//! ADC (1 Hz), and uptime. CPU1 reads 0 — this is a single-task
+//! firmware; the field is structural.
+
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+mod drivers;
+mod esp;
+mod logic;
+mod ui;
+
+use embassy_executor::Spawner;
+use embassy_time::Timer;
+use esp_hal::clock::CpuClock;
+use mirui::app::StepOutcome;
+use mirui::prelude::*;
+
+use crate::logic::model::MonitorSnapshot;
+
+#[panic_handler]
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    esp_println::println!("[ERROR][{}] PANIC: {}", module_path!(), info);
+    loop {}
+}
+
+// This creates the application descriptor required by the esp-idf bootloader.
+esp_bootloader_esp_idf::esp_app_desc!();
+
+fn used_kib(total: u32, cap: esp_alloc::MemoryCapability) -> u32 {
+    let free = esp_alloc::HEAP.free_caps(cap.into()) as u32;
+    total.saturating_sub(free) / 1024
+}
+
+#[esp_rtos::main]
+async fn main(_spawner: Spawner) -> ! {
+    esp_println::logger::init_logger_from_env();
+    let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
+    let peripherals = esp_hal::init(config);
+    let board_parts = esp::board::init(peripherals);
+    let heap_internal_total = board_parts.heap_internal_total;
+    let psram_total = board_parts.psram_total;
+    esp_println::println!(
+        "[INFO][{}] BOOT heap_total={} psram_total={} bytes",
+        module_path!(),
+        heap_internal_total,
+        psram_total
+    );
+
+    // Data sources (peripherals extracted by board::init): battery
+    // ADC, SD probe pins, flash partition size (boot-time flash IO,
+    // cached for the firmware lifetime), and the boot SD probe.
+    let mut battery = esp::power::BatteryReader::new(board_parts.adc1, board_parts.gpio8);
+    let mut gauge = logic::monitor::BatteryGauge::new();
+    let mut sd_probe =
+        drivers::sd_card::SdProbe::new(board_parts.sd_clk, board_parts.sd_cmd, board_parts.sd_d0);
+    let flash_used_kib = esp::power::flash_used_kib();
+    let mut sd_fail: Option<drivers::sd_card::SdFail> = None;
+    let mut sd_mib = match sd_probe.probe() {
+        Ok(m) => Some(m),
+        Err(e) => {
+            sd_fail = Some(e);
+            esp_println::println!("[SD] probe failed: {:?}", e);
+            None
+        }
+    };
+
+    let mut app = match App::builder(board_parts.surface)
+        .with_config(AppConfig::mcu_standard().with_motion_policy(MotionPolicy::Reduced))
+        .with_fonts(crate::ui::font_manager())
+        .try_build()
+    {
+        Ok(app) => app,
+        Err(e) => {
+            esp_println::println!("[ERROR][{}] APP_BUILD_ERR {:?}", module_path!(), e);
+            loop {
+                Timer::after_secs(1).await;
+            }
+        }
+    };
+    app.add_plugin(esp::board::BoardClockPlugin);
+    app.with_default_systems();
+
+    let b_mv = battery.read_mv();
+    let (b_pct, b_state) = gauge.update(b_mv);
+    let initial = MonitorSnapshot {
+        cpu0_pct: 0,
+        cpu1_pct: 0,
+        heap_used_kib: used_kib(heap_internal_total, esp_alloc::MemoryCapability::Internal),
+        heap_total_kib: heap_internal_total / 1024,
+        psram_used_kib: used_kib(psram_total, esp_alloc::MemoryCapability::External),
+        psram_total_kib: psram_total / 1024,
+        flash_used_kib,
+        flash_total_kib: esp::board::FLASH_TOTAL_BYTES / 1024,
+        sd_present: sd_mib.is_some(),
+        sd_total_mib: sd_mib.unwrap_or(0),
+        battery_mv: b_mv,
+        battery_pct: b_pct,
+        battery_state: b_state,
+        uptime_s: 0,
+    };
+    let handle = crate::ui::install(&mut app, initial);
+
+    let mut window_busy_us: u64 = 0;
+    let boot_us = esp::board::board_uptime_ns() / 1000;
+    let mut last_snap_us = boot_us;
+    let mut last_sd_us = boot_us;
+    let mut last_log_us = boot_us;
+    let mut last_tick_us = boot_us;
+    loop {
+        let step_start_us = esp::board::board_uptime_ns() / 1000;
+        let result = app.try_step();
+        let step_us = (esp::board::board_uptime_ns() / 1000).saturating_sub(step_start_us);
+        window_busy_us += step_us;
+        match result {
+            Ok(StepOutcome::Presented) => {}
+            Ok(StepOutcome::Idle) => {
+                Timer::after_millis(5).await;
+            }
+            Ok(StepOutcome::Quit) => break,
+            Err(e) => {
+                esp_println::println!("[WARN][{}] STEP_ERR {:?}", module_path!(), e);
+                Timer::after_millis(50).await;
+            }
+        }
+        // Fling/spring physics step (dt clamped against stalls).
+        let tick_now_us = esp::board::board_uptime_ns() / 1000;
+        let dt_ms = (tick_now_us.saturating_sub(last_tick_us).min(50_000) / 1000) as u32;
+        last_tick_us = tick_now_us;
+        handle.tick_scroll(dt_ms);
+        // 1 s snapshot publish.
+        let now_us = esp::board::board_uptime_ns() / 1000;
+        let elapsed_us = now_us.saturating_sub(last_snap_us);
+        if elapsed_us >= 1_000_000 {
+            let cpu0 = logic::monitor::cpu_pct(window_busy_us, elapsed_us);
+            // SD retry every 5 s while absent; cached forever once found.
+            if sd_mib.is_none() && now_us.saturating_sub(last_sd_us) >= 5_000_000 {
+                match sd_probe.probe() {
+                    Ok(m) => {
+                        sd_mib = Some(m);
+                        esp_println::println!("[SD] card detected: {} MiB", m);
+                    }
+                    Err(e) => {
+                        if sd_fail != Some(e) {
+                            sd_fail = Some(e);
+                            esp_println::println!("[SD] probe failed: {:?}", e);
+                        }
+                    }
+                }
+                last_sd_us = now_us;
+            }
+            let mv = battery.read_mv();
+            let (pct, state) = gauge.update(mv);
+            let snap = MonitorSnapshot {
+                cpu0_pct: cpu0,
+                cpu1_pct: 0,
+                heap_used_kib: used_kib(heap_internal_total, esp_alloc::MemoryCapability::Internal),
+                heap_total_kib: heap_internal_total / 1024,
+                psram_used_kib: used_kib(psram_total, esp_alloc::MemoryCapability::External),
+                psram_total_kib: psram_total / 1024,
+                flash_used_kib,
+                flash_total_kib: esp::board::FLASH_TOTAL_BYTES / 1024,
+                sd_present: sd_mib.is_some(),
+                sd_total_mib: sd_mib.unwrap_or(0),
+                battery_mv: mv,
+                battery_pct: pct,
+                battery_state: state,
+                uptime_s: (now_us / 1_000_000) as u32,
+            };
+            handle.update(&snap);
+            if now_us.saturating_sub(last_log_us) >= 5_000_000 {
+                last_log_us = now_us;
+                let sd_text = if snap.sd_present {
+                    alloc::format!("{}MiB", snap.sd_total_mib)
+                } else {
+                    match sd_fail {
+                        Some(f) => alloc::format!("none:{:?}", f),
+                        None => alloc::format!("none"),
+                    }
+                };
+                esp_println::println!(
+                    "[MON] cpu0={} cpu1={} heap={}/{} KiB psram={}/{} KiB flash={}/{} KiB sd={} batt={}mV {}% chg={} up={}s",
+                    snap.cpu0_pct,
+                    snap.cpu1_pct,
+                    snap.heap_used_kib,
+                    snap.heap_total_kib,
+                    snap.psram_used_kib,
+                    snap.psram_total_kib,
+                    snap.flash_used_kib,
+                    snap.flash_total_kib,
+                    sd_text,
+                    snap.battery_mv,
+                    snap.battery_pct,
+                    snap.battery_state,
+                    snap.uptime_s,
+                );
+            }
+            last_snap_us = now_us;
+            window_busy_us = 0;
+        }
+    }
+
+    loop {
+        Timer::after_secs(3600).await;
+    }
+}
