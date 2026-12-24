@@ -50,9 +50,14 @@
 use esp_hal::{
     delay::Delay,
     i2c::master::{Config as I2cConfig, I2c},
-    peripherals::{Peripherals, ADC1, FLASH, GPIO14, GPIO16, GPIO17, GPIO8},
+    peripherals::{Peripherals, ADC1, DMA_CH2, FLASH, GPIO38, GPIO47, GPIO48, GPIO8, I2S0},
     ram,
+    spi::{
+        master::{Config as SpiConfig, Spi},
+        Mode as SpiMode,
+    },
     time::Rate,
+    Blocking,
 };
 
 use crate::drivers::{
@@ -92,10 +97,18 @@ pub struct BoardPeripherals {
     /// consumes `Peripherals` whole.
     pub adc1: ADC1<'static>,
     pub gpio8: GPIO8<'static>,
-    /// SDMMC 1-bit probe pins (CLK/CMD/D0): `sd::SdProbe`.
-    pub sd_clk: GPIO14<'static>,
-    pub sd_cmd: GPIO17<'static>,
-    pub sd_d0: GPIO16<'static>,
+    /// SD card SPI bus (SPI3: CLK=GPIO14, DI=GPIO17, DO=GPIO16;
+    /// CS = TCA9554 EXIO SD_D3, held low permanently at init):
+    /// `sd_card::SdProbe`.
+    pub sd_spi: Spi<'static, Blocking>,
+    /// I2S0 + GDMA_CH2 + PCM5101 pins (DIN/BCK/LRCK) for the mp3
+    /// output stage (`logic::mp3::init_audio`). DMA_CH1 stays with
+    /// the display QSPI bus.
+    pub i2s0: I2S0<'static>,
+    pub i2s_dma: DMA_CH2<'static>,
+    pub i2s_din: GPIO47<'static>,
+    pub i2s_bclk: GPIO48<'static>,
+    pub i2s_ws: GPIO38<'static>,
     /// FLASH token for `power::flash_used_kib` (partition table read).
     pub flash: FLASH<'static>,
 }
@@ -199,6 +212,18 @@ pub fn init(peripherals: Peripherals) -> BoardPeripherals {
         "[INFO][{}] BOARD: initializing ESP32-S3 peripherals",
         module_path!()
     );
+    // I2C0 bus for TCA9554 (boot only) then CST816S (owned by touch after
+    // the reset pulse). SCL=GPIO10, SDA=GPIO11 at 400 kHz — mirror
+    // esp_slint display/mod.rs:67-73.
+    let mut i2c = I2c::new(
+        peripherals.I2C0,
+        I2cConfig::default().with_frequency(Rate::from_khz(400)),
+    )
+    .unwrap()
+    .with_sda(peripherals.GPIO11)
+    .with_scl(peripherals.GPIO10);
+
+    tca9554::configure(&mut i2c);
 
     // (1) Internal heaps FIRST (plan §4.6a deviation from esp_slint's
     // PSRAM-first order; see module docs).
@@ -231,25 +256,13 @@ pub fn init(peripherals: Peripherals) -> BoardPeripherals {
 
     // (5) RTOS/time driver before any display/touch init (plan order).
     let timg0 = esp_hal::timer::timg::TimerGroup::new(peripherals.TIMG0);
-    let sw_int =
-        esp_hal::interrupt::software::SoftwareInterruptControl::new(peripherals.SW_INTERRUPT);
-    esp_rtos::start(timg0.timer0, sw_int.software_interrupt0);
+    // esp-rtos 0.5 steals FROM_CPU_INTR0..3 internally; no
+    // software-interrupt handle is passed in anymore.
+    esp_rtos::start(timg0.timer0);
     esp_println::println!("[INFO][{}] BOARD: Embassy RTOS started", module_path!());
 
     let delay = Delay::new();
 
-    // I2C0 bus for TCA9554 (boot only) then CST816S (owned by touch after
-    // the reset pulse). SCL=GPIO10, SDA=GPIO11 at 400 kHz — mirror
-    // esp_slint display/mod.rs:67-73.
-    let mut i2c = I2c::new(
-        peripherals.I2C0,
-        I2cConfig::default().with_frequency(Rate::from_khz(400)),
-    )
-    .unwrap()
-    .with_sda(peripherals.GPIO11)
-    .with_scl(peripherals.GPIO10);
-
-    tca9554::configure(&mut i2c);
 
     // LCD reset via TCA9554 EXIO_PIN2 — mirror esp_slint display/mod.rs:78-81.
     delay.delay_millis(10);
@@ -285,6 +298,24 @@ pub fn init(peripherals: Peripherals) -> BoardPeripherals {
     delay.delay_millis(10);
     tca9554::write_output(&mut i2c, tca9554::LCD_RESET_BIT | tca9554::TOUCH_RESET_BIT | tca9554::SD_D3_BIT);
     delay.delay_millis(50);
+
+    // SD-SPI bus for embedded-sdmmc SdCard (see drivers/sd_card.rs):
+    // 74+ clocks at 400 kHz with CS (EXIO SD_D3) still high, then CS
+    // low for good (runtime I2C belongs to touch; SdCard frames
+    // commands with 0xFF idle polling, so a permanently selected
+    // card stays synced).
+    let mut sd_spi = Spi::new(
+        peripherals.SPI3,
+        SpiConfig::default()
+            .with_frequency(Rate::from_khz(400))
+            .with_mode(SpiMode::_0),
+    )
+    .expect("SD SPI3 init failed")
+    .with_sck(peripherals.GPIO14)
+    .with_mosi(peripherals.GPIO17)
+    .with_miso(peripherals.GPIO16);
+    let _ = sd_spi.write(&[0xFF; 16]);
+    tca9554::write_output(&mut i2c, tca9554::LCD_RESET_BIT | tca9554::TOUCH_RESET_BIT);
 
     let touch = match Cst816Touch::new(i2c, peripherals.GPIO4) {
         Ok(t) => {
@@ -325,9 +356,12 @@ pub fn init(peripherals: Peripherals) -> BoardPeripherals {
         psram_total,
         adc1: peripherals.ADC1,
         gpio8: peripherals.GPIO8,
-        sd_clk: peripherals.GPIO14,
-        sd_cmd: peripherals.GPIO17,
-        sd_d0: peripherals.GPIO16,
+        sd_spi,
+        i2s0: peripherals.I2S0,
+        i2s_dma: peripherals.DMA_CH2,
+        i2s_din: peripherals.GPIO47,
+        i2s_bclk: peripherals.GPIO48,
+        i2s_ws: peripherals.GPIO38,
         flash: peripherals.FLASH,
     }
 }

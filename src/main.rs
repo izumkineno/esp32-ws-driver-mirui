@@ -55,7 +55,7 @@ fn used_kib(total: u32, cap: esp_alloc::MemoryCapability) -> u32 {
 }
 
 #[esp_rtos::main]
-async fn main(_spawner: Spawner) -> ! {
+async fn main(spawner: Spawner) -> ! {
     esp_println::logger::init_logger_from_env();
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
     let peripherals = esp_hal::init(config);
@@ -76,8 +76,20 @@ async fn main(_spawner: Spawner) -> ! {
     let mut battery = esp::power::BatteryReader::new(board_parts.adc1, board_parts.gpio8);
     let mut gauge = logic::monitor::BatteryGauge::new();
     let mut browser = crate::logic::sd_browser::SdBrowser::new(
-        drivers::sd_card::SdProbe::new(board_parts.sd_clk, board_parts.sd_cmd, board_parts.sd_d0),
+        drivers::sd_card::SdProbe::new(board_parts.sd_spi),
     );
+    // Dedicated audio output task (xiaozhi `audio_output`
+    // equivalent): owns the I2S/DMA ring, fed by the decode
+    // tick through the PSRAM frame queue.
+    if let Ok(token) = crate::logic::mp3::audio_out_task(
+        board_parts.i2s0,
+        board_parts.i2s_dma,
+        board_parts.i2s_din,
+        board_parts.i2s_bclk,
+        board_parts.i2s_ws,
+    ) {
+        let _ = spawner.spawn(token);
+    }
     let flash_used_kib = esp::power::flash_used_kib();
     let flash_total_kib = {
         let part_bytes = esp::power::flash_partition().1;
@@ -89,22 +101,14 @@ async fn main(_spawner: Spawner) -> ! {
     };
     let mut sd_fail: Option<drivers::sd_card::SdFail> = None;
     let mut sd_free_mib: Option<u32> = None;
-    let mut sd_mib = match browser.boot_probe() {
-        Ok(info) => {
-            sd_free_mib = info.free_mib;
-            esp_println::println!(
-                "[SD] card detected: {} MiB free {:?}",
-                info.total_mib,
-                info.free_mib
-            );
-            Some(info.total_mib)
-        }
-        Err(e) => {
-            sd_fail = Some(e);
-            esp_println::println!("[SD] probe failed: {:?}", e);
-            None
-        }
-    };
+    // No boot-time probe: a card that PORed with the board is
+    // still settling when this firmware finishes bring-up
+    // (~200 ms; the official demo mounts at ~800 ms), and
+    // clocking/framing a card inside its POR window latches
+    // it inactive until the next power cycle. The main loop's
+    // retry fires the first probe at uptime >= 5 s instead;
+    // sd_present stays false until then.
+    let mut sd_mib: Option<u32> = None;
 
     let mut app = match App::builder(board_parts.surface)
         .with_config(AppConfig::mcu_standard().with_motion_policy(MotionPolicy::Reduced))
@@ -148,9 +152,13 @@ async fn main(_spawner: Spawner) -> ! {
     let boot_us = esp::board::board_uptime_ns() / 1000;
     let mut last_snap_us = boot_us;
     let mut last_cpu1_busy_us: u64 = flush.busy_us();
-    let mut last_sd_us = boot_us;
+    let mut last_sd_us: u64 = 0;
     let mut last_log_us = boot_us;
     let mut last_tick_us = boot_us;
+    // TEMP audio bring-up: autostart + loop playback of the first
+    // mp3 in the root listing while mounted (remove after the
+    // I2S format verification).
+    let mut auto_started = false;
     loop {
         let step_start_us = esp::board::board_uptime_ns() / 1000;
         let result = app.try_step();
@@ -193,10 +201,24 @@ async fn main(_spawner: Spawner) -> ! {
         let dt_ms = (tick_now_us.saturating_sub(last_tick_us).min(50_000) / 1000) as u32;
         last_tick_us = tick_now_us;
         handle.tick_scroll(dt_ms);
+        handle.tick_sd_scroll(dt_ms);
         // SD browser action queued by the UI, then the mp3 tick.
         let (act, idx) = handle.take_sd_action();
         if act != crate::logic::model::SD_ACT_NONE {
             browser.do_action(act, idx, &handle);
+        }
+        // TEMP autostart/loop (see auto_started decl).
+        if browser.is_mounted() {
+            let st = handle.model.mp3_state();
+            if !auto_started && browser.queue_first_mp3() {
+                handle.set_mp3_state(1); // PLAYING
+                auto_started = true;
+            } else if auto_started && st == 3 {
+                // FINISHED: loop.
+                if browser.queue_first_mp3() {
+                    handle.set_mp3_state(1);
+                }
+            }
         }
         crate::logic::mp3::tick(&mut browser, &handle);
         // 1 s snapshot publish.
@@ -217,8 +239,10 @@ async fn main(_spawner: Spawner) -> ! {
             // SD retry every 5 s while absent; cached forever once found.
             // Liveness: a card pulled while mounted is only
             // noticed on the next SD operation; probe one root
-            // sector per 5 s so idle pages refresh to NO CARD.
-            if browser.is_mounted() && now_us.saturating_sub(last_sd_us) >= 5_000_000 {
+            // sector per 30 s so idle pages refresh to NO CARD
+            // (infrequent: every read is a reset-mid-block wedge
+            // window for the card).
+            if browser.is_mounted() && now_us.saturating_sub(last_sd_us) >= 30_000_000 {
                 if !browser.verify_alive(&handle) {
                     sd_mib = None;
                     sd_free_mib = None;
