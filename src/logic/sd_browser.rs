@@ -254,7 +254,17 @@ impl SdBrowser {
             Some((fs, probe)) => {
                 let rl = fs.root_lba();
                 let mut b = [0u8; 512];
-                probe.read_sector(rl, &mut b).is_ok()
+                let ok = probe.read_sector(rl, &mut b).is_ok();
+                if !ok {
+                    // Fail fast: further 20 MHz samples only extend
+                    // the window where a pulled-then-reinserted
+                    // (POR-ing) card receives operating-speed
+                    // frames. invalidate() stops the clock; the
+                    // 400 kHz probe path re-detects/remounts. A
+                    // transient glitch costs one remount cycle.
+                    probe.stop_card_clock();
+                }
+                ok
             }
             None => false,
         };
@@ -269,6 +279,7 @@ impl SdBrowser {
     /// 5 s ensure_present retry reprobes on reinsertion.
     fn invalidate(&mut self, handle: &MonitorHandle) {
         self.mounted = false;
+        self.probe.stop_card_clock();
         self.fs = None;
         self.last_info = None;
         self.entries = [None; MAX_ENTRIES];
@@ -294,6 +305,7 @@ impl SdBrowser {
 
     /// Report a card IO failure from outside (mp3 tick).
     pub fn on_card_lost(&mut self, handle: &MonitorHandle) {
+        esp_println::println!("[SD] card lost -> invalidate");
         self.invalidate(handle);
     }
 
@@ -356,8 +368,8 @@ impl SdBrowser {
         let keep = name.len().min(TEXT_NAME_MAX);
         // SAFETY: CPU0-only writer.
         unsafe {
-            let buf = core::ptr::addr_of_mut!(TEXT_NAME_BUF);
-            (*buf)[..keep].copy_from_slice(&name[..keep]);
+            let buf = &mut *core::ptr::addr_of_mut!(TEXT_NAME_BUF);
+            buf[..keep].copy_from_slice(&name[..keep]);
             core::ptr::addr_of_mut!(TEXT_NAME_LEN).write(keep as u8);
             core::ptr::addr_of_mut!(TEXT_FILE_SIZE).write(file.size);
         }
@@ -421,8 +433,8 @@ impl SdBrowser {
         }
         // SAFETY: CPU0-only writer; window slice published after copy.
         unsafe {
-            let buf = core::ptr::addr_of_mut!(TEXT_WIN);
-            (*buf)[..len].copy_from_slice(&win[..len]);
+            let buf = &mut *core::ptr::addr_of_mut!(TEXT_WIN);
+            buf[..len].copy_from_slice(&win[..len]);
             core::ptr::addr_of_mut!(TEXT_WIN_LEN).write(len);
         }
         // Only a fully successful load may be treated as cached;
@@ -550,6 +562,20 @@ impl SdBrowser {
     /// Take a pending MP3 playback request (set by ACTIVATE on .MP3).
     pub fn take_mp3_request(&mut self) -> Option<FileRef> {
         self.mp3_pending.take()
+    }
+
+    /// TEMP bring-up helper: queue the first mp3 entry in the
+    /// current listing (drives main's autostart loop).
+    pub fn queue_first_mp3(&mut self) -> bool {
+        for i in 0..entry_count() {
+            if entry_kind(i) == ENTRY_KIND_MP3 {
+                if let Some(f) = self.entries[i as usize] {
+                    self.mp3_pending = Some(f);
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Split borrow of the mounted volume + probe for the mp3 decoder.

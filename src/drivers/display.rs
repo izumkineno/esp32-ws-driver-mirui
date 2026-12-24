@@ -31,13 +31,12 @@ use core::{
 };
 use esp_hal::{
     delay::Delay,
-    dma::{DmaDescriptor, DmaRxBuf, DmaTxBuf},
     gpio::{
         interconnect::{PeripheralInput, PeripheralOutput},
         Level, Output, OutputConfig, OutputPin,
     },
     peripherals::{CPU_CTRL, DMA_CH1, SPI2},
-    spi::master::{Address, Command, Config as SpiConfig, DataMode, Spi, SpiDmaBus},
+    spi::master::{Address, Command, Config as SpiConfig, DataMode, Spi, SpiDma},
     system::{CpuControl, Stack},
     time::{Instant, Rate},
     Blocking,
@@ -73,40 +72,30 @@ const DMA_RX_BUF_BYTES: usize = 64;
 #[repr(align(4))]
 struct DmaBounce<const N: usize>([u8; N]);
 
-static mut TX_BOUNCE: DmaBounce<DMA_TX_BUF_BYTES> = DmaBounce([0; DMA_TX_BUF_BYTES]);
-static mut TX_DESCRIPTORS: [DmaDescriptor; 16] = [DmaDescriptor::EMPTY; 16];
 /// `write_window` gather staging (CPU1-only after the flush-core
 /// handover; see the single-accessor note below): consecutive
 /// framebuffer rows are copied into one chunk here, then a single
-/// `half_duplex_write` hands the chunk to `SpiDmaBus`, which copies
-/// it into `TX_BOUNCE`. Plain static `.bss` (internal DRAM) is
-/// enough — this buffer is never DMA-accessed directly, unlike
-/// `TX_BOUNCE`, which must stay in DMA-capable DRAM.
+/// `half_duplex_write` hands the chunk to `SpiDma`, which copies
+/// it into its internal DMA bounce buffer (esp-hal 1.3
+/// `dma_tx_buffer!`). Plain static `.bss` (internal DRAM) is
+/// enough — this buffer is never DMA-accessed directly.
 static mut CHUNK_BUF: DmaBounce<CHUNK_BUF_BYTES> = DmaBounce([0; CHUNK_BUF_BYTES]);
-static mut RX_BOUNCE: DmaBounce<DMA_RX_BUF_BYTES> = DmaBounce([0; DMA_RX_BUF_BYTES]);
-static mut RX_DESCRIPTORS: [DmaDescriptor; 2] = [DmaDescriptor::EMPTY; 2];
-/// Single-accessor invariant for `TX_BOUNCE` / `CHUNK_BUF` /
-/// `RX_BOUNCE` / the descriptor sets above: `dma_bus()` only borrows
-/// them to build the bus during [`init`] on CPU0, strictly before
-/// CPU1 is started. From [`start_flush_core`] on, the whole
-/// `St77916Display` (which owns the only `&'static mut` views of
-/// these statics) lives on CPU1 and CPU0 never touches them again.
+/// Single-accessor invariant for `CHUNK_BUF`: written by the
+/// flush worker on CPU1 after [`start_flush_core`]; CPU0 never
+/// touches it from then on. The DMA bounce buffers/descriptors
+/// are owned by the `SpiDma` inside `St77916Display` itself.
 
 /// Builds the synchronous DMA bus over an already pin-routed
 /// blocking SPI (all runtime + init transfers are sync-waited, so
 /// single-buffer semantics are unchanged). Panics if the static
 /// descriptor/buffer sets are inconsistent — a programming error,
 /// not a runtime condition.
-fn dma_bus(spi: Spi<'static, Blocking>, channel: DMA_CH1<'static>) -> SpiDmaBus<'static, Blocking> {
-    let tx_descriptors = unsafe { &mut *core::ptr::addr_of_mut!(TX_DESCRIPTORS) };
-    let tx_buffer = unsafe { &mut (*core::ptr::addr_of_mut!(TX_BOUNCE)).0 };
+fn dma_bus(spi: Spi<'static, Blocking>, channel: DMA_CH1<'static>) -> SpiDma<'static, Blocking> {
     let tx_buf =
-        DmaTxBuf::new(tx_descriptors, tx_buffer).expect("DISPLAY: DMA TX buffer init failed");
-    let rx_descriptors = unsafe { &mut *core::ptr::addr_of_mut!(RX_DESCRIPTORS) };
-    let rx_buffer = unsafe { &mut (*core::ptr::addr_of_mut!(RX_BOUNCE)).0 };
+        esp_hal::dma_tx_buffer!(DMA_TX_BUF_BYTES).expect("DISPLAY: DMA TX buffer init failed");
     let rx_buf =
-        DmaRxBuf::new(rx_descriptors, rx_buffer).expect("DISPLAY: DMA RX buffer init failed");
-    SpiDmaBus::new(spi.with_dma(channel), rx_buf, tx_buf)
+        esp_hal::dma_rx_buffer!(DMA_RX_BUF_BYTES).expect("DISPLAY: DMA RX buffer init failed");
+    spi.with_dma(channel).with_buffers(rx_buf, tx_buf)
 }
 
 const LCD_OPCODE_WRITE_COMMAND: u8 = 0x02;
@@ -116,7 +105,7 @@ const LCD_OPCODE_WRITE_COLOR: u8 = 0x32;
 /// ST77916 QSPI panel handle. The backlight is NOT part of this struct
 /// (esp_slint embedded it, `display/mod.rs:41-45`); see `backlight.rs`.
 pub struct St77916Display {
-    spi: SpiDmaBus<'static, Blocking>,
+    spi: SpiDma<'static, Blocking>,
     cs: Output<'static>,
 }
 

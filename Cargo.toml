@@ -19,9 +19,8 @@ log = "0.4.35"
 mirui = { path = "../mirui", default-features = false, features = ["log-max-level-off"] }
 nanomp3-core = { version = "0.2", default-features = false, features = ["layer12"] }
 
-# nanomp3-core 0.2.0 requires rustc 1.89 but rust-toolchain.toml
-# pins the esp toolchain (1.88); vendored verbatim with only the
-# rust-version gate lowered (see vendor/nanomp3-core/Cargo.toml).
+# esp100 rustc-LLVM cannot select Constant<4608> in upstream nanomp3-core
+# (minimp3::l3_decode); vendor copy carries 9x #[inline(never)] workarounds.
 [patch.crates-io]
 nanomp3-core = { path = "vendor/nanomp3-core" }
 

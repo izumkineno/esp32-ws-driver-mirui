@@ -29,11 +29,10 @@ impl<'d> BatteryReader<'d> {
     /// curve calibration (readings come back as pin millivolts).
     pub fn new(adc1: ADC1<'d>, gpio8: GPIO8<'d>) -> Self {
         let mut config = AdcConfig::<ADC1<'d>>::new();
-        let pin = config.enable_pin_with_cal::<_, AdcCalCurve<ADC1<'d>>>(
-            gpio8,
-            Attenuation::_11dB,
-        );
-        let adc = Adc::new(adc1, config);
+        let pin = config
+            .enable_pin_with_cal::<_, AdcCalCurve<ADC1<'d>>>(gpio8, Attenuation::_11dB)
+            .expect("battery ADC pin init failed");
+        let adc = Adc::new(adc1, config).expect("battery ADC init failed");
         Self { adc, pin }
     }
 
@@ -44,7 +43,7 @@ impl<'d> BatteryReader<'d> {
         // 16-sample average of calibrated pin millivolts.
         let mut sum: u32 = 0;
         for _ in 0..16 {
-            sum += u32::from(self.adc.read_blocking(&mut self.pin));
+            sum += u32::from(self.adc.read_blocking(&mut self.pin).unwrap_or(0));
         }
         let vadc_mv = sum / 16;
         (vadc_mv * 3).min(u32::from(u16::MAX)) as u16

@@ -544,6 +544,7 @@ fn l3_ldexp_q2(mut y: f32, mut exp_q2: i32) -> f32 {
     }
 }
 
+#[inline(never)]
 fn l3_decode_scalefactors(
     hdr: Header,
     ist_pos: &mut [u8; 39],
@@ -701,6 +702,7 @@ fn l3_huffman_pairs<const LINBITS: bool>(
     }
 }
 
+#[inline(never)]
 fn l3_huffman(dst: &mut [f32; 576], bs: &mut Bs, gr_info: &GrInfo, scf: &[f32; 40], layer3gr_limit: i32) {
     let mut one = 0.0f32;
     let mut ireg = 0;
@@ -786,6 +788,7 @@ fn l3_huffman(dst: &mut [f32; 576], bs: &mut Bs, gr_info: &GrInfo, scf: &[f32; 4
     bs.pos = layer3gr_limit;
 }
 
+#[inline(never)]
 fn l3_midside_stereo(buf: &mut [f32; 1152], start: usize, n: usize) {
     let (left, right) = buf.split_at_mut(576);
     for (l, r) in left[start..start + n].iter_mut().zip(&mut right[start..start + n]) {
@@ -848,6 +851,7 @@ fn l3_stereo_process(
     }
 }
 
+#[inline(never)]
 fn l3_intensity_stereo(buf: &mut [f32; 1152], ist_pos: &mut [u8; 39], gr: &[GrInfo], hdr: Header) {
     let mut max_band = [0i32; 3];
     let n_sfb = gr[0].n_long_sfb as usize + gr[0].n_short_sfb as usize;
@@ -866,6 +870,7 @@ fn l3_intensity_stereo(buf: &mut [f32; 1152], ist_pos: &mut [u8; 39], gr: &[GrIn
     l3_stereo_process(buf, ist_pos, gr[0].sfbtab, hdr, &max_band, u32::from(gr[1].scalefac_compress & 1));
 }
 
+#[inline(never)]
 fn l3_reorder(grbuf: &mut [f32], scratch: &mut [f32], sfb: &[u8]) {
     let mut src = 0;
     let mut dst = 0;
@@ -882,6 +887,7 @@ fn l3_reorder(grbuf: &mut [f32], scratch: &mut [f32], sfb: &[u8]) {
     grbuf[..dst].copy_from_slice(&scratch[..dst]);
 }
 
+#[inline(never)]
 fn l3_antialias(grbuf: &mut [f32; 576], nbands: usize) {
     let aa = |k: usize, i: usize| F4::load(&L3_ANTIALIAS_G_AA[k][i..]);
     for b in 0..nbands {
@@ -1022,6 +1028,7 @@ fn l3_imdct_short(grbuf: &mut [f32], overlap: &mut [f32], nbands: usize) {
     }
 }
 
+#[inline(never)]
 fn l3_change_sign(grbuf: &mut [f32; 576]) {
     for band in grbuf.as_chunks_mut::<18>().0.iter_mut().skip(1).step_by(2) {
         for x in band.iter_mut().skip(1).step_by(2) {
@@ -1030,6 +1037,7 @@ fn l3_change_sign(grbuf: &mut [f32; 576]) {
     }
 }
 
+#[inline(never)]
 fn l3_imdct_gr(grbuf: &mut [f32; 576], overlap: &mut [f32; 288], block_type: u8, n_long_bands: usize) {
     let (long_buf, rest_buf) = grbuf.split_at_mut(18 * n_long_bands);
     let (long_ovl, rest_ovl) = overlap.split_at_mut(9 * n_long_bands);
@@ -1077,6 +1085,7 @@ fn l3_restore_reservoir<'a>(
     (Bs::new(&maindata[..len], len as i32), h.reserv >= main_data_begin)
 }
 
+#[inline(never)]
 fn l3_decode(h: &mut State, s: &mut Scratch, bs: &mut Bs, gr_info: &[GrInfo], nch: usize) {
     let hdr = Header(h.header);
     for ch in 0..nch {

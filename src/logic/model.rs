@@ -158,6 +158,12 @@ pub struct MonitorModel {
     /// reused as the text-page swipe baseline (DragStart/DragEnd).
     #[observe]
     pub sd_drag_last_y: i32,
+    /// SD-list fling momentum (px/s) and sub-pixel remainder;
+    /// mirror of the function-list physics fields.
+    #[observe]
+    pub sd_scroll_velocity: i32,
+    #[observe]
+    pub sd_scroll_frac_milli: i32,
 }
 
 impl MonitorModel {
@@ -200,6 +206,8 @@ impl MonitorModel {
             mp3_frames: 0,
             mp3_total_s: 0,
             sd_drag_last_y: 0,
+            sd_scroll_velocity: 0,
+            sd_scroll_frac_milli: 0,
         }
     }
 }
@@ -271,18 +279,91 @@ impl MonitorModel {
     }
 
 
-    /// SD-list finger landed: store the absolute-y baseline.
-    pub fn begin_sd_drag(&mut self, y: i32) {
-        self.sd_drag_last_y = y;
+    /// Max in-bounds SD-list scroll (px).
+    fn sd_max_scroll(&self) -> i32 {
+        ((self.sd_count as i32).saturating_mul(SD_ROW_H) - SD_VIEW_H).max(0)
     }
 
-    /// SD-list finger moved to absolute surface y: scroll by
-    /// baseline - y (finger up = positive scroll), hard-clamped
-    /// via `sd_scroll_by`, and advance the baseline.
+    /// SD-list finger landed: cancel any running fling and store
+    /// the absolute-y baseline. (Also the text-page swipe baseline.)
+    pub fn begin_sd_drag(&mut self, y: i32) {
+        self.sd_drag_last_y = y;
+        self.sd_scroll_velocity = 0;
+        self.sd_scroll_frac_milli = 0;
+    }
+
+    /// SD-list finger moved to absolute surface y: apply the
+    /// per-event delta (baseline - y; finger up = positive scroll)
+    /// through the same rubber-band damping as the function list.
     pub fn sd_drag_to(&mut self, y: i32) {
+        if self.sd_drag_last_y == DRAG_NO_Y {
+            self.sd_drag_last_y = y;
+            return;
+        }
         let delta = self.sd_drag_last_y - y;
         self.sd_drag_last_y = y;
-        self.sd_scroll_by(delta);
+        self.sd_scroll_velocity = 0;
+        self.sd_scroll_frac_milli = 0;
+        let max = self.sd_max_scroll();
+        self.sd_scroll = dragged_position(self.sd_scroll, delta, max);
+    }
+
+    /// SD-list finger lifted with recognizer velocity `vy` (px/s,
+    /// finger direction): start a fling, or stop dead when slow.
+    pub fn end_sd_drag(&mut self, vy: i32) {
+        self.sd_drag_last_y = DRAG_NO_Y;
+        let v = (-vy).clamp(-FLING_MAX_VELOCITY, FLING_MAX_VELOCITY);
+        self.sd_scroll_velocity = if v.abs() < FLING_MIN_VELOCITY { 0 } else { v };
+    }
+
+    /// SD-list gesture cancelled: drop momentum; overscroll
+    /// springs back via `tick_sd_scroll`.
+    pub fn cancel_sd_drag(&mut self) {
+        self.sd_drag_last_y = DRAG_NO_Y;
+        self.sd_scroll_velocity = 0;
+    }
+
+    /// Advance SD-list fling/spring physics by `dt_ms` (main loop,
+    /// beside `tick_scroll`). Mirrors the function-list integrator.
+    pub fn tick_sd_scroll(&mut self, dt_ms: u32) {
+        if self.sd_drag_last_y != DRAG_NO_Y || dt_ms == 0 {
+            return;
+        }
+        let dt = dt_ms as i32;
+        let max = self.sd_max_scroll();
+        let pos = self.sd_scroll;
+        if pos < 0 || pos > max {
+            let target = pos.clamp(0, max);
+            let mut v = self.sd_scroll_velocity;
+            v += (-256 * (pos - target) - 34 * v) * dt / 1000;
+            self.sd_scroll_velocity = v;
+            advance_milli(&mut self.sd_scroll, &mut self.sd_scroll_frac_milli, v * dt);
+            if (self.sd_scroll - target).abs() <= 1 && v.abs() < 12 {
+                self.sd_scroll = target;
+                self.sd_scroll_velocity = 0;
+                self.sd_scroll_frac_milli = 0;
+            }
+            return;
+        }
+        let mut v = self.sd_scroll_velocity;
+        if v == 0 {
+            return;
+        }
+        v -= v * 3 * dt / 1000;
+        if v.abs() < FLING_STOP_VELOCITY {
+            v = 0;
+        }
+        self.sd_scroll_velocity = v;
+        advance_milli(&mut self.sd_scroll, &mut self.sd_scroll_frac_milli, v * dt);
+        if self.sd_scroll < 0 {
+            self.sd_scroll = 0;
+            self.sd_scroll_frac_milli = 0;
+            self.sd_scroll_velocity = 0;
+        } else if self.sd_scroll > max {
+            self.sd_scroll = max;
+            self.sd_scroll_frac_milli = 0;
+            self.sd_scroll_velocity = 0;
+        }
     }
     /// Set the SD list scroll position (hard-clamped as above).
     pub fn set_sd_scroll(&mut self, v: i32) {
@@ -342,7 +423,7 @@ impl MonitorModel {
         self.drag_last_y = y;
         self.scroll_velocity = 0;
         self.scroll_frac_milli = 0;
-        self.list_scroll = dragged_position(self.list_scroll, dy);
+        self.list_scroll = dragged_position(self.list_scroll, dy, LIST_MAX_SCROLL as i32);
     }
 
     /// Finger lifted with recognizer velocity `vy` (px/s, finger
@@ -414,8 +495,7 @@ impl MonitorModel {
 /// overshoot portion by 45%; pushing further out while already
 /// overscrolled scales by 45% * 72/(72+overscroll), so resistance
 /// stiffens toward the cap. Returning inward is undamped 1:1.
-fn dragged_position(scroll: i32, dy: i32) -> i32 {
-    let max = LIST_MAX_SCROLL as i32;
+fn dragged_position(scroll: i32, dy: i32, max: i32) -> i32 {
     let raw = scroll + dy;
     if (0..=max).contains(&scroll) {
         if raw < 0 {
@@ -498,6 +578,9 @@ impl MonitorHandle {
     pub fn set_mp3_total_s(&self, v: u32) { self.model.set_mp3_total_s(v); }
     pub fn begin_sd_drag(&self, y: i32) { self.model.begin_sd_drag(y); }
     pub fn sd_drag_to(&self, y: i32) { self.model.sd_drag_to(y); }
+    pub fn end_sd_drag(&self, vy: i32) { self.model.end_sd_drag(vy); }
+    pub fn cancel_sd_drag(&self) { self.model.cancel_sd_drag(); }
+    pub fn tick_sd_scroll(&self, dt_ms: u32) { self.model.tick_sd_scroll(dt_ms); }
     pub fn sd_scroll(&self) -> i32 { self.model.sd_scroll() }
     pub fn sd_count(&self) -> u32 { self.model.sd_count() }
     pub fn text_offset(&self) -> u32 { self.model.text_offset() }

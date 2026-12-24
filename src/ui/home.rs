@@ -1395,6 +1395,15 @@ pub(crate) fn build_home(model: model!(MonitorModel)) {
                         model.sd_drag_to(event.y.to_int());
                     }
                 }
+                on DragEnd {
+                    if model.page() == PAGE_SD {
+                        model.end_sd_drag(event.vy.to_int());
+                    }
+                } on DragCancel {
+                    if model.page() == PAGE_SD {
+                        model.cancel_sd_drag();
+                    }
+                }
                 HomeText (visible: ${ model.page() == PAGE_TEXT }, left: 0, top: 0, width: 360, height: 336,
                     text_offset: ${ if model.page() == PAGE_TEXT { Fixed::from_int(model.text_offset() as i32) } else { Fixed::ZERO } },
                     text_size: ${ if model.page() == PAGE_TEXT { Fixed::from_int(model.text_size() as i32) } else { Fixed::ZERO } }
