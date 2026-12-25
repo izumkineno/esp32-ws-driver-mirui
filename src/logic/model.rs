@@ -35,6 +35,64 @@ pub const PAGE_MONITOR: u8 = 1;
 pub const PAGE_SD: u8 = 2;
 pub const PAGE_TEXT: u8 = 3;
 pub const PAGE_MP3: u8 = 4;
+pub const PAGE_AUDIO: u8 = 5;
+pub const PAGE_FX: u8 = 6;
+
+/// FX slider track span (surface px; narrower than the gain
+/// slider so rows stay inside the top-row chord).
+pub const FX_TRACK_X0: i32 = 56;
+pub const FX_TRACK_X1: i32 = 304;
+
+/// Shelf add-factors x32768 for -12.0..+12.0 dB in 0.5 dB steps:
+/// `(10^(db/20) - 1) * 32768` (bass and treble share the table).
+pub const SHELF_ADD_Q15: [i32; 49] = [
+    -24537, -24049, -23533, -22985, -22406, -21792,
+    -21141, -20453, -19723, -18950, -18131, -17264,
+    -16345, -15372, -14341, -13249, -12093, -10868,
+    -9570, -8195, -6739, -5197, -3563, -1833,
+    0, 1942, 3998, 6177, 8484, 10929,
+    13518, 16261, 19166, 22243, 25503, 28955,
+    32613, 36487, 40590, 44937, 49541, 54419,
+    59585, 65057, 70854, 76993, 83497, 90386,
+    97684,
+];
+
+/// Shelf add-factor (Q15) for a `*_db_x10` value (index clamped).
+pub fn shelf_add_q15_of(db_x10: i32) -> i32 {
+    let idx = ((db_x10 + 120) / 5).clamp(0, 48) as usize;
+    SHELF_ADD_Q15[idx]
+}
+
+/// FX slider index 0..=48 from a surface-absolute x.
+fn fx_idx_from_x(x: i32) -> i32 {
+    let span = FX_TRACK_X1 - FX_TRACK_X0;
+    let rel = (x - FX_TRACK_X0).clamp(0, span);
+    (rel * 48 + span / 2) / span
+}
+
+/// Digital output gain range in 0.1 dB units (slider, 0.5 dB steps).
+pub const GAIN_DB_X10_MIN: i32 = -300;
+pub const GAIN_DB_X10_MAX: i32 = 0;
+/// Slider track x span (surface px; widget left inset is 0, so
+/// surface x == paint-local x). Paint and `set_gain_from_x` share it.
+pub const AUDIO_TRACK_X0: i32 = 40;
+pub const AUDIO_TRACK_X1: i32 = 320;
+
+/// Gain factors x32768 for -30.0..0.0 dB in 0.5 dB steps.
+pub const GAIN_Q15: [i32; 61] = [
+    1036, 1098, 1163, 1232, 1305, 1382, 1464, 1550, 1642, 1740, 1843, 1952,
+    2068, 2190, 2320, 2457, 2603, 2757, 2920, 3093, 3277, 3471, 3677, 3894,
+    4125, 4370, 4629, 4903, 5193, 5501, 5827, 6172, 6538, 6925, 7336, 7771,
+    8231, 8719, 9235, 9783, 10362, 10976, 11627, 12315, 13045, 13818, 14637, 15504,
+    16423, 17396, 18427, 19519, 20675, 21900, 23198, 24573, 26029, 27571, 29205, 30935,
+    32768,
+];
+
+/// Q15 gain factor for a `gain_db_x10` value (index clamped).
+pub fn gain_q15_of(gain_db_x10: i32) -> i32 {
+    let idx = ((gain_db_x10 - GAIN_DB_X10_MIN) / 5).clamp(0, 60) as usize;
+    GAIN_Q15[idx]
+}
 
 /// SD browser action codes queued by the UI (`queue_sd_action`)
 /// and consumed by the main loop (`take_sd_action` -> `SdBrowser`).
@@ -47,6 +105,7 @@ pub const SD_ACT_TEXT_PREV: u32 = 5;
 pub const SD_ACT_MP3_TOGGLE: u32 = 6;
 pub const SD_ACT_MP3_STOP: u32 = 7;
 pub const SD_ACT_LEAVE: u32 = 8;
+pub const SD_ACT_AUDIO: u32 = 9;
 
 /// SD list geometry: row pitch and viewport height (px).
 pub const SD_ROW_H: i32 = 44;
@@ -153,6 +212,19 @@ pub struct MonitorModel {
     pub mp3_frames: u32,
     #[observe]
     pub mp3_total_s: u32,
+    #[observe]
+    pub gain_db_x10: i32,
+    #[observe]
+    pub bass_db_x10: i32,
+    #[observe]
+    pub treble_db_x10: i32,
+    #[observe]
+    pub limit_db_x10: i32,
+    /// Channel select: 0 = L, 1 = MIX (L+R)/2, 2 = R.
+    #[observe]
+    pub chan_mode: u8,
+    #[observe]
+    pub muted: bool,
     /// Last absolute finger y of the SD-list drag (surface px);
     /// set by `begin_sd_drag`, consumed by `sd_drag_to`. Also
     /// reused as the text-page swipe baseline (DragStart/DragEnd).
@@ -205,6 +277,12 @@ impl MonitorModel {
             mp3_rate: 0,
             mp3_frames: 0,
             mp3_total_s: 0,
+            gain_db_x10: 0,
+            bass_db_x10: 0,
+            treble_db_x10: 0,
+            limit_db_x10: -60,
+            chan_mode: 1,
+            muted: false,
             sd_drag_last_y: 0,
             sd_scroll_velocity: 0,
             sd_scroll_frac_milli: 0,
@@ -258,6 +336,56 @@ impl MonitorModel {
     /// Open the MP3 page.
     pub fn goto_mp3(&mut self) {
         self.page = PAGE_MP3;
+    }
+
+    /// Open the sound (gain) page.
+    pub fn goto_audio(&mut self) {
+        self.page = PAGE_AUDIO;
+    }
+
+    /// Set digital gain from a surface-absolute slider x
+    /// (0.5 dB steps, clamped to the track span).
+    pub fn set_gain_from_x(&mut self, x: i32) {
+        let span = AUDIO_TRACK_X1 - AUDIO_TRACK_X0;
+        let rel = (x - AUDIO_TRACK_X0).clamp(0, span);
+        let idx = (rel * 60 + span / 2) / span;
+        self.gain_db_x10 = GAIN_DB_X10_MIN + idx * 5;
+    }
+
+    /// Step digital gain by `delta_x10` (0.1 dB units), clamped.
+    pub fn adjust_gain(&mut self, delta_x10: i32) {
+        self.gain_db_x10 =
+            (self.gain_db_x10 + delta_x10).clamp(GAIN_DB_X10_MIN, GAIN_DB_X10_MAX);
+    }
+
+    /// Open the AUDIO FX page.
+    pub fn goto_fx(&mut self) {
+        self.page = PAGE_FX;
+    }
+
+    /// Set bass shelf from a slider x (-12..+12 dB, 0.5 steps).
+    pub fn set_bass_from_x(&mut self, x: i32) {
+        self.bass_db_x10 = -120 + fx_idx_from_x(x) * 5;
+    }
+
+    /// Set treble shelf from a slider x (-12..+12 dB, 0.5 steps).
+    pub fn set_treble_from_x(&mut self, x: i32) {
+        self.treble_db_x10 = -120 + fx_idx_from_x(x) * 5;
+    }
+
+    /// Set limiter ceiling from a slider x (-24..0 dB, 0.5 steps).
+    pub fn set_limit_from_x(&mut self, x: i32) {
+        self.limit_db_x10 = -240 + fx_idx_from_x(x) * 5;
+    }
+
+    /// Channel select: 0 = L, 1 = MIX, 2 = R.
+    pub fn set_chan_mode(&mut self, mode: u8) {
+        self.chan_mode = mode.min(2);
+    }
+
+    /// Toggle mute.
+    pub fn toggle_mute(&mut self) {
+        self.muted = !self.muted;
     }
 
     /// Queue one SD-browser action (`SD_ACT_*`) for the main loop.
@@ -565,6 +693,8 @@ impl MonitorHandle {
     pub fn goto_sd(&self) { self.model.goto_sd(); }
     pub fn goto_text(&self) { self.model.goto_text(); }
     pub fn goto_mp3(&self) { self.model.goto_mp3(); }
+    pub fn goto_audio(&self) { self.model.goto_audio(); }
+    pub fn gain_db_x10(&self) -> i32 { self.model.gain_db_x10() }
     pub fn queue_sd_action(&self, act: u32, idx: u32) { self.model.queue_sd_action(act, idx); }
     pub fn take_sd_action(&self) -> (u32, u32) { let a = self.model.sd_action(); let i = self.model.sd_action_idx(); if a != SD_ACT_NONE { self.model.queue_sd_action(SD_ACT_NONE, 0); } (a, i) }
     pub fn sd_scroll_by(&self, dy: i32) { self.model.sd_scroll_by(dy); }

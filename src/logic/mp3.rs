@@ -25,15 +25,17 @@ use alloc::boxed::Box;
 use nanomp3_core::{DecodeError, Decoder};
 use esp_hal::{
     Blocking,
-    i2s::master::{Channels, DataFormat, I2s, I2sTx, TdmConfig, TdmUnitConfig},
+    i2s::master::{Channels, DataFormat, I2s, I2sTx, Polarity, TdmConfig, TdmUnitConfig},
     peripherals::{DMA_CH2, GPIO38, GPIO47, GPIO48, I2S0},
     time::Rate,
 };
 use core::sync::atomic::{AtomicU32, Ordering};
+use esp_hal::dma::{DmaDescriptor, DmaTxBuffer, Owner, Preparation};
+use embassy_time::Instant;
 
 use crate::drivers::sd_card::SdProbe;
 use crate::drivers::sd_fs::{FileCursor, FileRef, Fs};
-use crate::logic::model::MonitorHandle;
+use crate::logic::model::{gain_q15_of, shelf_add_q15_of, MonitorHandle};
 use super::sd_browser::SdBrowser;
 
 /// Model/local state codes.
@@ -56,6 +58,58 @@ const MAX_FRAMES_PER_TICK: u32 = 3;
 const MIN_DECODE_BUFFER: usize = 4096;
 /// `[MP3]` stats line period while playing.
 const LOG_PERIOD_US: u64 = 2_000_000;
+
+/// Producer DSP state (DC block, shelves, limiter envelope).
+/// Reset on every track start (`reset_stats`).
+#[derive(Clone, Copy)]
+struct DspState {
+    hp_x1: i32,
+    hp_y1: i32,
+    bass_lp: i32,
+    treb_lp: i32,
+    env: i32,
+}
+
+const DSP_IDLE: DspState = DspState {
+    hp_x1: 0,
+    hp_y1: 0,
+    bass_lp: 0,
+    treb_lp: 0,
+    env: 0,
+};
+
+/// One sample through DC-block -> bass shelf -> treble shelf ->
+/// gain -> peak limiter. Fixed point (i64 products); shelves are
+/// one-pole LP/HP mixes (~200 Hz / ~4 kHz at 44.1 kHz).
+fn dsp_push(
+    st: &mut DspState,
+    x: i32,
+    bass_add: i32,
+    treb_add: i32,
+    gain_q15: i32,
+    ceil: i32,
+) -> i16 {
+    let hp = x - st.hp_x1 + (((st.hp_y1 as i64 * 32700) >> 15) as i32);
+    st.hp_x1 = x;
+    st.hp_y1 = hp;
+    let mut y = hp.clamp(-32768, 32767);
+    st.bass_lp += (((y - st.bass_lp) as i64 * 918) >> 15) as i32;
+    y += ((st.bass_lp as i64 * bass_add as i64) >> 15) as i32;
+    st.treb_lp += (((y - st.treb_lp) as i64 * 14083) >> 15) as i32;
+    let hf = y - st.treb_lp;
+    y += ((hf as i64 * treb_add as i64) >> 15) as i32;
+    y = ((y as i64 * gain_q15 as i64) >> 15) as i32;
+    let a = y.abs();
+    if a > st.env {
+        st.env = a;
+    } else if st.env > 0 {
+        st.env -= (st.env >> 10).max(1);
+    }
+    if st.env > ceil && st.env > 0 {
+        y = ((y as i64 * (((ceil as i64) << 15) / st.env as i64)) >> 15) as i32;
+    }
+    y.clamp(-32768, 32767) as i16
+}
 
 struct Mp3Player {
     decoder: Option<Box<Decoder>>,
@@ -204,6 +258,7 @@ fn ensure_alloc(p: &mut Mp3Player) -> bool {
     }
     true
 }
+
 
 fn reset_stats(p: &mut Mp3Player) {
     p.input_len = 0;
@@ -385,11 +440,13 @@ fn now_us() -> u64 {
 /// queue (~200 ms of audio) sits in PSRAM between the decode
 /// tick (producer) and `audio_out_task` (consumer), mirroring
 /// xiaozhi-esp32's decode/playback queue split.
-const FRAME_WORDS: usize = PCM_MAX / 2;
+const FRAME_WORDS: usize = PCM_MAX;
 const FRAME_Q: usize = 16;
-/// Circular TX ring: 4 descriptors x 4092 B.
-const RING_DESCS: usize = 4;
-const RING_BYTES: usize = RING_DESCS * 4092;
+/// Circular DMA ring: RING_SLOTS x SLOT_BYTES (~186 ms total).
+/// Descriptors chain in a loop (last.next = first, suc_eof =
+/// false) so one `write` circulates forever and the I2S clocks
+/// never stop. The feeder refills each slot while it is still
+/// GUARD_SLOTS ahead of the playhead (tracked by elapsed time
 
 static mut FRAME_BUF: *mut u32 = core::ptr::null_mut();
 static FRAME_HEAD: AtomicU32 = AtomicU32::new(0);
@@ -450,16 +507,71 @@ fn queue_consume_one() {
     FRAME_TAIL.fetch_add(1, Ordering::Release);
 }
 
+/// Circular TX ring buffer: descriptors chained in a loop so
+/// the DMA transmits the slots forever. esp-hal 1.3 removed
+/// the circular write API, hence this hand-rolled DmaTxBuffer
+/// (same shape as esp-hal's own DmaLoopBuf, but a ring).
+/// Storage is static (the transfer is leaked, never stopped).
+struct RingTxBuf {
+    descs: *mut DmaDescriptor,
+    buf: *mut u8,
+}
+
+#[repr(align(16))]
+struct RingDescs([DmaDescriptor; RING_SLOTS]);
+static mut RING_DESCS: RingDescs = RingDescs([DmaDescriptor::EMPTY; RING_SLOTS]);
+
+#[repr(align(16))]
+struct RingData([u8; RING_BYTES]);
+static mut RING_DATA: RingData = RingData([0; RING_BYTES]);
+
+impl RingTxBuf {
+    fn new() -> Self {
+        let descs = core::ptr::addr_of_mut!(RING_DESCS).cast::<DmaDescriptor>();
+        let buf = core::ptr::addr_of_mut!(RING_DATA).cast::<u8>();
+        for i in 0..RING_SLOTS {
+            // SAFETY: statics taken exactly once, before DMA starts.
+            let d = unsafe { &mut *descs.add(i) };
+            d.buffer = unsafe { buf.add(i * SLOT_BYTES) };
+            d.next = unsafe { descs.add((i + 1) % RING_SLOTS) };
+            d.set_owner(Owner::Dma);
+            d.set_suc_eof(false);
+            d.set_length(SLOT_BYTES);
+            d.set_size(SLOT_BYTES);
+        }
+        Self { descs, buf }
+    }
+}
+
+unsafe impl DmaTxBuffer for RingTxBuf {
+    type View = Self;
+    type Final = Self;
+
+    fn prepare(&mut self) -> Preparation {
+        Preparation {
+            start: self.descs,
+            accesses_psram: false,
+            burst_align: None,
+            check_owner: Some(false),
+            auto_write_back: false,
+        }
+    }
+
+    fn into_view(self) -> Self {
+        self
+    }
+
+    fn from_view(view: Self) -> Self {
+        view
+    }
+}
+
 
 /// Audio output task (xiaozhi `audio_output` equivalent): owns
-/// the I2S transmitter. esp-hal 1.3 removed the circular-DMA
-/// write; playback now runs as back-to-back stream transfers
-/// over two buffers: while one buffer plays, the other is
-/// refilled from the frame queue (zero-filled when starved), so
-/// BCK/LRCK gaps at buffer switches stay sub-millisecond and
-/// the PCM5101 PLL stays locked (the 1.1 circular ring ran
-/// clocks truly continuously; per-transfer stop/start here is
-/// the closest 1.3 equivalent).
+/// the I2S transmitter and runs one never-ending circular DMA
+/// transfer (see RingTxBuf). BCK/LRCK never stop, so the
+/// PCM5101 PLL stays locked; this task only refills ring slots
+/// ahead of the playhead from the frame queue.
 #[embassy_executor::task]
 pub async fn audio_out_task(
     i2s: I2S0<'static>,
@@ -493,10 +605,9 @@ pub async fn audio_out_task(
     // left_align); ActiveLow = tx_ws_idle_pol=0 = ws_pol=false.
     // This replaces the xiaozhi mono32@24000 + ActiveHigh trial.
     let tx_unit = TdmUnitConfig::new_tdm_philips()
-        .with_sample_rate(Rate::from_hz(44100))
         .with_data_format(DataFormat::Data32Channel32)
-        .with_channels(Channels::LEFT);
-    let cfg = TdmConfig::new_tdm_philips().with_tx_config(tx_unit);
+    let cfg = TdmConfig::new_tdm_philips()
+        .with_tx_config(tx_unit)
     let i2s = match I2s::new(i2s, ch, cfg) {
         Ok(v) => v,
         Err(e) => {
@@ -512,53 +623,52 @@ pub async fn audio_out_task(
         .with_ws(ws)
         .with_dout(din)
         .build();
-    let mut buf_a = esp_hal::dma_tx_stream_buffer!(RING_BYTES, 4092);
-    let mut buf_b = esp_hal::dma_tx_stream_buffer!(RING_BYTES, 4092);
+
+    let mut ring = RingTxBuf::new();
+    let ring_base = ring.buf;
 
     let mut frame_ptr: *const u32 = core::ptr::null();
     let mut frame_off = 0usize;
-    // Fill one whole stream buffer from the frame queue
-    // (zero-padded when starved so clocks keep running).
-    let mut fill = |buf: &mut esp_hal::dma::DmaTxStreamBuf| {
-        buf.push_with(|dst| {
-            let mut filled = 0usize;
-            while filled < dst.len() {
-                if frame_ptr.is_null() {
-                    match queue_read_slot() {
-                        Some(p) => {
-                            frame_ptr = p;
-                            frame_off = 0;
-                        }
-                        None => break,
+    // Copy one ring slot (4092 B) from the frame queue,
+    // zero-padded when starved so the timeline never slips.
+    let mut fill_slot = |dst: &mut [u8]| {
+        let mut filled = 0usize;
+        while filled < dst.len() {
+            if frame_ptr.is_null() {
+                match queue_read_slot() {
+                    Some(p) => {
+                        frame_off = 0;
                     }
-                }
-                let avail = (FRAME_WORDS - frame_off) * 4;
-                let n = avail.min(dst.len() - filled);
-                // SAFETY: slot owned by consumer until fully copied.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        (frame_ptr as *const u8).add(frame_off * 4),
-                        dst.as_mut_ptr().add(filled),
-                        n,
-                    );
-                }
-                filled += n;
-                frame_off += n / 4;
-                if frame_off >= FRAME_WORDS {
-                    frame_ptr = core::ptr::null();
-                    queue_consume_one();
+                    None => break,
                 }
             }
-            if filled < dst.len() {
-                dst[filled..].fill(0);
-                filled = dst.len();
+            let n = avail.min(dst.len() - filled);
+            // SAFETY: slot owned by consumer until fully copied.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    (frame_ptr as *const u8).add(frame_off * 4),
+                    dst.as_mut_ptr().add(filled),
+                    n,
+                );
             }
-            filled
-        });
+            filled += n;
+            frame_off += n / 4;
+                frame_ptr = core::ptr::null();
+                queue_consume_one();
+            }
+        }
+        if filled < dst.len() {
+            dst[filled..].fill(0);
+        }
     };
 
-    fill(&mut buf_a);
-    let mut transfer = match tx.write(buf_a) {
+    for i in 0..RING_SLOTS {
+        // SAFETY: DMA not started yet; the storage is static.
+        let dst = unsafe {
+            core::slice::from_raw_parts_mut(ring_base.add(i * SLOT_BYTES), SLOT_BYTES)
+        };
+        fill_slot(dst);
+    }
     let transfer = match tx.write(ring) {
         Ok(t) => t,
         Err((e, _, _)) => {
@@ -568,7 +678,6 @@ pub async fn audio_out_task(
             }
         }
     };
-    esp_println::println!("[MP3] I2S TX started (44100 Hz mono32-left -> PCM5101)");
     // The DMA circulates the ring forever; never stop it
     // (stopping halts BCK/LRCK and the PCM5101 PLL relocks
     // audibly). The transfer is leaked on purpose.
@@ -581,22 +690,21 @@ pub async fn audio_out_task(
     // tried 2026-12-25: 22050 Hz switch logged OK but produced
     // silence — reverted; rate adaptation needs another route.)
     let t0 = Instant::now();
+    let mut filled_until = RING_BYTES as u64;
     loop {
-        fill(&mut buf_b);
-        while !transfer.is_done() {
-            embassy_time::Timer::after_millis(2).await;
+        embassy_time::Timer::after_millis(5).await;
         let playhead = t0.elapsed().as_micros() * (I2S_RATE_HZ as u64 * 4) / 1_000_000;
+        let target = playhead + (GUARD_SLOTS * SLOT_BYTES) as u64;
+        while filled_until < target {
+            let idx = ((filled_until / SLOT_BYTES as u64) % RING_SLOTS as u64) as usize;
+            // SAFETY: slot idx starts playing >= GUARD_SLOTS
+            // slots from now; the ring storage is static.
+            let dst = unsafe {
+                core::slice::from_raw_parts_mut(ring_base.add(idx * SLOT_BYTES), SLOT_BYTES)
+            };
+            fill_slot(dst);
+            filled_until += SLOT_BYTES as u64;
         }
-        let (tx_back, played) = transfer.stop();
-        tx = tx_back;
-        transfer = match tx.write(buf_b) {
-            Ok(t) => t,
-            Err((e, _, _)) => {
-                esp_println::println!("[MP3] I2S TX restart failed: {:?}", e);
-                loop {
-                    embassy_time::Timer::after_secs(3600).await;
-        };
-        buf_b = played;
     }
 }
 
@@ -607,9 +715,15 @@ fn audio_silence(_p: &mut Mp3Player) {}
 #[inline(never)]
 pub fn tick(browser: &mut SdBrowser, handle: &MonitorHandle) {
     let p = player();
+    let gain_q15: i32 = if handle.model.muted() {
+        0
+    } else {
+        gain_q15_of(handle.model.gain_db_x10())
+    };
     let bass_add: i32 = shelf_add_q15_of(handle.model.bass_db_x10());
     let treb_add: i32 = shelf_add_q15_of(handle.model.treble_db_x10());
     let ceil: i32 = gain_q15_of(handle.model.limit_db_x10());
+    let chan_mode: u8 = handle.model.chan_mode();
 
     // 1. Fresh request: reset and publish Playing immediately.
     if let Some(file) = browser.take_mp3_request() {
@@ -821,7 +935,6 @@ pub fn tick(browser: &mut SdBrowser, handle: &MonitorHandle) {
                     ((rate_hz as u64 * 65536) + (I2S_RATE_HZ as u64) / 2) / I2S_RATE_HZ as u64;
                 let mut pos = p.rs_pos_q16 as u64;
                 let mut pushed = 0usize;
-                            b[words] = (((pair[0] as i32 + pair[1] as i32) >> 1) << 16) as u32;
                 while (pos >> 16) < n_in as u64 {
                     let idx = (pos >> 16) as usize;
                     let frac = (pos & 0xffff) as i32;
@@ -853,7 +966,6 @@ pub fn tick(browser: &mut SdBrowser, handle: &MonitorHandle) {
                     }
                     pos += step_q16;
                 }
-                if info.sample_rate != 44100 && !p.rate_warned {
                 p.rs_pos_q16 = (pos - ((n_in as u64) << 16)) as u32;
                 if n_in > 0 {
                     let (pl, pr) = pair(n_in);
