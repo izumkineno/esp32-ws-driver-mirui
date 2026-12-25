@@ -102,8 +102,8 @@ pub struct BoardPeripherals {
     /// `sd_card::SdProbe`.
     pub sd_spi: Spi<'static, Blocking>,
     /// I2S0 + GDMA_CH2 + PCM5101 pins (DIN/BCK/LRCK) for the mp3
-    /// output stage (`logic::mp3::init_audio`). DMA_CH1 stays with
-    /// the display QSPI bus.
+    /// output stage (`drivers::audio_out::audio_out_task`).
+    /// DMA_CH1 stays with the display QSPI bus.
     pub i2s0: I2S0<'static>,
     pub i2s_dma: DMA_CH2<'static>,
     pub i2s_din: GPIO47<'static>,

@@ -1,9 +1,10 @@
 //! Hardware device drivers (board peripherals behind small APIs):
-//! ST77916 QSPI display, CST816S touch, LEDC backlight, and the
-//! 1-bit SDMMC card probe. Copied/adapted from the wsesp32-rs
-//! mirui-core firmware drivers.
+//! ST77916 QSPI display, CST816S touch, LEDC backlight, the
+//! 1-bit SDMMC card probe, and PCM5101 I2S audio output.
+//! Copied/adapted from the wsesp32-rs mirui-core firmware drivers.
 
 pub mod backlight;
+pub mod audio_out;
 pub mod display;
 pub mod sd_card;
 pub mod sd_fs;

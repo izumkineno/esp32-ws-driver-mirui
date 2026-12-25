@@ -81,7 +81,7 @@ async fn main(spawner: Spawner) -> ! {
     // Dedicated audio output task (xiaozhi `audio_output`
     // equivalent): owns the I2S/DMA ring, fed by the decode
     // tick through the PSRAM frame queue.
-    if let Ok(token) = crate::logic::mp3::audio_out_task(
+    if let Ok(token) = crate::drivers::audio_out::audio_out_task(
         board_parts.i2s0,
         board_parts.i2s_dma,
         board_parts.i2s_din,
