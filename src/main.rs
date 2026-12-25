@@ -198,6 +198,7 @@ async fn main(spawner: Spawner) -> ! {
         last_tick_us = tick_now_us;
         handle.tick_scroll(dt_ms);
         handle.tick_sd_scroll(dt_ms);
+        handle.tick_sd_press(dt_ms);
         // SD browser action queued by the UI, then the mp3 tick.
         let (act, idx) = handle.take_sd_action();
         if act != crate::logic::model::SD_ACT_NONE {

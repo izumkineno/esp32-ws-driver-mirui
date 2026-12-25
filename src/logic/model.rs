@@ -110,6 +110,8 @@ pub const SD_ACT_AUDIO: u32 = 9;
 /// SD list geometry: row pitch and viewport height (px).
 pub const SD_ROW_H: i32 = 44;
 pub const SD_VIEW_H: i32 = 264;
+/// Tap-feedback hold time (ms) before a pressed SD row activates.
+pub const SD_PRESS_MS: i32 = 180;
 
 /// Battery charge states carried by `MonitorSnapshot::battery_state`.
 pub const BATTERY_STATE_NONE: u8 = 0;
@@ -236,6 +238,14 @@ pub struct MonitorModel {
     pub sd_scroll_velocity: i32,
     #[observe]
     pub sd_scroll_frac_milli: i32,
+    /// SD row showing touch feedback (-1 = none); painted inverted
+    /// by HomeSd, cleared on expiry in `tick_sd_press`.
+    #[observe]
+    pub sd_pressed: i32,
+    #[observe]
+    pub sd_press_target: u8,
+    #[observe]
+    pub sd_press_ms_left: i32,
 }
 
 impl MonitorModel {
@@ -286,6 +296,9 @@ impl MonitorModel {
             sd_drag_last_y: 0,
             sd_scroll_velocity: 0,
             sd_scroll_frac_milli: 0,
+            sd_pressed: -1,
+            sd_press_target: PAGE_SD,
+            sd_press_ms_left: 0,
         }
     }
 }
@@ -399,17 +412,24 @@ impl MonitorModel {
     // them via `queue_sd_action(SD_ACT_NONE, 0)`.
 
     /// Scroll the SD list by `dy` px, hard-clamped to
-    /// `[0, max(0, sd_count*SD_ROW_H - SD_VIEW_H)]`.
+    /// `[0, sd_max_scroll()]`.
     pub fn sd_scroll_by(&mut self, dy: i32) {
-        let max = (self.sd_count as i32).saturating_mul(SD_ROW_H) - SD_VIEW_H;
-        let max = max.max(0);
+        let max = self.sd_max_scroll();
         self.sd_scroll = self.sd_scroll.saturating_add(dy).clamp(0, max);
     }
 
-
-    /// Max in-bounds SD-list scroll (px).
+    /// Max SD-list scroll (px): one trailing row of padding past
+    /// the last row so it can always scroll clear of the viewport
+    /// bottom edge (flush-bottom rows are untappable: finger slips
+    /// past the 320 divider bound). Short lists that fit with a
+    /// row to spare cannot scroll.
     fn sd_max_scroll(&self) -> i32 {
-        ((self.sd_count as i32).saturating_mul(SD_ROW_H) - SD_VIEW_H).max(0)
+        let content = (self.sd_count as i32).saturating_mul(SD_ROW_H);
+        if content <= SD_VIEW_H - SD_ROW_H {
+            0
+        } else {
+            content - SD_VIEW_H + SD_ROW_H
+        }
     }
 
     /// SD-list finger landed: cancel any running fling and store
@@ -493,10 +513,48 @@ impl MonitorModel {
             self.sd_scroll_velocity = 0;
         }
     }
+
+    /// SD row tapped: highlight it for `SD_PRESS_MS`, then
+    /// activate from `tick_sd_press`.
+    pub fn press_sd_row(&mut self, idx: i32, target_page: u8) {
+        self.sd_pressed = idx;
+        self.sd_press_target = target_page;
+        self.sd_press_ms_left = SD_PRESS_MS;
+    }
+
+    /// Drop pending tap feedback (drag start).
+    pub fn cancel_sd_press(&mut self) {
+        self.sd_pressed = -1;
+        self.sd_press_ms_left = 0;
+    }
+
+    /// Advance tap feedback; on expiry queue ACTIVATE and switch
+    /// to the target page (DIR target PAGE_SD = stay). Dropped
+    /// when the SD page was left meanwhile.
+    pub fn tick_sd_press(&mut self, dt_ms: u32) {
+        if self.sd_pressed < 0 || dt_ms == 0 {
+            return;
+        }
+        self.sd_press_ms_left -= dt_ms as i32;
+        if self.sd_press_ms_left > 0 {
+            return;
+        }
+        let idx = self.sd_pressed as u32;
+        let target = self.sd_press_target;
+        self.sd_pressed = -1;
+        self.sd_press_ms_left = 0;
+        if self.page != PAGE_SD {
+            return;
+        }
+        self.sd_action = SD_ACT_ACTIVATE;
+        self.sd_action_idx = idx;
+        if target != PAGE_SD {
+            self.page = target;
+        }
+    }
     /// Set the SD list scroll position (hard-clamped as above).
     pub fn set_sd_scroll(&mut self, v: i32) {
-        let max = (self.sd_count as i32).saturating_mul(SD_ROW_H) - SD_VIEW_H;
-        let max = max.max(0);
+        let max = self.sd_max_scroll();
         self.sd_scroll = v.clamp(0, max);
     }
 
@@ -711,6 +769,9 @@ impl MonitorHandle {
     pub fn end_sd_drag(&self, vy: i32) { self.model.end_sd_drag(vy); }
     pub fn cancel_sd_drag(&self) { self.model.cancel_sd_drag(); }
     pub fn tick_sd_scroll(&self, dt_ms: u32) { self.model.tick_sd_scroll(dt_ms); }
+    pub fn press_sd_row(&self, idx: i32, target: u8) { self.model.press_sd_row(idx, target); }
+    pub fn cancel_sd_press(&self) { self.model.cancel_sd_press(); }
+    pub fn tick_sd_press(&self, dt_ms: u32) { self.model.tick_sd_press(dt_ms); }
     pub fn sd_scroll(&self) -> i32 { self.model.sd_scroll() }
     pub fn sd_count(&self) -> u32 { self.model.sd_count() }
     pub fn text_offset(&self) -> u32 { self.model.text_offset() }

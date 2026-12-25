@@ -842,6 +842,8 @@ struct HomeSd {
     pub sd_scroll: Fixed,
     #[property]
     pub sd_count: Fixed,
+    #[property]
+    pub sd_pressed: Fixed,
 }
 
 #[view(component = HomeSd, name = "HomeSd", priority = 60)]
@@ -860,6 +862,7 @@ pub(crate) fn home_sd_render(
     let text_c = ThemedColor::Token(ColorToken::OnSurface).resolve_in(&theme, state);
     let subtext = ThemedColor::Token(ColorToken::OnSurfaceVariant).resolve_in(&theme, state);
     let outline = ThemedColor::Token(ColorToken::Outline).resolve_in(&theme, state);
+    let fill = ThemedColor::Token(ColorToken::Primary).resolve_in(&theme, state);
     let cx = 180 - x0;
     let cy = 180 - y0;
     let mut clip_y0: i32 = 0;
@@ -925,8 +928,9 @@ pub(crate) fn home_sd_render(
     let hw_div = chord_hw(cy, 45, 2);
     fill_rect!(cx - hw_div, 44, 2 * hw_div, 2, outline, 0);
 
-    let scroll = sd.sd_scroll.to_int().max(0);
+    let scroll = sd.sd_scroll.to_int();
     let count = sd.sd_count.to_int().max(0) as u32;
+    let pressed = sd.sd_pressed.to_int();
     clip_y0 = 56;
     clip_y1 = 56 + SD_VIEW_H;
     if count == 0 {
@@ -971,7 +975,12 @@ pub(crate) fn home_sd_render(
                 _ => {}
             }
             let show = n.min(max_chars);
-            stamp!(54, ry + 18, &buf[..show], 1, text_c);
+            let is_pressed = pressed == i as i32;
+            if is_pressed {
+                fill_rect!(48, ry, 264, SD_ROW_H, fill, 0);
+            }
+            stamp!(54, ry + 18, &buf[..show], 1, if is_pressed { bg } else { text_c });
+            fill_rect!(48, ry + SD_ROW_H - 1, 264, 1, outline, 0);
         }
     }
     clip_y0 = 0;
@@ -1715,7 +1724,8 @@ pub(crate) fn build_home(model: model!(MonitorModel)) {
                 ) on Tap { model.goto_list(); }
                 HomeSd (visible: ${ model.page() == PAGE_SD }, left: 0, top: 0, width: 360, height: 336,
                     sd_scroll: ${ if model.page() == PAGE_SD { Fixed::from_int(model.sd_scroll()) } else { Fixed::ZERO } },
-                    sd_count: ${ if model.page() == PAGE_SD { Fixed::from_int(model.sd_count() as i32) } else { Fixed::ZERO } }
+                    sd_count: ${ if model.page() == PAGE_SD { Fixed::from_int(model.sd_count() as i32) } else { Fixed::ZERO } },
+                    sd_pressed: ${ if model.page() == PAGE_SD { Fixed::from_int(model.sd_pressed()) } else { Fixed::from_int(-1) } }
                 ) on Tap {
                     if model.page() == PAGE_SD {
                         let y_local = event.y.to_int() - TAP_TOP_INSET;
@@ -1733,15 +1743,13 @@ pub(crate) fn build_home(model: model!(MonitorModel)) {
                                 if idx < model.sd_count() && idx < entry_count() {
                                     match entry_kind(idx) {
                                         ENTRY_KIND_DIR => {
-                                            model.queue_sd_action(SD_ACT_ACTIVATE, idx);
+                                            model.press_sd_row(idx as i32, PAGE_SD);
                                         }
                                         ENTRY_KIND_TXT => {
-                                            model.queue_sd_action(SD_ACT_ACTIVATE, idx);
-                                            model.goto_text();
+                                            model.press_sd_row(idx as i32, PAGE_TEXT);
                                         }
                                         ENTRY_KIND_MP3 => {
-                                            model.queue_sd_action(SD_ACT_ACTIVATE, idx);
-                                            model.goto_mp3();
+                                            model.press_sd_row(idx as i32, PAGE_MP3);
                                         }
                                         _ => {}
                                     }
@@ -1751,6 +1759,7 @@ pub(crate) fn build_home(model: model!(MonitorModel)) {
                     }
                 } on DragStart {
                     if model.page() == PAGE_SD {
+                        model.cancel_sd_press();
                         model.begin_sd_drag(event.y.to_int());
                     }
                 } on DragMove {
