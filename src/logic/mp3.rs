@@ -48,7 +48,7 @@ const INPUT_WIN: usize = 16384;
 /// PCM scratch samples (the decoder minimum is 1152 x 2 channels).
 const PCM_MAX: usize = nanomp3_core::MAX_SAMPLES_PER_FRAME;
 /// Per-tick budgets: one sector fill, two frames.
-const MAX_FRAMES_PER_TICK: u32 = 8;
+const MAX_FRAMES_PER_TICK: u32 = 3;
 /// Decode only with at least this much buffered (or at EOF):
 /// minimp3 skips a frame cut off at the window end as junk, so
 /// decoding right after a single 512 B fill would eat every
@@ -171,13 +171,16 @@ fn ensure_alloc(p: &mut Mp3Player) -> bool {
     }
     if p.decoder.is_none() {
         esp_println::println!("[MP3] decoder {}B", core::mem::size_of::<Decoder>());
-        // PSRAM-resident decoder: internal RAM cannot hold the
-        // 22.8 KiB decoder plus the DMA buffers (99 KiB heap,
-        // fragmentation failures verified on board). Slower
-        // decode is acceptable -- DMA overlap absorbs it.
-        let ptr = alloc_psram::<Decoder>(alloc::alloc::Layout::new::<Decoder>());
+        // Internal RAM preferred (ESPHome wheel: decoder in
+        // internal RAM cuts PSRAM cache-miss decode cost);
+        // PSRAM fallback when the heap cannot hold it.
+        let layout = alloc::alloc::Layout::new::<Decoder>();
+        let mut ptr = alloc_internal::<Decoder>(layout);
         if ptr.is_null() {
-            esp_println::println!("[MP3] decoder alloc failed (PSRAM)");
+            ptr = alloc_psram::<Decoder>(layout);
+        }
+        if ptr.is_null() {
+            esp_println::println!("[MP3] decoder alloc failed");
             return false;
         }
         // SAFETY: fresh PSRAM allocation sized for one Decoder,
@@ -391,15 +394,20 @@ const RING_BYTES: usize = RING_DESCS * 4092;
 static mut FRAME_BUF: *mut u32 = core::ptr::null_mut();
 static FRAME_HEAD: AtomicU32 = AtomicU32::new(0);
 static FRAME_TAIL: AtomicU32 = AtomicU32::new(0);
+static ZFILL: AtomicU32 = AtomicU32::new(0);
 
 
-fn queue_has_space() -> bool {
+/// Free committed queue slots (partial uncommitted slot not
+/// counted). Decode gate requires >= 2 so a frame's streamed
+/// words (<=1152 + partial remainder) never run out of slots
+/// mid-frame.
+fn queue_free_slots() -> u32 {
     if unsafe { FRAME_BUF }.is_null() {
-        return false;
+        return 0;
     }
     let head = FRAME_HEAD.load(Ordering::Relaxed);
     let tail = FRAME_TAIL.load(Ordering::Acquire);
-    head.wrapping_sub(tail) < FRAME_Q as u32
+    (FRAME_Q as u32).saturating_sub(head.wrapping_sub(tail))
 }
 /// Producer side (decode tick): reserve the next slot, or null
 /// when the queue is full / not yet allocated by the task.
@@ -476,6 +484,14 @@ pub async fn audio_out_task(
     // producer also null-checks).
     unsafe { FRAME_BUF = (*qptr).as_mut_ptr() };
 
+    // TEMP-ASSISTANT-AUDIO trial: aimindseye Assistant drives
+    // this board via ESP-IDF i2s_std Philips
+    // (I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG, audio_pcm_shim.c):
+    // 16-bit slots, ws_pol=false, bit_shift=true, native rate.
+    // esp-hal TDM Philips preset is the register equivalent
+    // (tx_tdm_en, msb_shift=bit_shift, HalfFrame WS,
+    // left_align); ActiveLow = tx_ws_idle_pol=0 = ws_pol=false.
+    // This replaces the xiaozhi mono32@24000 + ActiveHigh trial.
     let tx_unit = TdmUnitConfig::new_tdm_philips()
         .with_sample_rate(Rate::from_hz(44100))
         .with_data_format(DataFormat::Data32Channel32)
@@ -490,7 +506,7 @@ pub async fn audio_out_task(
             }
         }
     };
-    let mut tx: I2sTx<'_, Blocking> = i2s
+    let tx: I2sTx<'_, Blocking> = i2s
         .i2s_tx
         .with_bclk(bclk)
         .with_ws(ws)
@@ -543,6 +559,7 @@ pub async fn audio_out_task(
 
     fill(&mut buf_a);
     let mut transfer = match tx.write(buf_a) {
+    let transfer = match tx.write(ring) {
         Ok(t) => t,
         Err((e, _, _)) => {
             esp_println::println!("[MP3] I2S TX start failed: {:?}", e);
@@ -552,11 +569,23 @@ pub async fn audio_out_task(
         }
     };
     esp_println::println!("[MP3] I2S TX started (44100 Hz mono32-left -> PCM5101)");
+    // The DMA circulates the ring forever; never stop it
+    // (stopping halts BCK/LRCK and the PCM5101 PLL relocks
+    // audibly). The transfer is leaked on purpose.
+    core::mem::forget(transfer);
+    esp_println::println!("[MP3] I2S TX started (44100 Hz stereo16 Philips -> PCM5101, circular ring)");
 
+    // Feeder: track the playhead by elapsed time at the fixed
+    // 44100 Hz clock and refill each slot while it is still
+    // GUARD_SLOTS ahead of the DMA. (Per-track adaptive clock
+    // tried 2026-12-25: 22050 Hz switch logged OK but produced
+    // silence — reverted; rate adaptation needs another route.)
+    let t0 = Instant::now();
     loop {
         fill(&mut buf_b);
         while !transfer.is_done() {
             embassy_time::Timer::after_millis(2).await;
+        let playhead = t0.elapsed().as_micros() * (I2S_RATE_HZ as u64 * 4) / 1_000_000;
         }
         let (tx_back, played) = transfer.stop();
         tx = tx_back;
@@ -566,8 +595,6 @@ pub async fn audio_out_task(
                 esp_println::println!("[MP3] I2S TX restart failed: {:?}", e);
                 loop {
                     embassy_time::Timer::after_secs(3600).await;
-                }
-            }
         };
         buf_b = played;
     }
@@ -580,6 +607,9 @@ fn audio_silence(_p: &mut Mp3Player) {}
 #[inline(never)]
 pub fn tick(browser: &mut SdBrowser, handle: &MonitorHandle) {
     let p = player();
+    let bass_add: i32 = shelf_add_q15_of(handle.model.bass_db_x10());
+    let treb_add: i32 = shelf_add_q15_of(handle.model.treble_db_x10());
+    let ceil: i32 = gain_q15_of(handle.model.limit_db_x10());
 
     // 1. Fresh request: reset and publish Playing immediately.
     if let Some(file) = browser.take_mp3_request() {
@@ -690,7 +720,7 @@ pub fn tick(browser: &mut SdBrowser, handle: &MonitorHandle) {
         }
         // Pace by queue space: never decode a frame we would
         // have to drop (queue full = consumer behind realtime).
-        if !queue_has_space() {
+        if queue_free_slots() < 2 {
             break;
         }
         if p.total_s == 0 && p.frames == 0 {
@@ -745,55 +775,94 @@ pub fn tick(browser: &mut SdBrowser, handle: &MonitorHandle) {
                     }
                 }
                 p.rms_n = p.rms_n.saturating_add(out_len as u64);
-                // I2S output: MONO left-slot 32-bit words with the
-                // 16-bit sample left-aligned in the top half --
-                // the exact format the reference xiaozhi-esp32
-                // firmware drives this board's PCM5101A with
-                // (32 BCK/LRCK reads as a 16-bit stereo frame to
-                // the chip; top half plays as left). Stereo MP3
-                // frames are downmixed (L+R)/2.
+                // I2S output: decoded frame resampled (linear
+                // interpolation, fixed-point phase) from the
+                // file rate to the fixed 44100 Hz stereo16
+                // Philips clock, packed (R<<16)|L per word.
+                // Output words stream into queue slots (word0
+                // = count, data from +1); a full slot commits
+                // mid-frame, the partial tail commits at EOF.
+                // Full DSP chain per channel (DC-block HP,
+                // shelves, gain, peak limiter ceiling).
+                // slots; chan_mode 0/2 duplicate L/R, MIX =
+                // true stereo. (Restored 2026-12-25 to the
+                // resampler build: 2.MP3 normal speed; its
+                // 1.MP3 speedup report remains unresolved.)
                 let src = &pcm[..out_len.min(PCM_MAX)];
-                let mut words = 0usize;
-                let slot = queue_reserve();
-                if !slot.is_null() {
-                    // SAFETY: reserved queue slot, unpublished
-                    // until `queue_commit` below.
-                    let b: &mut [u32] =
-                        unsafe { core::slice::from_raw_parts_mut(slot, FRAME_WORDS) };
-                    if info.channels.num() == 1 {
-                        for &s in src {
-                            if words >= b.len() {
-                                break;
-                            }
                             b[words] = ((s as i32) << 16) as u32;
-                            words += 1;
-                        }
+                let n_in = info.samples_produced as usize;
+                let prev_l = p.rs_prev_l as i32;
+                let prev_r = p.rs_prev_r as i32;
+                let pair = |i: usize| -> (i32, i32) {
+                    if i == 0 {
+                        (prev_l, prev_r)
                     } else {
-                        for pair in src.chunks_exact(2) {
-                            if words >= b.len() {
-                                break;
+                        let j = i - 1;
+                        if info.channels.num() == 1 {
+                            let s = src[j] as i32;
+                            (s, s)
+                        } else {
+                            let l = src[2 * j] as i32;
+                            let r = src[2 * j + 1] as i32;
+                            match chan_mode {
+                                0 => (l, l),
+                                2 => (r, r),
+                                _ => (l, r),
                             }
-                            b[words] = (((pair[0] as i32 + pair[1] as i32) >> 1) << 16) as u32;
-                            words += 1;
                         }
                     }
+                };
+                let rate_hz = if info.sample_rate == 0 {
+                    I2S_RATE_HZ
+                } else {
+                    info.sample_rate
+                };
+                let step_q16 =
+                    ((rate_hz as u64 * 65536) + (I2S_RATE_HZ as u64) / 2) / I2S_RATE_HZ as u64;
+                let mut pos = p.rs_pos_q16 as u64;
+                let mut pushed = 0usize;
+                            b[words] = (((pair[0] as i32 + pair[1] as i32) >> 1) << 16) as u32;
+                while (pos >> 16) < n_in as u64 {
+                    let idx = (pos >> 16) as usize;
+                    let frac = (pos & 0xffff) as i32;
+                    let (al, ar) = pair(idx);
+                    let (bl, br) = pair(idx + 1);
+                    let l = al + (((bl - al) * frac) >> 16);
+                    let r = ar + (((br - ar) * frac) >> 16);
+                    let gl = dsp_push(&mut p.dsp_l, l, bass_add, treb_add, gain_q15, ceil);
+                    let gr = dsp_push(&mut p.dsp_r, r, bass_add, treb_add, gain_q15, ceil);
+                    let word = (gl as u16 as u32) | ((gr as u16 as u32) << 16);
+                    if p.queue_slot.is_null() {
+                        p.queue_slot = queue_reserve();
+                        p.queue_words = 0;
+                    }
+                    if !p.queue_slot.is_null() {
+                        // SAFETY: reserved slot, < FRAME_WORDS-1
+                        // data words written so far.
+                        unsafe { *p.queue_slot.add(1 + p.queue_words) = word };
+                        p.queue_words += 1;
+                        pushed += 1;
+                        if p.queue_words >= FRAME_WORDS - 1 {
+                            unsafe { *p.queue_slot = p.queue_words as u32 };
+                            queue_commit();
+                            p.queue_slot = core::ptr::null_mut();
+                            p.queue_words = 0;
+                        }
+                    } else {
+                        p.push_errs = p.push_errs.saturating_add(1);
+                    }
+                    pos += step_q16;
                 }
                 if info.sample_rate != 44100 && !p.rate_warned {
-                    p.rate_warned = true;
-                    esp_println::println!(
-                        "[MP3] rate {} Hz vs 44100 Hz I2S clock: pitch shifted",
-                        info.sample_rate
-                    );
+                p.rs_pos_q16 = (pos - ((n_in as u64) << 16)) as u32;
+                if n_in > 0 {
+                    let (pl, pr) = pair(n_in);
+                    p.rs_prev_l = pl as i16;
+                    p.rs_prev_r = pr as i16;
                 }
-                if words > 0 {
-                    queue_commit();
+                if pushed > 0 {
                     p.av_ok = p.av_ok.saturating_add(1);
-                    p.pushed_bytes =
-                        p.pushed_bytes.saturating_add((words * 4) as u64);
-                } else {
-                    // Queue full (or audio task not up yet):
-                    // frame dropped, counted for diagnosis.
-                    p.push_errs = p.push_errs.saturating_add(1);
+                    p.pushed_bytes = p.pushed_bytes.saturating_add((pushed * 4) as u64);
                 }
                 decoded += 1;
             }
@@ -847,6 +916,13 @@ pub fn tick(browser: &mut SdBrowser, handle: &MonitorHandle) {
     // 6. EOF: file drained and window consumed.
     if p.eof && p.input_pos >= p.input_len && p.state == ST_PLAYING {
         p.state = ST_FINISHED;
+        if !p.queue_slot.is_null() && p.queue_words > 0 {
+            // SAFETY: reserved slot, word0 = count.
+            unsafe { *p.queue_slot = p.queue_words as u32 };
+            queue_commit();
+        }
+        p.queue_slot = core::ptr::null_mut();
+        p.queue_words = 0;
     }
 
     // 7. Publish changed fields.
@@ -863,7 +939,7 @@ pub fn tick(browser: &mut SdBrowser, handle: &MonitorHandle) {
                 0
             };
             esp_println::println!(
-                "[MP3] frames={} pos={}s total={}s rate={} rms={} peak={} fed={}B dec={}us fill={}us push={}B perr={} avok={} averr={} avlast={}",
+                "[MP3] frames={} pos={}s total={}s rate={} rms={} peak={} fed={}B dec={}us fill={}us push={}B perr={} avok={} averr={} avlast={} zfill={}",
                 p.frames,
                 pos_s(p),
                 p.total_s,
@@ -878,6 +954,7 @@ pub fn tick(browser: &mut SdBrowser, handle: &MonitorHandle) {
                 p.av_ok,
                 p.av_err,
                 p.av_last,
+                ZFILL.swap(0, Ordering::Relaxed),
             );
             p.dec_us = 0;
             p.fill_us = 0;
