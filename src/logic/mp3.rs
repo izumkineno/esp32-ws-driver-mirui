@@ -144,6 +144,14 @@ struct Mp3Player {
     eof: bool,
     last_log_us: u64,
     last_synced: (u8, u32, u32, u32, u32),
+    dsp_l: DspState,
+    dsp_r: DspState,
+    /// Queue stream state (partial slot being filled).
+    queue_slot: *mut u32,
+    queue_words: usize,
+    rs_prev_l: i16,
+    rs_prev_r: i16,
+    rs_pos_q16: u32,
 }
 
 const EMPTY_PLAYER: Mp3Player = Mp3Player {
@@ -174,6 +182,13 @@ const EMPTY_PLAYER: Mp3Player = Mp3Player {
     eof: false,
     last_log_us: 0,
     last_synced: (ST_IDLE, 0, 0, 0, 0),
+    dsp_l: DSP_IDLE,
+    dsp_r: DSP_IDLE,
+    queue_slot: core::ptr::null_mut(),
+    queue_words: 0,
+    rs_prev_l: 0,
+    rs_prev_r: 0,
+    rs_pos_q16: 0,
 };
 
 /// CPU0 single-threaded player (mirrors the `ui::home` texture
@@ -275,6 +290,14 @@ fn reset_stats(p: &mut Mp3Player) {
     p.dec_us = 0;
     p.fill_us = 0;
     p.eof = false;
+    p.dsp_l = DSP_IDLE;
+    p.dsp_r = DSP_IDLE;
+    p.rs_prev_l = 0;
+    p.rs_prev_r = 0;
+    p.rs_pos_q16 = 0;
+    // Discard any uncommitted partial queue slot.
+    p.queue_slot = core::ptr::null_mut();
+    p.queue_words = 0;
     if let Some(dec) = p.decoder.as_deref_mut() {
         *dec = Decoder::new();
     }
@@ -441,12 +464,20 @@ fn now_us() -> u64 {
 /// tick (producer) and `audio_out_task` (consumer), mirroring
 /// xiaozhi-esp32's decode/playback queue split.
 const FRAME_WORDS: usize = PCM_MAX;
-const FRAME_Q: usize = 16;
+const FRAME_Q: usize = 32;
 /// Circular DMA ring: RING_SLOTS x SLOT_BYTES (~186 ms total).
 /// Descriptors chain in a loop (last.next = first, suc_eof =
 /// false) so one `write` circulates forever and the I2S clocks
 /// never stop. The feeder refills each slot while it is still
 /// GUARD_SLOTS ahead of the playhead (tracked by elapsed time
+/// at 44100*4 B/s). TEMP-ASSISTANT-AUDIO trial rate/format:
+/// aimindseye Assistant ESP-IDF i2s_std Philips (see
+/// audio_out_task); the feeder math assumes stereo16 frames.
+const I2S_RATE_HZ: u32 = 44100;
+const RING_SLOTS: usize = 16;
+const SLOT_BYTES: usize = 4092;
+const RING_BYTES: usize = RING_SLOTS * SLOT_BYTES;
+const GUARD_SLOTS: usize = 5;
 
 static mut FRAME_BUF: *mut u32 = core::ptr::null_mut();
 static FRAME_HEAD: AtomicU32 = AtomicU32::new(0);
@@ -605,9 +636,12 @@ pub async fn audio_out_task(
     // left_align); ActiveLow = tx_ws_idle_pol=0 = ws_pol=false.
     // This replaces the xiaozhi mono32@24000 + ActiveHigh trial.
     let tx_unit = TdmUnitConfig::new_tdm_philips()
-        .with_data_format(DataFormat::Data32Channel32)
+        .with_sample_rate(Rate::from_hz(I2S_RATE_HZ))
+        .with_data_format(DataFormat::Data32Channel16)
+        .with_channels(Channels::STEREO);
     let cfg = TdmConfig::new_tdm_philips()
         .with_tx_config(tx_unit)
+        .with_ws_polarity(Polarity::ActiveLow);
     let i2s = match I2s::new(i2s, ch, cfg) {
         Ok(v) => v,
         Err(e) => {
@@ -629,19 +663,30 @@ pub async fn audio_out_task(
 
     let mut frame_ptr: *const u32 = core::ptr::null();
     let mut frame_off = 0usize;
+    let mut frame_words = 0usize;
     // Copy one ring slot (4092 B) from the frame queue,
     // zero-padded when starved so the timeline never slips.
+    // Queue slot layout: word0 = valid data word count,
+    // data follows at +1. The count matters: a decoded frame
+    // is 1152 words in a 2304-word slot; copying the whole
+    // slot replayed stale words from 16 frames ago as
+    // periodic garbage bursts (the "da-da-da" fault, and the
+    // noise in every prior format trial).
     let mut fill_slot = |dst: &mut [u8]| {
         let mut filled = 0usize;
         while filled < dst.len() {
             if frame_ptr.is_null() {
                 match queue_read_slot() {
                     Some(p) => {
+                        // SAFETY: committed slot, word0 = count.
+                        frame_words = unsafe { *p } as usize;
+                        frame_ptr = unsafe { p.add(1) };
                         frame_off = 0;
                     }
                     None => break,
                 }
             }
+            let avail = (frame_words - frame_off) * 4;
             let n = avail.min(dst.len() - filled);
             // SAFETY: slot owned by consumer until fully copied.
             unsafe {
@@ -653,11 +698,14 @@ pub async fn audio_out_task(
             }
             filled += n;
             frame_off += n / 4;
+            if frame_off >= frame_words {
                 frame_ptr = core::ptr::null();
+                frame_words = 0;
                 queue_consume_one();
             }
         }
         if filled < dst.len() {
+            ZFILL.fetch_add(1, Ordering::Relaxed);
             dst[filled..].fill(0);
         }
     };
@@ -903,7 +951,6 @@ pub fn tick(browser: &mut SdBrowser, handle: &MonitorHandle) {
                 // resampler build: 2.MP3 normal speed; its
                 // 1.MP3 speedup report remains unresolved.)
                 let src = &pcm[..out_len.min(PCM_MAX)];
-                            b[words] = ((s as i32) << 16) as u32;
                 let n_in = info.samples_produced as usize;
                 let prev_l = p.rs_prev_l as i32;
                 let prev_r = p.rs_prev_r as i32;
