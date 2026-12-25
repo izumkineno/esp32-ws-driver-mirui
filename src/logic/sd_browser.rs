@@ -564,19 +564,6 @@ impl SdBrowser {
         self.mp3_pending.take()
     }
 
-    /// TEMP bring-up helper: queue the first mp3 entry in the
-    /// current listing (drives main's autostart loop).
-    pub fn queue_first_mp3(&mut self) -> bool {
-        for i in 0..entry_count() {
-            if entry_kind(i) == ENTRY_KIND_MP3 {
-                if let Some(f) = self.entries[i as usize] {
-                    self.mp3_pending = Some(f);
-                    return true;
-                }
-            }
-        }
-        false
-    }
 
     /// Split borrow of the mounted volume + probe for the mp3 decoder.
     /// `None` until a successful mount.

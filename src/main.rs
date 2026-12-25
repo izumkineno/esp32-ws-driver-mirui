@@ -155,10 +155,6 @@ async fn main(spawner: Spawner) -> ! {
     let mut last_sd_us: u64 = 0;
     let mut last_log_us = boot_us;
     let mut last_tick_us = boot_us;
-    // TEMP audio bring-up: autostart + loop playback of the first
-    // mp3 in the root listing while mounted (remove after the
-    // I2S format verification).
-    let mut auto_started = false;
     loop {
         let step_start_us = esp::board::board_uptime_ns() / 1000;
         let result = app.try_step();
@@ -205,19 +201,10 @@ async fn main(spawner: Spawner) -> ! {
         // SD browser action queued by the UI, then the mp3 tick.
         let (act, idx) = handle.take_sd_action();
         if act != crate::logic::model::SD_ACT_NONE {
-            browser.do_action(act, idx, &handle);
-        }
-        // TEMP autostart/loop (see auto_started decl).
-        if browser.is_mounted() {
-            let st = handle.model.mp3_state();
-            if !auto_started && browser.queue_first_mp3() {
-                handle.set_mp3_state(1); // PLAYING
-                auto_started = true;
-            } else if auto_started && st == 3 {
-                // FINISHED: loop.
-                if browser.queue_first_mp3() {
-                    handle.set_mp3_state(1);
-                }
+            if act == crate::logic::model::SD_ACT_AUDIO {
+                handle.goto_audio();
+            } else {
+                browser.do_action(act, idx, &handle);
             }
         }
         crate::logic::mp3::tick(&mut browser, &handle);

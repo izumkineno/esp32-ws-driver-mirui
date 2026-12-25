@@ -38,6 +38,8 @@ pub fn install<B: Surface, F: RendererFactory<B>>(
     app.with_widget(home::home_sd_render::view());
     app.with_widget(home::home_text_render::view());
     app.with_widget(home::home_mp3_render::view());
+    app.with_widget(home::home_audio_render::view());
+    app.with_widget(home::home_fx_render::view());
     let root = app.spawn_root().id();
     app.compose(root, home::build_home(handle.clone()));
     MonitorHandle { model: handle }

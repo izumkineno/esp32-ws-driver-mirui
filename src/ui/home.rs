@@ -18,8 +18,12 @@ use crate::logic::model::{
     MonitorModel, BATTERY_STATE_CHARGING, BATTERY_STATE_DISCHARGING,
     BATTERY_STATE_FULL, BATTERY_STATE_NONE, LIST_ITEM_COUNT, LIST_MAX_SCROLL,
     LIST_ROW_H, LIST_VIEWPORT_H, PAGE_LIST, PAGE_MONITOR, PAGE_MP3, PAGE_SD,
-    PAGE_TEXT, SD_ACT_ACTIVATE, SD_ACT_BACK, SD_ACT_LEAVE, SD_ACT_MOUNT, SD_ACT_MP3_STOP,
+    PAGE_TEXT, SD_ACT_ACTIVATE, SD_ACT_AUDIO, SD_ACT_BACK, SD_ACT_LEAVE, SD_ACT_MOUNT, SD_ACT_MP3_STOP,
     SD_ACT_MP3_TOGGLE, SD_ACT_TEXT_NEXT, SD_ACT_TEXT_PREV, SD_ROW_H, SD_VIEW_H,
+};
+use crate::logic::model::{
+    gain_q15_of, AUDIO_TRACK_X0, AUDIO_TRACK_X1, FX_TRACK_X0, FX_TRACK_X1, GAIN_DB_X10_MAX,
+    GAIN_DB_X10_MIN, PAGE_AUDIO, PAGE_FX,
 };
 use crate::logic::sd_browser::{
     dir_depth, entry_count, entry_kind, entry_name, text_name, text_window, ENTRY_KIND_DIR,
@@ -92,9 +96,9 @@ const LIST_ITEMS: [(&[u8], &[u8], bool); 8] = [
     (b"SD VIEWER", b">", true),
     (b"POWER", b"--", false),
     (b"SYSTEM INFO", b"--", false),
-    (b"DISPLAY", b"--", false),
+    (b"AUDIO FX", b">", true),
     (b"TOUCH", b"--", false),
-    (b"SETTINGS", b"--", false),
+    (b"SOUND", b">", true),
 ];
 
 /// Pre-rendered row textures: one 360x60 RGB565Swapped frame per
@@ -1124,6 +1128,8 @@ struct HomeMp3 {
     pub mp3_frames: Fixed,
     #[property]
     pub mp3_total_s: Fixed,
+    #[property]
+    pub gain_db_x10: Fixed,
 }
 
 #[view(component = HomeMp3, name = "HomeMp3", priority = 60)]
@@ -1213,6 +1219,7 @@ pub(crate) fn home_mp3_render(
     let rate = mp3.mp3_rate.to_int().max(0) as u32;
     let frames = mp3.mp3_frames.to_int().max(0) as u32;
     let total_s = mp3.mp3_total_s.to_int().max(0) as u32;
+    let gain_db = mp3.gain_db_x10.to_int().clamp(GAIN_DB_X10_MIN, GAIN_DB_X10_MAX);
 
     let state_label: &[u8] = match mp3_state {
         1 => b"PLAYING",
@@ -1260,6 +1267,28 @@ pub(crate) fn home_mp3_render(
     f.push_u32(frames);
     let fb = f.as_bytes();
     stamp!(cx - text_w(fb, 2) / 2, 190, fb, 2, text_c);
+    // VOL button box (tap opens the sound page; handled in build_home).
+    let hw_vol = chord_hw(cy, 232, 16);
+    let vx = cx - hw_vol + 8;
+    let vw = (2 * hw_vol - 16).max(0);
+    if vw > 0 {
+        fill_rect!(vx, 216, vw, 2, outline, 0);
+        fill_rect!(vx, 246, vw, 2, outline, 0);
+        fill_rect!(vx, 216, 2, 32, outline, 0);
+        fill_rect!(vx + vw - 2, 216, 2, 32, outline, 0);
+    }
+    let mut vt = NumBuf::new();
+    vt.push_str("VOL ");
+    if gain_db < 0 {
+        vt.push_byte(b'-');
+    }
+    let ga = gain_db.abs();
+    vt.push_u32((ga / 10) as u32);
+    vt.push_byte(b'.');
+    vt.push_u32((ga % 10) as u32);
+    vt.push_str(" DB");
+    let vb2 = vt.as_bytes();
+    stamp!(cx - text_w(vb2, 2) / 2, 225, vb2, 2, text_c);
 
     let hw_btn = chord_hw(cy, 290, 26);
     let bx = cx - hw_btn + 8;
@@ -1272,6 +1301,338 @@ pub(crate) fn home_mp3_render(
     }
     let btn_label: &[u8] = if mp3_state == 1 { b"PAUSE" } else { b"PLAY" };
     stamp!(cx - text_w(btn_label, 2) / 2, 283, btn_label, 2, if mp3_state == 1 { accent } else { text_c });
+}
+
+/// Full-area sound settings page (PAGE_AUDIO): live digital-gain
+/// slider with numeric readout. Tap/drag handled in `build_home`;
+/// gain applies to producer samples from the next frame on.
+#[component]
+#[derive(Default)]
+struct HomeAudio {
+    #[property]
+    pub gain_db_x10: Fixed,
+}
+
+#[view(component = HomeAudio, name = "HomeAudio", priority = 60)]
+pub(crate) fn home_audio_render(
+    audio: component!(),
+    theme: res!(mirui::ui::Theme),
+    paint: paint!(),
+) {
+    let rect = paint.rect();
+    let state = paint.state();
+    let x0 = rect.x.to_int();
+    let y0 = rect.y.to_int();
+    let w = rect.w.to_int().max(1);
+    let h = rect.h.to_int().max(1);
+    let bg = ThemedColor::Token(ColorToken::Surface).resolve_in(&theme, state);
+    let accent = ThemedColor::Token(ColorToken::Primary).resolve_in(&theme, state);
+    let text_c = ThemedColor::Token(ColorToken::OnSurface).resolve_in(&theme, state);
+    let subtext = ThemedColor::Token(ColorToken::OnSurfaceVariant).resolve_in(&theme, state);
+    let outline = ThemedColor::Token(ColorToken::Outline).resolve_in(&theme, state);
+    let cx = 180 - x0;
+    let cy = 180 - y0;
+    let clip_y0: i32 = 0;
+    let clip_y1: i32 = h;
+
+    macro_rules! fill_rect {
+        ($x:expr, $y:expr, $w:expr, $h:expr, $color:expr, $radius:expr) => {{
+            let (cx0, cy0, fw) = ($x, $y, $w);
+            let top = cy0.max(clip_y0);
+            let bottom = (cy0 + $h).min(clip_y1);
+            let fh = bottom - top;
+            if fw > 0 && fh > 0 {
+                paint.draw(&DrawCommand::Fill {
+                    area: Rect {
+                        x: Fixed::from_int(x0 + cx0),
+                        y: Fixed::from_int(y0 + top),
+                        w: Fixed::from_int(fw),
+                        h: Fixed::from_int(fh),
+                    },
+                    transform: paint.transform(),
+                    quad: None,
+                    color: $color,
+                    radius: Fixed::from_int($radius),
+                    opa: 255,
+                });
+            }
+        }};
+    }
+    macro_rules! stamp {
+        ($x:expr, $y:expr, $bytes:expr, $scale:expr, $color:expr $(,)?) => {{
+            let mut sx = $x;
+            for &raw in $bytes.iter() {
+                let c = norm_byte(raw);
+                let rows = glyph(c);
+                for (row, bits) in rows.iter().enumerate() {
+                    let mut col = 0i32;
+                    while col < 5 {
+                        if bits & (1u8 << (4 - col)) == 0 {
+                            col += 1;
+                            continue;
+                        }
+                        let run_start = col;
+                        while col < 5 && (bits & (1u8 << (4 - col))) != 0 {
+                            col += 1;
+                        }
+                        let run = col - run_start;
+                        fill_rect!(sx + run_start * $scale, $y + row as i32 * $scale, run * $scale, $scale, $color, 0);
+                    }
+                }
+                sx += 6 * $scale;
+            }
+        }};
+    }
+    let text_w = |bytes: &[u8], scale: i32| -> i32 {
+        if bytes.is_empty() { 0 } else { bytes.len() as i32 * 6 * scale - scale }
+    };
+
+    fill_rect!(0, 0, w, h, bg, 0);
+
+    let hw_back = chord_hw(cy, 11, 4);
+    stamp!(cx - hw_back + 8, 8, b"< LIST", 1, subtext);
+    stamp!(cx - text_w(b"SOUND", 2) / 2, 26, b"SOUND", 2, text_c);
+    let hw_div = chord_hw(cy, 45, 2);
+    fill_rect!(cx - hw_div, 44, 2 * hw_div, 2, outline, 0);
+
+    let gain = audio.gain_db_x10.to_int().clamp(GAIN_DB_X10_MIN, GAIN_DB_X10_MAX);
+    let idx = (gain - GAIN_DB_X10_MIN) / 5;
+    stamp!(cx - text_w(b"OUTPUT GAIN", 1) / 2, 62, b"OUTPUT GAIN", 1, subtext);
+    let mut t = NumBuf::new();
+    if gain < 0 {
+        t.push_byte(b'-');
+    }
+    let a = gain.abs();
+    t.push_u32((a / 10) as u32);
+    t.push_byte(b'.');
+    t.push_u32((a % 10) as u32);
+    t.push_str(" DB");
+    let tb = t.as_bytes();
+    stamp!(cx - text_w(tb, 2) / 2, 84, tb, 2, accent);
+    let thumb_x = AUDIO_TRACK_X0 + idx * (AUDIO_TRACK_X1 - AUDIO_TRACK_X0) / 60;
+    fill_rect!(AUDIO_TRACK_X0, 146, AUDIO_TRACK_X1 - AUDIO_TRACK_X0, 8, outline, 0);
+    if thumb_x > AUDIO_TRACK_X0 {
+        fill_rect!(AUDIO_TRACK_X0, 146, thumb_x - AUDIO_TRACK_X0, 8, accent, 0);
+    }
+    fill_rect!(thumb_x - 6, 136, 12, 28, accent, 0);
+    fill_rect!(thumb_x - 2, 136, 4, 28, bg, 0);
+    stamp!(AUDIO_TRACK_X0, 170, b"-30", 1, subtext);
+    stamp!(cx - text_w(b"-15", 1) / 2, 170, b"-15", 1, subtext);
+    stamp!(AUDIO_TRACK_X1 - text_w(b"0 DB", 1), 170, b"0 DB", 1, subtext);
+    let pct = gain_q15_of(gain) * 100 / 32768;
+    let mut v = NumBuf::new();
+    v.push_str("VOL ");
+    v.push_u32(pct as u32);
+    v.push_byte(b'%');
+    let vb = v.as_bytes();
+    stamp!(cx - text_w(vb, 2) / 2, 198, vb, 2, text_c);
+    // Stepper buttons: [-] ... [+]
+    fill_rect!(40, 212, 72, 2, outline, 0);
+    fill_rect!(40, 242, 72, 2, outline, 0);
+    fill_rect!(40, 212, 2, 32, outline, 0);
+    fill_rect!(110, 212, 2, 32, outline, 0);
+    stamp!(76 - text_w(b"-", 2) / 2, 221, b"-", 2, accent);
+    fill_rect!(248, 212, 72, 2, outline, 0);
+    fill_rect!(248, 242, 72, 2, outline, 0);
+    fill_rect!(248, 212, 2, 32, outline, 0);
+    fill_rect!(318, 212, 2, 32, outline, 0);
+    stamp!(284 - text_w(b"+", 2) / 2, 221, b"+", 2, accent);
+    stamp!(cx - text_w(b"DRAG SLIDER - APPLIES LIVE", 1) / 2, 254, b"DRAG SLIDER - APPLIES LIVE", 1, subtext);
+    stamp!(cx - text_w(b"TAP < LIST TO EXIT", 1) / 2, 268, b"TAP < LIST TO EXIT", 1, subtext);
+}
+
+/// Full-area AUDIO FX page (PAGE_FX): bass/treble shelves,
+/// limiter ceiling, channel select and mute. Tap/drag handled
+/// in `build_home`; DSP runs in the mp3 producer.
+#[component]
+#[derive(Default)]
+struct HomeFx {
+    #[property]
+    pub bass_db_x10: Fixed,
+    #[property]
+    pub treble_db_x10: Fixed,
+    #[property]
+    pub limit_db_x10: Fixed,
+    #[property]
+    pub chan_mode: Fixed,
+    #[property]
+    pub muted: Fixed,
+}
+
+#[view(component = HomeFx, name = "HomeFx", priority = 60)]
+pub(crate) fn home_fx_render(
+    fx: component!(),
+    theme: res!(mirui::ui::Theme),
+    paint: paint!(),
+) {
+    let rect = paint.rect();
+    let state = paint.state();
+    let x0 = rect.x.to_int();
+    let y0 = rect.y.to_int();
+    let w = rect.w.to_int().max(1);
+    let h = rect.h.to_int().max(1);
+    let bg = ThemedColor::Token(ColorToken::Surface).resolve_in(&theme, state);
+    let accent = ThemedColor::Token(ColorToken::Primary).resolve_in(&theme, state);
+    let text_c = ThemedColor::Token(ColorToken::OnSurface).resolve_in(&theme, state);
+    let subtext = ThemedColor::Token(ColorToken::OnSurfaceVariant).resolve_in(&theme, state);
+    let outline = ThemedColor::Token(ColorToken::Outline).resolve_in(&theme, state);
+    let cx = 180 - x0;
+    let cy = 180 - y0;
+    let clip_y0: i32 = 0;
+    let clip_y1: i32 = h;
+
+    macro_rules! fill_rect {
+        ($x:expr, $y:expr, $w:expr, $h:expr, $color:expr, $radius:expr) => {{
+            let (cx0, cy0, fw) = ($x, $y, $w);
+            let top = cy0.max(clip_y0);
+            let bottom = (cy0 + $h).min(clip_y1);
+            let fh = bottom - top;
+            if fw > 0 && fh > 0 {
+                paint.draw(&DrawCommand::Fill {
+                    area: Rect {
+                        x: Fixed::from_int(x0 + cx0),
+                        y: Fixed::from_int(y0 + top),
+                        w: Fixed::from_int(fw),
+                        h: Fixed::from_int(fh),
+                    },
+                    transform: paint.transform(),
+                    quad: None,
+                    color: $color,
+                    radius: Fixed::from_int($radius),
+                    opa: 255,
+                });
+            }
+        }};
+    }
+    macro_rules! stamp {
+        ($x:expr, $y:expr, $bytes:expr, $scale:expr, $color:expr $(,)?) => {{
+            let mut sx = $x;
+            for &raw in $bytes.iter() {
+                let c = norm_byte(raw);
+                let rows = glyph(c);
+                for (row, bits) in rows.iter().enumerate() {
+                    let mut col = 0i32;
+                    while col < 5 {
+                        if bits & (1u8 << (4 - col)) == 0 {
+                            col += 1;
+                            continue;
+                        }
+                        let run_start = col;
+                        while col < 5 && (bits & (1u8 << (4 - col))) != 0 {
+                            col += 1;
+                        }
+                        let run = col - run_start;
+                        fill_rect!(sx + run_start * $scale, $y + row as i32 * $scale, run * $scale, $scale, $color, 0);
+                    }
+                }
+                sx += 6 * $scale;
+            }
+        }};
+    }
+    let text_w = |bytes: &[u8], scale: i32| -> i32 {
+        if bytes.is_empty() { 0 } else { bytes.len() as i32 * 6 * scale - scale }
+    };
+
+    fill_rect!(0, 0, w, h, bg, 0);
+
+    let hw_back = chord_hw(cy, 11, 4);
+    stamp!(cx - hw_back + 8, 8, b"< SOUND", 1, subtext);
+    stamp!(cx - text_w(b"AUDIO FX", 2) / 2, 26, b"AUDIO FX", 2, text_c);
+    let hw_div = chord_hw(cy, 45, 2);
+    fill_rect!(cx - hw_div, 44, 2 * hw_div, 2, outline, 0);
+
+    let bass = fx.bass_db_x10.to_int().clamp(-120, 120);
+    let treb = fx.treble_db_x10.to_int().clamp(-120, 120);
+    let limit = fx.limit_db_x10.to_int().clamp(-240, 0);
+    let chan = fx.chan_mode.to_int().clamp(0, 2);
+    let muted = fx.muted.to_int() != 0;
+
+    macro_rules! fx_row {
+        ($label:expr, $val:expr, $ty:expr, $idx:expr) => {{
+            stamp!(FX_TRACK_X0, $ty - 16, $label, 1, text_c);
+            stamp!(FX_TRACK_X1 - text_w($val, 1), $ty - 16, $val, 1, accent);
+            let tx = FX_TRACK_X0 + $idx * (FX_TRACK_X1 - FX_TRACK_X0) / 48;
+            fill_rect!(FX_TRACK_X0, $ty, FX_TRACK_X1 - FX_TRACK_X0, 6, outline, 0);
+            if tx > FX_TRACK_X0 {
+                fill_rect!(FX_TRACK_X0, $ty, tx - FX_TRACK_X0, 6, accent, 0);
+            }
+            fill_rect!(tx - 5, $ty - 6, 10, 18, accent, 0);
+            fill_rect!(tx - 2, $ty - 6, 4, 18, bg, 0);
+        }};
+    }
+
+    let mut b1 = NumBuf::new();
+    if bass < 0 {
+        b1.push_byte(b'-');
+    } else if bass > 0 {
+        b1.push_byte(b'+');
+    }
+    let ba = bass.abs();
+    b1.push_u32((ba / 10) as u32);
+    b1.push_byte(b'.');
+    b1.push_u32((ba % 10) as u32);
+    b1.push_str(" DB");
+    let bb = b1.as_bytes();
+    fx_row!(b"BASS", bb, 74, (bass + 120) / 5);
+
+    let mut b2 = NumBuf::new();
+    if treb < 0 {
+        b2.push_byte(b'-');
+    } else if treb > 0 {
+        b2.push_byte(b'+');
+    }
+    let ta = treb.abs();
+    b2.push_u32((ta / 10) as u32);
+    b2.push_byte(b'.');
+    b2.push_u32((ta % 10) as u32);
+    b2.push_str(" DB");
+    let tb2 = b2.as_bytes();
+    fx_row!(b"TREBLE", tb2, 122, (treb + 120) / 5);
+
+    let mut b3 = NumBuf::new();
+    if limit < 0 {
+        b3.push_byte(b'-');
+    }
+    let la = limit.abs();
+    b3.push_u32((la / 10) as u32);
+    b3.push_byte(b'.');
+    b3.push_u32((la % 10) as u32);
+    b3.push_str(" DB");
+    let lb = b3.as_bytes();
+    fx_row!(b"LIMITER", lb, 170, (limit + 240) / 5);
+
+    // Channel segmented buttons: L / MIX / R.
+    let segs: [(i32, &[u8]); 3] = [(82, b"L"), (180, b"MIX"), (278, b"R")];
+    for (i, (scx, label)) in segs.iter().enumerate() {
+        let bx = scx - 42;
+        if chan == i as i32 {
+            fill_rect!(bx, 196, 84, 32, accent, 0);
+            stamp!(scx - text_w(label, 2) / 2, 205, label, 2, bg);
+        } else {
+            fill_rect!(bx, 196, 84, 2, outline, 0);
+            fill_rect!(bx, 226, 84, 2, outline, 0);
+            fill_rect!(bx, 196, 2, 32, outline, 0);
+            fill_rect!(bx + 82, 196, 2, 32, outline, 0);
+            stamp!(scx - text_w(label, 2) / 2, 205, label, 2, text_c);
+        }
+    }
+
+    // Mute toggle button.
+    let hw_mute = chord_hw(cy, 256, 16);
+    let mx = cx - hw_mute + 8;
+    let mw = (2 * hw_mute - 16).max(0);
+    if mw > 0 {
+        if muted {
+            fill_rect!(mx, 240, mw, 32, accent, 0);
+            stamp!(cx - text_w(b"MUTED", 2) / 2, 249, b"MUTED", 2, bg);
+        } else {
+            fill_rect!(mx, 240, mw, 2, outline, 0);
+            fill_rect!(mx, 270, mw, 2, outline, 0);
+            fill_rect!(mx, 240, 2, 32, outline, 0);
+            fill_rect!(mx + mw - 2, 240, 2, 32, outline, 0);
+            stamp!(cx - text_w(b"MUTE", 2) / 2, 249, b"MUTE", 2, text_c);
+        }
+    }
 }
 
 /// Four paint-only bands inside one 360x336 stack. Metric props
@@ -1308,11 +1669,13 @@ pub(crate) fn build_home(model: model!(MonitorModel)) {
                                 } else if row == 2 {
                                     model.goto_sd();
                                     model.queue_sd_action(SD_ACT_MOUNT, 0);
+                                } else if row == 5 {
+                                    model.goto_fx();
+                                } else if row == 7 {
+                                    model.queue_sd_action(SD_ACT_AUDIO, 0);
                                 }
                             }
                         }
-                    } else {
-                        model.goto_list();
                     }
                 } on DragStart {
                     if model.page() == PAGE_LIST {
@@ -1439,7 +1802,8 @@ pub(crate) fn build_home(model: model!(MonitorModel)) {
                     mp3_pos_s: ${ if model.page() == PAGE_MP3 { Fixed::from_int(model.mp3_pos_s() as i32) } else { Fixed::ZERO } },
                     mp3_rate: ${ if model.page() == PAGE_MP3 { Fixed::from_int(model.mp3_rate() as i32) } else { Fixed::ZERO } },
                     mp3_frames: ${ if model.page() == PAGE_MP3 { Fixed::from_int(model.mp3_frames() as i32) } else { Fixed::ZERO } },
-                    mp3_total_s: ${ if model.page() == PAGE_MP3 { Fixed::from_int(model.mp3_total_s() as i32) } else { Fixed::ZERO } }
+                    mp3_total_s: ${ if model.page() == PAGE_MP3 { Fixed::from_int(model.mp3_total_s() as i32) } else { Fixed::ZERO } },
+                    gain_db_x10: ${ if model.page() == PAGE_MP3 { Fixed::from_int(model.gain_db_x10()) } else { Fixed::ZERO } }
                 ) on Tap {
                     if model.page() == PAGE_MP3 {
                         let y_local = event.y.to_int() - TAP_TOP_INSET;
@@ -1447,9 +1811,83 @@ pub(crate) fn build_home(model: model!(MonitorModel)) {
                         if y_local < 48 && x < 150 {
                             model.queue_sd_action(SD_ACT_MP3_STOP, 0);
                             model.goto_sd();
+                        } else if y_local >= 216 && y_local < 248 {
+                            model.queue_sd_action(SD_ACT_AUDIO, 0);
                         } else if y_local >= 264 {
                             model.queue_sd_action(SD_ACT_MP3_TOGGLE, 0);
                         }
+                    }
+                }
+                HomeFx (visible: ${ model.page() == PAGE_FX }, left: 0, top: 0, width: 360, height: 336,
+                    bass_db_x10: ${ if model.page() == PAGE_FX { Fixed::from_int(model.bass_db_x10()) } else { Fixed::ZERO } },
+                    treble_db_x10: ${ if model.page() == PAGE_FX { Fixed::from_int(model.treble_db_x10()) } else { Fixed::ZERO } },
+                    limit_db_x10: ${ if model.page() == PAGE_FX { Fixed::from_int(model.limit_db_x10()) } else { Fixed::ZERO } },
+                    chan_mode: ${ if model.page() == PAGE_FX { Fixed::from_int(i32::from(model.chan_mode())) } else { Fixed::ZERO } },
+                    muted: ${ if model.page() == PAGE_FX { Fixed::from_int(if model.muted() { 1 } else { 0 }) } else { Fixed::ZERO } }
+                ) on Tap {
+                    if model.page() == PAGE_FX {
+                        let y_local = event.y.to_int() - TAP_TOP_INSET;
+                        let x = event.x.to_int();
+                        if y_local < 48 && x < 150 {
+                            model.goto_audio();
+                        } else if (196..=228).contains(&y_local) {
+                            if x < 132 {
+                                model.set_chan_mode(0);
+                            } else if x < 228 {
+                                model.set_chan_mode(1);
+                            } else {
+                                model.set_chan_mode(2);
+                            }
+                        } else if (240..=272).contains(&y_local) {
+                            model.toggle_mute();
+                        }
+                    }
+                } on DragStart {
+                    if model.page() == PAGE_FX {
+                        let y_local = event.y.to_int() - TAP_TOP_INSET;
+                        match y_local {
+                            62..=92 => model.set_bass_from_x(event.x.to_int()),
+                            110..=140 => model.set_treble_from_x(event.x.to_int()),
+                            158..=188 => model.set_limit_from_x(event.x.to_int()),
+                            _ => {}
+                        }
+                    }
+                } on DragMove {
+                    if model.page() == PAGE_FX {
+                        let y_local = event.y.to_int() - TAP_TOP_INSET;
+                        match y_local {
+                            62..=92 => model.set_bass_from_x(event.x.to_int()),
+                            110..=140 => model.set_treble_from_x(event.x.to_int()),
+                            158..=188 => model.set_limit_from_x(event.x.to_int()),
+                            _ => {}
+                        }
+                    }
+                }
+                HomeAudio (visible: ${ model.page() == PAGE_AUDIO }, left: 0, top: 0, width: 360, height: 336,
+                    gain_db_x10: ${ if model.page() == PAGE_AUDIO { Fixed::from_int(model.gain_db_x10()) } else { Fixed::ZERO } }
+                ) on Tap {
+                    if model.page() == PAGE_AUDIO {
+                        let y_local = event.y.to_int() - TAP_TOP_INSET;
+                        if y_local < 48 && event.x.to_int() < 150 {
+                            model.goto_list();
+                        } else if y_local >= 208 && y_local < 248 && event.x.to_int() < 130 {
+                            model.adjust_gain(-10);
+                        } else if y_local >= 208 && y_local < 248 && event.x.to_int() > 230 {
+                            model.adjust_gain(10);
+                        } else if (136..=164).contains(&y_local) {
+                            model.set_gain_from_x(event.x.to_int());
+                        }
+                    }
+                } on DragStart {
+                    if model.page() == PAGE_AUDIO {
+                        let y_local = event.y.to_int() - TAP_TOP_INSET;
+                        if (128..=172).contains(&y_local) {
+                            model.set_gain_from_x(event.x.to_int());
+                        }
+                    }
+                } on DragMove {
+                    if model.page() == PAGE_AUDIO {
+                        model.set_gain_from_x(event.x.to_int());
                     }
                 }
             }
