@@ -512,10 +512,24 @@ async fn wifi_controller(mut controller: WifiController<'static>, sta_stack: Sta
             AP_CMD_ON if !ap_enabled => {
                 ap_enabled = true;
                 apply_config(&mut controller, true, last_cred);
+                if last_cred.is_some() {
+                    // The mode switch drops the association; rejoin
+                    // at once instead of waiting out the retry backoff.
+                    connected = false;
+                    failed = false;
+                    need_connect = true;
+                    retry_ticks = 0;
+                }
             }
             AP_CMD_OFF if ap_enabled => {
                 ap_enabled = false;
                 apply_config(&mut controller, false, last_cred);
+                if last_cred.is_some() {
+                    connected = false;
+                    failed = false;
+                    need_connect = true;
+                    retry_ticks = 0;
+                }
             }
             _ => {}
         }
