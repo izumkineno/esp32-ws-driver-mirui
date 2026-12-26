@@ -50,7 +50,7 @@
 use esp_hal::{
     delay::Delay,
     i2c::master::{Config as I2cConfig, I2c},
-    peripherals::{Peripherals, ADC1, BT, DMA_CH2, FLASH, GPIO38, GPIO47, GPIO48, GPIO8, I2S0, WIFI},
+    peripherals::{Peripherals, ADC1, DMA_CH2, FLASH, GPIO38, GPIO47, GPIO48, GPIO8, I2S0, WIFI},
     ram,
     spi::{
         master::{Config as SpiConfig, Spi},
@@ -115,9 +115,6 @@ pub struct BoardPeripherals {
     /// entry to the WiFi debug page; the radio heap is not spent
     /// at boot).
     pub wifi: WIFI<'static>,
-    /// BT radio token for `drivers::ble` (lazy init on first entry
-    /// to the BLE page; the controller heap is not spent at boot).
-    pub bt: BT<'static>,
 }
 
 /// Monotonic uptime in nanoseconds for mirui's clock hook
@@ -249,19 +246,14 @@ pub fn init(peripherals: Peripherals) -> BoardPeripherals {
     tca9554::configure(&mut i2c);
 
     // (1) Internal heaps FIRST (plan §4.6a deviation from esp_slint's
-    // PSRAM-first order; see module docs). Internal total is 122 KiB
-    // (64 KiB reclaimed in dram2 + 58 KiB plain in dram_seg) so the lazy
-    // WiFi bring-up fits: esp-radio needs ~50-60 KiB beyond the ~60 KiB
-    // UI baseline. The plain region was 64 KiB until BLE: the BT blob +
-    // trouble task storage overflowed dram_seg at link time (stack.x
-    // location-counter, then the 8 KiB main-stack assert). 58 KiB was
-    // measured from _bss_end (0x3fcd5856 at 44 KiB -> ~1.7 KiB stack
-    // margin at 58 KiB); the BLE runner state also lives in PSRAM.
+    // PSRAM-first order; see module docs). The main region is sized
+    // 64 KiB (128 KiB internal total) so the lazy WiFi bring-up fits:
+    // esp-radio needs ~50-60 KiB beyond the ~60 KiB UI baseline.
     // (72/80 KiB were tried first: with the WiFi driver's BSS the
     // main stack fell under esp-hal's 8 KiB assert / boot-guard
     // write; HTTP+DHCP buffers live in PSRAM for the same reason.)
     esp_alloc::heap_allocator!(#[ram(reclaimed)] size: 64 * 1024);
-    esp_alloc::heap_allocator!(size: 58 * 1024);
+    esp_alloc::heap_allocator!(size: 64 * 1024);
 
     // (2) PSRAM heap (octal mode), mirroring esp_slint board/mod.rs:35-42.
     esp_alloc::psram_allocator!(
@@ -397,7 +389,6 @@ pub fn init(peripherals: Peripherals) -> BoardPeripherals {
         i2s_ws: peripherals.GPIO38,
         flash: peripherals.FLASH,
         wifi: peripherals.WIFI,
-        bt: peripherals.BT,
     }
 }
 
