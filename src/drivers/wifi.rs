@@ -19,6 +19,10 @@
 //! - `run_dhcp`: edge-dhcp server on the AP stack (hands out
 //!   192.168.4.x to portal clients).
 //! - `http_server`: portal on the AP stack, port 80.
+//! - Saved station credentials persist in SD root file
+//!   `WIFI.CFG`: loaded at controller start (auto-connect after
+//!   reboot), overwritten by each new `/config` save, erased by
+//!   `POST /config/forget` (portal 清除已保存 WiFi button).
 //!
 //! Mailbox/shared-state discipline: all tasks run on the CPU0
 //! embassy executor and every shared-buffer access below is a
@@ -100,6 +104,7 @@ impl ScanEntry {
 // --- Mailboxes and shared state (see module docs) ---
 static AP_CMD: AtomicU32 = AtomicU32::new(AP_CMD_NONE);
 static CRED_PENDING: AtomicU32 = AtomicU32::new(0);
+static FORGET_PENDING: AtomicU32 = AtomicU32::new(0);
 static SCAN_REQ: AtomicU32 = AtomicU32::new(0);
 static CONN_STATE: AtomicU32 = AtomicU32::new(WIFI_ST_OFF);
 static SCAN_STATE: AtomicU32 = AtomicU32::new(SCAN_IDLE);
@@ -362,6 +367,120 @@ fn note_connected_ssid(controller: &WifiController<'static>) {
     }
 }
 
+// --- Saved station credentials (SD root file WIFI.CFG) ---
+// Loaded by the controller at start (auto-connect after reboot),
+// overwritten by every new /config save, erased by
+// POST /config/forget. Format: magic(8) + ssid_len(1) + ssid +
+// pwd_len(1) + password. All SD access goes through the sd_ops
+// queue (main loop owns the card); sequences hold the ops lock.
+const CRED_PATH: &[u8] = b"WIFI.CFG";
+const CRED_MAGIC: &[u8; 8] = b"MIRUIW1\0";
+
+enum SavedCreds {
+    Found(Credentials),
+    NotFound,
+    Retryable,
+}
+
+async fn ops_exec_retry(op: u32, path: &[u8], data: &[u8], want: u32) -> (u32, u32) {
+    for _ in 0..100 {
+        let r = crate::logic::sd_ops::execute(op, path, b"", 0, data, want).await;
+        if r.0 != crate::logic::sd_ops::RESP_BUSY {
+            return r;
+        }
+        Timer::after_millis(10).await;
+    }
+    (crate::logic::sd_ops::RESP_BUSY, 0)
+}
+
+fn creds_to_bytes(cred: &Credentials, out: &mut [u8; 106]) -> usize {
+    let sl = cred.ssid_len as usize;
+    let pl = cred.password_len as usize;
+    out[..8].copy_from_slice(CRED_MAGIC);
+    out[8] = cred.ssid_len;
+    out[9..9 + sl].copy_from_slice(&cred.ssid[..sl]);
+    let po = 9 + sl;
+    out[po] = cred.password_len;
+    out[po + 1..po + 1 + pl].copy_from_slice(&cred.password[..pl]);
+    po + 1 + pl
+}
+
+fn creds_from_bytes(b: &[u8]) -> Option<Credentials> {
+    if b.len() < 10 || &b[..8] != CRED_MAGIC {
+        return None;
+    }
+    let sl = b[8] as usize;
+    if sl == 0 || sl > 32 || 9 + sl >= b.len() {
+        return None;
+    }
+    let pl = b[9 + sl] as usize;
+    if pl > 64 || 10 + sl + pl > b.len() {
+        return None;
+    }
+    let mut c = Credentials {
+        ssid: [0; 32],
+        ssid_len: sl as u8,
+        password: [0; 64],
+        password_len: pl as u8,
+    };
+    c.ssid[..sl].copy_from_slice(&b[9..9 + sl]);
+    c.password[..pl].copy_from_slice(&b[10 + sl..10 + sl + pl]);
+    Some(c)
+}
+
+async fn save_credentials(cred: &Credentials) {
+    use crate::logic::sd_ops as ops;
+    let mut buf = [0u8; 106];
+    let n = creds_to_bytes(cred, &mut buf);
+    ops::acquire_seq().await;
+    let (c1, _) = ops_exec_retry(ops::OP_WRITE_BEGIN, CRED_PATH, &[], 0).await;
+    ops::release_result();
+    let mut codes = (c1, 0u32, 0u32);
+    if c1 == 0 {
+        let (c2, _) = ops_exec_retry(ops::OP_WRITE_CHUNK, b"", &buf[..n], 0).await;
+        ops::release_result();
+        codes.1 = c2;
+        if c2 == 0 {
+            let (c3, _) = ops_exec_retry(ops::OP_WRITE_FINISH, b"", &[], 0).await;
+            ops::release_result();
+            codes.2 = c3;
+        }
+    }
+    ops::release_seq();
+    println!(
+        "[WIFI] credentials saved to SD WIFI.CFG (begin={} chunk={} finish={})",
+        codes.0, codes.1, codes.2
+    );
+}
+
+async fn load_saved_credentials() -> SavedCreds {
+    use crate::logic::sd_ops as ops;
+    ops::acquire_seq().await;
+    let (code, len) = ops_exec_retry(ops::OP_READ, CRED_PATH, &[], 256).await;
+    let parsed = if code == 0 {
+        creds_from_bytes(ops::response_bytes(len))
+    } else {
+        None
+    };
+    ops::release_result();
+    ops::release_seq();
+    match (code, parsed) {
+        (0, Some(cred)) => SavedCreds::Found(cred),
+        (0, None) => SavedCreds::NotFound,
+        (4, _) => SavedCreds::NotFound,
+        _ => SavedCreds::Retryable,
+    }
+}
+
+async fn forget_saved_credentials() {
+    use crate::logic::sd_ops as ops;
+    ops::acquire_seq().await;
+    let (code, _) = ops_exec_retry(ops::OP_DELETE, CRED_PATH, &[], 0).await;
+    ops::release_result();
+    ops::release_seq();
+    println!("[WIFI] saved credentials forgotten (delete code={})", code);
+}
+
 #[embassy_executor::task]
 async fn wifi_controller(mut controller: WifiController<'static>, sta_stack: Stack<'static>) {
     // `start` applied AP+STA already; mirror that here.
@@ -371,6 +490,8 @@ async fn wifi_controller(mut controller: WifiController<'static>, sta_stack: Sta
     let mut failed = false;
     let mut need_connect = false;
     let mut retry_ticks: u32 = 0;
+    let mut saved_load_pending = true;
+    let mut saved_load_ticks: u32 = 25;
     set_state(WIFI_ST_AP_ON);
     println!("[WIFI] controller task started (AP on)");
 
@@ -399,6 +520,19 @@ async fn wifi_controller(mut controller: WifiController<'static>, sta_stack: Sta
             _ => {}
         }
 
+        if FORGET_PENDING.swap(0, Ordering::Relaxed) != 0 {
+            println!("[WIFI] forget requested: clearing saved credentials");
+            forget_saved_credentials().await;
+            last_cred = None;
+            connected = false;
+            failed = false;
+            need_connect = false;
+            retry_ticks = 0;
+            saved_load_pending = false;
+            set_connected_ssid("");
+            apply_config(&mut controller, ap_enabled, None);
+        }
+
         if CRED_PENDING.swap(0, Ordering::Relaxed) != 0 {
             // SAFETY: http task wrote the mailbox synchronously
             // before raising the flag (module docs).
@@ -415,6 +549,31 @@ async fn wifi_controller(mut controller: WifiController<'static>, sta_stack: Sta
             let ssid = ssid_of(&cred.ssid[..cred.ssid_len as usize]);
             set_connected_ssid(ssid.as_str());
             apply_config(&mut controller, ap_enabled, last_cred);
+            saved_load_pending = false;
+            save_credentials(&cred).await;
+        }
+
+        if saved_load_pending && last_cred.is_none() {
+            saved_load_ticks = saved_load_ticks.saturating_sub(1);
+            if saved_load_ticks == 0 {
+                saved_load_ticks = 25;
+                match load_saved_credentials().await {
+                    SavedCreds::Found(cred) => {
+                        println!("[WIFI] saved credentials loaded (ssid_len={})", cred.ssid_len);
+                        last_cred = Some(cred);
+                        failed = false;
+                        connected = false;
+                        need_connect = true;
+                        retry_ticks = 0;
+                        saved_load_pending = false;
+                        let ssid = ssid_of(&cred.ssid[..cred.ssid_len as usize]);
+                        set_connected_ssid(ssid.as_str());
+                        apply_config(&mut controller, ap_enabled, last_cred);
+                    }
+                    SavedCreds::NotFound => saved_load_pending = false,
+                    SavedCreds::Retryable => {}
+                }
+            }
         }
 
         if SCAN_REQ.swap(0, Ordering::Relaxed) != 0 {
@@ -716,18 +875,21 @@ async fn http_server(ap_stack: Stack<'static>, sta_stack: Stack<'static>) {
                 HttpBody::Dynamic(status_json()),
             )
         } else if request.starts_with(b"GET /api/fs/") || request.starts_with(b"POST /api/fs/") {
+            crate::logic::sd_ops::acquire_seq().await;
             let (h, b, rel) = handle_fs_request(&request[..length]).await;
             release_fs = rel;
             is_fs = true;
             (h, b)
         } else {
-            let stored = process_request(&request[..length]);
+            let kind = process_request(&request[..length]);
             (
                 String::from(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n",
                 ),
-                HttpBody::Static(if stored {
+                HttpBody::Static(if kind == 1 {
                     CONFIG_SAVED_HTML
+                } else if kind == 2 {
+                    FORGOT_HTML
                 } else if request.starts_with(b"GET /files") {
                     FILES_HTML
                 } else {
@@ -748,6 +910,9 @@ async fn http_server(ap_stack: Stack<'static>, sta_stack: Stack<'static>) {
         let _ = socket.write_all(header.as_bytes()).await;
         let _ = socket.write_all(body.as_bytes()).await;
         let _ = socket.flush().await;
+        if is_fs {
+            crate::logic::sd_ops::release_seq();
+        }
         if release_fs {
             println!("[WIFI] fs response sent");
         }
@@ -1023,13 +1188,21 @@ fn request_complete(request: &[u8]) -> bool {
 }
 
 /// POST /config handler: parse the form, stash credentials in the
-/// mailbox synchronously, then raise `CRED_PENDING`.
-fn process_request(request: &[u8]) -> bool {
+/// mailbox synchronously, then raise `CRED_PENDING` (the controller
+/// persists them to SD and connects). POST /config/forget raises
+/// `FORGET_PENDING` instead. Returns 1 = saved, 2 = forgotten,
+/// 0 = not a config request.
+fn process_request(request: &[u8]) -> u8 {
     let Some(header_end) = find_bytes(request, b"\r\n\r\n") else {
-        return false;
+        return 0;
     };
+    if request.starts_with(b"POST /config/forget ") {
+        FORGET_PENDING.store(1, Ordering::Relaxed);
+        println!("[WIFI] HTTP forget requested");
+        return 2;
+    }
     if !request.starts_with(b"POST /config ") {
-        return false;
+        return 0;
     }
     let body = &request[header_end + 4..];
     let mut cred = Credentials {
@@ -1039,24 +1212,21 @@ fn process_request(request: &[u8]) -> bool {
         password_len: 0,
     };
     let Some(ssid_len) = form_value(body, b"wifi_ssid", &mut cred.ssid) else {
-        return false;
+        return 0;
     };
     cred.ssid_len = ssid_len as u8;
     if ssid_len == 0 {
-        return false;
+        return 0;
     }
     let Some(pwd_len) = form_value(body, b"wifi_password", &mut cred.password) else {
-        return false;
+        return 0;
     };
     cred.password_len = pwd_len as u8;
     // SAFETY: synchronous mailbox write before the flag raise.
     unsafe { MAILBOX_CRED = cred };
     CRED_PENDING.store(1, Ordering::Relaxed);
-    println!(
-        "[WIFI] HTTP config saved, ssid_len={}, password_len={}",
-        cred.ssid_len, cred.password_len
-    );
-    true
+    println!("[WIFI] HTTP config saved, ssid_len={}, password_len={}", cred.ssid_len, cred.password_len);
+    1
 }
 
 fn form_value(body: &[u8], key: &[u8], output: &mut [u8]) -> Option<usize> {
@@ -1227,6 +1397,7 @@ button:active{background:#4d7c9f}button.secondary{background:#4d7c9f}
 <label>目标 WiFi 名称</label><input name="wifi_ssid" maxlength="32" placeholder="例如：家庭 WiFi" autocomplete="off">
 <label>WiFi 密码（开放网络可留空）</label><input name="wifi_password" type="password" maxlength="64" autocomplete="off">
 <button type="submit">保存并连接</button></form>
+<form method="post" action="/config/forget"><p class="muted">保存新网络会覆盖已保存的旧网络；清除会删除保存的网络并断开当前连接。</p><button type="submit">清除已保存 WiFi（忘记网络）</button></form>
 <div class="card"><b>使用说明</b><p>点击扫描列表中的网络可自动填入名称。提交后设备会尝试连接该网络，状态见上方。</p></div>
 <div class="card"><h2>SD 文件管理</h2><p>远程浏览、上传、编辑 SD 卡里的文件（需要设备 WiFi 页上的令牌）。</p><p><a href="/files">打开文件管理页</a></p></div>
 <script>
@@ -1313,4 +1484,5 @@ async function fmMkdir(){const n=prompt('文件夹名称');if(!n)return;try{fmEr
 </html>
 "##.as_bytes();
 
-const CONFIG_SAVED_HTML: &[u8] = r##"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>配置已保存</title><style>body{font-family:system-ui,sans-serif;max-width:600px;margin:60px auto;padding:24px;background:#f4f7fb;color:#14253a}.card{background:white;border-radius:18px;padding:28px;text-align:center}a{color:#25415f}</style><div class="card"><h1>配置已保存</h1><p>设备已经接受配置，正在尝试连接目标 WiFi。</p><p><a href="/">返回配置页面</a></p></div></html>"##.as_bytes();
+const CONFIG_SAVED_HTML: &[u8] = r##"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>配置已保存</title><style>body{font-family:system-ui,sans-serif;max-width:600px;margin:60px auto;padding:24px;background:#f4f7fb;color:#14253a}.card{background:white;border-radius:18px;padding:28px;text-align:center}a{color:#25415f}</style><div class="card"><h1>配置已保存</h1><p>已存入设备，重启后自动连接该网络。正在尝试连接目标 WiFi。</p><p><a href="/">返回配置页面</a></p></div></html>"##.as_bytes();
+const FORGOT_HTML: &[u8] = r##"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>已清除</title><style>body{font-family:system-ui,sans-serif;max-width:600px;margin:60px auto;padding:24px;background:#f4f7fb;color:#14253a}.card{background:white;border-radius:18px;padding:28px;text-align:center}a{color:#25415f}</style><div class="card"><h1>已清除</h1><p>保存的 WiFi 已删除，设备已断开该网络。</p><p><a href="/">返回配置页面</a></p></div></html>"##.as_bytes();

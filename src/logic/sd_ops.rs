@@ -171,6 +171,23 @@ pub fn release_result() {
     let _ = REQ_STATE.compare_exchange(ST_DONE, ST_IDLE, Ordering::Relaxed, Ordering::Relaxed);
 }
 
+/// Serializes multi-op sequences (upload begin/chunk/finish,
+/// credential save to SD) between the HTTP task and the WiFi
+/// controller: the single request slot only excludes concurrent
+/// single ops, not interleaved sequences sharing one writer
+/// session. Held across a whole sequence by its owner.
+static SEQ_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub async fn acquire_seq() {
+    while SEQ_LOCK.swap(true, Ordering::Relaxed) {
+        Timer::after_millis(2).await;
+    }
+}
+
+pub fn release_seq() {
+    SEQ_LOCK.store(false, Ordering::Relaxed);
+}
+
 /// Response byte slices (valid until [`release_result`]).
 pub fn response_bytes(len: u32) -> &'static [u8] {
     let n = (len as usize).min(READ_MAX);
