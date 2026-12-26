@@ -247,13 +247,17 @@ pub fn init(peripherals: Peripherals) -> BoardPeripherals {
 
     // (1) Internal heaps FIRST (plan §4.6a deviation from esp_slint's
     // PSRAM-first order; see module docs). The main region is sized
-    // 64 KiB (128 KiB internal total) so the lazy WiFi bring-up fits:
+    // 96 KiB (160 KiB internal total) so the lazy WiFi bring-up fits:
     // esp-radio needs ~50-60 KiB beyond the ~60 KiB UI baseline.
     // (72/80 KiB were tried first: with the WiFi driver's BSS the
     // main stack fell under esp-hal's 8 KiB assert / boot-guard
     // write; HTTP+DHCP buffers live in PSRAM for the same reason.)
+    // The extra 32 KiB over the original 64 KiB sizing is the former
+    // display CHUNK_BUF, moved to PSRAM (ffe31de): _bss_end lands
+    // where it was before that move, so stack-guard geometry is
+    // unchanged from the proven baseline while free heap grows.
     esp_alloc::heap_allocator!(#[ram(reclaimed)] size: 64 * 1024);
-    esp_alloc::heap_allocator!(size: 64 * 1024);
+    esp_alloc::heap_allocator!(size: 96 * 1024);
 
     // (2) PSRAM heap (octal mode), mirroring esp_slint board/mod.rs:35-42.
     esp_alloc::psram_allocator!(
