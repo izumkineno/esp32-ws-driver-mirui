@@ -2,8 +2,8 @@
 //!
 //! Owns the PSRAM frame queue between the decode tick (producer,
 //! CPU0 logic) and the embassy output task (consumer): queue
-//! storage/atomics, the circular DMA ring (static BSS, never
-//! stopped so BCK/LRCK and the PCM5101 PLL stay locked), and
+//! storage/atomics, the circular DMA ring (PSRAM-backed,
+//! never stopped so BCK/LRCK and the PCM5101 PLL stay locked), and
 //! `audio_out_task` itself (I2S TX init + feeder loop).
 //!
 //! Producer API (called from the decode tick only):
@@ -39,9 +39,9 @@ fn alloc_psram<T>(layout: alloc::alloc::Layout) -> *mut T {
 /// the decode side's PCM scratch (`logic::mp3` PCM_MAX).
 pub const FRAME_WORDS: usize = 2304;
 const FRAME_Q: usize = 32;
-/// Circular DMA ring: RING_SLOTS x SLOT_BYTES (~93 ms total;
-/// halved from 16 slots to free 32 KiB of .bss for main-stack
-/// headroom — see logic::mp3 stack-guard note).
+/// Circular DMA ring: RING_SLOTS x SLOT_BYTES payload (~186 ms
+/// total at 44100 Hz stereo16; halved from 16 slots for
+/// main-stack headroom — see logic::mp3 stack-guard note).
 /// Descriptors chain in a loop (last.next = first, suc_eof =
 /// false) so one `write` circulates forever and the I2S clocks
 /// never stop. The feeder refills each slot while it is still
@@ -49,10 +49,16 @@ const FRAME_Q: usize = 32;
 /// at 44100*4 B/s). TEMP-ASSISTANT-AUDIO trial rate/format:
 /// aimindseye Assistant ESP-IDF i2s_std Philips (see
 /// audio_out_task); the feeder math assumes stereo16 frames.
+/// Storage uses SLOT_STRIDE per slot (4096); SLOT_BYTES (4092)
+/// stays the descriptor/payload length and feeder timeline
+/// unit, so storage (RING_BYTES) and timeline extent
+/// (RING_PAYLOAD_BYTES) differ by the per-slot padding.
 pub const I2S_RATE_HZ: u32 = 44100;
 const RING_SLOTS: usize = 8;
 const SLOT_BYTES: usize = 4092;
-const RING_BYTES: usize = RING_SLOTS * SLOT_BYTES;
+const SLOT_STRIDE: usize = 4096;
+const RING_BYTES: usize = RING_SLOTS * SLOT_STRIDE;
+const RING_PAYLOAD_BYTES: usize = RING_SLOTS * SLOT_BYTES;
 /// Guard ahead of the playhead: 7 slots ≈162 ms. Must exceed
 /// the worst feeder starvation during decode bursts (~150-180 ms
 /// on the same executor) or the catch-up skip fires and the DMA
@@ -140,7 +146,9 @@ pub(crate) fn queue_depth() -> u32 {
 /// the DMA transmits the slots forever. esp-hal 1.3 removed
 /// the circular write API, hence this hand-rolled DmaTxBuffer
 /// (same shape as esp-hal's own DmaLoopBuf, but a ring).
-/// Storage is static (the transfer is leaked, never stopped).
+/// Storage is PSRAM-backed, lazy-allocated once and never
+/// freed (the transfer is leaked, never stopped); the
+/// descriptors stay in DRAM.
 struct RingTxBuf {
     descs: *mut DmaDescriptor,
     buf: *mut u8,
@@ -152,16 +160,59 @@ static mut RING_DESCS: RingDescs = RingDescs([DmaDescriptor::EMPTY; RING_SLOTS])
 
 #[repr(align(16))]
 struct RingData([u8; RING_BYTES]);
-static mut RING_DATA: RingData = RingData([0; RING_BYTES]);
+static mut RING_DATA_PTR: *mut RingData = core::ptr::null_mut();
+
+/// Lazy one-shot PSRAM accessor for the ring data (same
+/// pattern as `drivers::display::chunk_buf`): allocated on
+/// first call, never freed. `RingData` is `align(16)`, so the
+/// base (and every SLOT_STRIDE slot) keeps DMA alignment.
+/// Callers hold only the raw pointer, never a reference to
+/// the big slice. Single-threaded at `RingTxBuf::new` (audio
+/// task init, before DMA starts).
+fn ring_data_ptr() -> *mut u8 {
+    unsafe {
+        let slot = core::ptr::addr_of_mut!(RING_DATA_PTR);
+        if (*slot).is_null() {
+            *slot = crate::esp::board::alloc_psram_slice::<RingData>(1).as_mut_ptr();
+        }
+        (*slot).cast::<u8>()
+    }
+}
+
+/// Flush `[ptr, ptr+len)` from CPU DCache to PSRAM so GDMA
+/// (reads physical memory, bypassing DCache) sees feeder
+/// writes. Public path: `esp_hal::dma::aligned::DmaAlignedMut`
+/// (`pub mod aligned`, dma/mod.rs:74; `writeback`,
+/// dma/aligned.rs:211 — `#[instability::unstable]`, enabled by
+/// this crate's esp-hal `unstable` feature). This is the exact
+/// call esp-hal's own TX buffers make in `prepare()`
+/// (`DmaLoopBuf`: `self.buffer.writeback()`,
+/// dma/buffers/mod.rs:1943); internally it gates on
+/// `region_needs_cache_op` (PSRAM counts) then calls
+/// `soc::cache_writeback_addr` — `esp_hal::soc` itself is a
+/// private module (lib.rs:481 `mod soc`), so the wrapper is
+/// the only app-reachable route.
+///
+/// SAFETY (caller): range is CPU-written PSRAM ring storage
+/// at SLOT_STRIDE slot starts (the same addresses the DMA
+/// descriptors already require); writeback-only use discards
+/// nothing, so neighbouring cachelines are safe.
+fn ring_writeback(ptr: *mut u8, len: usize) {
+    let slice = unsafe { core::slice::from_raw_parts_mut(ptr, len) };
+    let mut aligned =
+        unsafe { esp_hal::dma::aligned::DmaAlignedMut::new_unchecked(slice) };
+    aligned.writeback();
+}
 
 impl RingTxBuf {
     fn new() -> Self {
         let descs = core::ptr::addr_of_mut!(RING_DESCS).cast::<DmaDescriptor>();
-        let buf = core::ptr::addr_of_mut!(RING_DATA).cast::<u8>();
+        let buf = ring_data_ptr();
         for i in 0..RING_SLOTS {
-            // SAFETY: statics taken exactly once, before DMA starts.
+            // SAFETY: descriptors static, data lazy PSRAM; taken
+            // exactly once, before DMA starts.
             let d = unsafe { &mut *descs.add(i) };
-            d.buffer = unsafe { buf.add(i * SLOT_BYTES) };
+            d.buffer = unsafe { buf.add(i * SLOT_STRIDE) };
             d.next = unsafe { descs.add((i + 1) % RING_SLOTS) };
             d.set_owner(Owner::Dma);
             d.set_suc_eof(false);
@@ -177,9 +228,12 @@ unsafe impl DmaTxBuffer for RingTxBuf {
     type Final = Self;
 
     fn prepare(&mut self) -> Preparation {
+        // Flush the pre-write fill: esp-hal's own TX buffers
+        // writeback in prepare(); the channel path only fences.
+        ring_writeback(self.buf, RING_BYTES);
         Preparation {
             start: self.descs,
-            accesses_psram: false,
+            accesses_psram: true,
             burst_align: None,
             check_owner: Some(false),
             auto_write_back: false,
@@ -310,12 +364,16 @@ pub async fn audio_out_task(
         if filled == 0 {
             QEMPTY.fetch_add(1, Ordering::Relaxed);
         }
+        // Flush this slot to PSRAM before DMA reaches it:
+        // feeder refills bypass write()/prepare() entirely.
+        // Stride range keeps the tail cacheline whole.
+        ring_writeback(dst.as_mut_ptr(), SLOT_STRIDE);
     };
 
     for i in 0..RING_SLOTS {
-        // SAFETY: DMA not started yet; the storage is static.
+        // SAFETY: DMA not started yet; slots are in PSRAM ring storage.
         let dst = unsafe {
-            core::slice::from_raw_parts_mut(ring_base.add(i * SLOT_BYTES), SLOT_BYTES)
+            core::slice::from_raw_parts_mut(ring_base.add(i * SLOT_STRIDE), SLOT_BYTES)
         };
         fill_slot(dst);
     }
@@ -345,7 +403,7 @@ pub async fn audio_out_task(
     // 22050 Hz switch logged OK but produced silence —
     // reverted; rate adaptation needs another route.)
     let t0 = Instant::now();
-    let mut filled_until = RING_BYTES as u64;
+    let mut filled_until = RING_PAYLOAD_BYTES as u64;
     let mut prev_feed = Instant::now();
     loop {
         embassy_time::Timer::after_millis(5).await;
@@ -362,13 +420,13 @@ pub async fn audio_out_task(
             // sequentially (zero-pads when the queue is empty).
             let cur = playhead - (playhead % SLOT_BYTES as u64);
             let mut pos = cur + SLOT_BYTES as u64;
-            let end = cur + RING_BYTES as u64;
+            let end = cur + RING_PAYLOAD_BYTES as u64;
             while pos < end {
                 let idx = ((pos / SLOT_BYTES as u64) % RING_SLOTS as u64) as usize;
                 // SAFETY: slot at cur is playing and skipped;
                 // slots ahead are still in the future.
                 let dst = unsafe {
-                    core::slice::from_raw_parts_mut(ring_base.add(idx * SLOT_BYTES), SLOT_BYTES)
+                    core::slice::from_raw_parts_mut(ring_base.add(idx * SLOT_STRIDE), SLOT_BYTES)
                 };
                 fill_slot(dst);
                 pos += SLOT_BYTES as u64;
@@ -386,9 +444,9 @@ pub async fn audio_out_task(
         while filled_until < target {
             let idx = ((filled_until / SLOT_BYTES as u64) % RING_SLOTS as u64) as usize;
             // SAFETY: slot idx starts playing >= GUARD_SLOTS
-            // slots from now; the ring storage is static.
+            // slots from now; the ring storage is PSRAM-backed.
             let dst = unsafe {
-                core::slice::from_raw_parts_mut(ring_base.add(idx * SLOT_BYTES), SLOT_BYTES)
+                core::slice::from_raw_parts_mut(ring_base.add(idx * SLOT_STRIDE), SLOT_BYTES)
             };
             fill_slot(dst);
             filled_until += SLOT_BYTES as u64;
