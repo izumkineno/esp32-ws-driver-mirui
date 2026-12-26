@@ -16,8 +16,19 @@
 | `debug_cmd` | `cmd∈page\|mp3\|ap\|loglevel\|clearlog`，`arg?` | 白名单校验在 PC 侧先行，不合规不发请求；`POST /api/debug/cmd` 表单 |
 | `debug_restart` | `confirm:true`（必填），`force?` | `confirm!=true` 直接报错不发请求；`POST /api/debug/reboot`，409 busy_mp3 转为错误文本 |
 | `debug_logfile_search` | `keyword`，`context?=2`，`max_hits?=20` | 经文件接口分块（8KiB）下载 SD 根 `DEBUG.LOG` 到 `.cache/DEBUG.LOG`（上限 1MiB），按 list 的 size 判断缓存新鲜度，本地 grep 带上下文返回 |
+| `debug_tap` | `x` `y`（0..359，必填） | 在面板坐标（360×360）注入一次点击：`POST /api/debug/cmd` 表单 `cmd=touch&x&y` |
+| `debug_drag` | `x0` `y0` `x1` `y1`（0..359，必填），`fling_vy?`（-2600..2600） | 注入拖拽：`cmd=touch&x&y&x2&y2`；`fling_vy` 提供时才带 `fling=` 字段（px/s，有符号） |
+| `debug_screenshot` | `max_w?`（90..360，默认 360） | 截取新帧 360×360 面板画面：经 `/api/debug/shot` 分块（32×8KiB）组装，校验快照代次 `gen` 一致（不一致自动重抓，最多 2 次），返回 PNG 图片块 + 文本摘要（`page=N 360x360 gen=G png=NB coords=panel-360-space`）；`max_w<360` 时对像素值做最近邻降采样，坐标仍为 360 空间 |
 
 所有工具错误都以 `isError=true` 的文本返回，服务器进程不退出。
+
+## 远程 UI 交互
+
+闭环：`debug_screenshot` 看清当前页面/控件位置 → `debug_tap`/`debug_drag` 在面板坐标下发操作 → 等待至少 300ms 让界面稳定（动画/页面切换）→ 再 `debug_screenshot` 验证结果，必要时用 `debug_status`/`debug_logs` 交叉确认。
+
+- 坐标空间：面板 360×360，`x`/`y` 均为 0..359（左上角原点）；截图即使传 `max_w` 降采样，坐标仍以 360 空间为准。
+- 代价：每次截图约 1–3 秒（设备端取新帧 + 32 个 8KiB 分块 + PNG 编码），操作前后各一帧即数秒级，不要高频连拍。
+- 安全：截图与触摸注入均走 token 门禁（`X-Token`）；交互期间不要同时触摸物理面板（注入与真手势会互相干扰）；SD 列表等行点击在真机上约有 180ms 按压反馈才激活，截图等待需覆盖这段时间。
 
 ## 配置
 
@@ -75,4 +86,6 @@ python3 tools/mcp-debug/selftest.py
 本地起内存假设备（stub 实现全部契约端点 + 文件接口，端口 18099），子进程拉起
 `server.py`，覆盖 initialize/ping/tools-list/status、logs 两页续拉与 gap、
 过滤、cmd 白名单与转发、restart 未 confirm 被拒、logfile_search 命中与缓存复用，
-断言后打印 PASS/FAIL 并自退（无后台进程残留）。
+断言后打印 PASS/FAIL 并自退（无后台进程残留）。另覆盖 tap/drag 参数校验与表单转发、
+`/api/debug/shot` 分块组装与 PNG 解码（首行红/绿/蓝/白/黑）、`max_w` 降采样、
+代次中途变化时的自动重抓（工具总数 8）。

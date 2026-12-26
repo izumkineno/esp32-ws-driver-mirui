@@ -14,12 +14,16 @@ Config (first match wins per field):
   > defaults hosts=["192.168.4.1"], token=""
 """
 
+import base64
+import binascii
 import json
 import os
+import struct
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 
 # Windows proxy hijack: a system/user HTTP proxy happily swallows requests
 # to 192.168.* LAN addresses. Clear proxy env at startup and force an empty
@@ -36,6 +40,11 @@ TIMEOUT_S = 6
 LOGFILE_NAME = "DEBUG.LOG"
 LOGFILE_CAP = 1024 * 1024
 FS_CHUNK = 8192  # device /api/fs/read caps len at 8192
+
+SHOT_W = 360
+SHOT_H = 360
+SHOT_TOTAL = 259200  # 360*360*2 RGB565 bytes
+SHOT_CHUNK = 8192  # device /api/debug/shot caps len at 8192
 
 SERVER_NAME = "mirui-debug"
 SERVER_VERSION = "0.1"
@@ -428,6 +437,217 @@ def tool_logfile_search(sess, args):
     return "\n".join(out)
 
 
+# --------------------------------------------------------------------------
+# Remote UI interaction: touch injection + screenshot
+# --------------------------------------------------------------------------
+#
+# Framebuffer byte order (RGB565Swapped): byte0 in memory is the pixel's
+# HIGH byte (big-endian u16). Evidence in ../mirui/src:
+#   render/texture.rs:212-216  pack() for RGB565Swapped byte-swaps px
+#     (((px>>8)) | ((px&0xFF)<<8)), so the packed u32's LSB = high byte;
+#   render/backends/sw/rect_fill.rs:618  format.pack(color).to_le_bytes()
+#     stores that u32 little-endian -> byte0 = LSB = high byte;
+#   render/texture/pixels.rs:208-209  explicitly px.to_be_bytes() for SWAPPED.
+# Therefore decode with ">" u16 unpack (see _png_from_rgb565).
+
+_EXP5 = tuple((v << 3) | (v >> 2) for v in range(32))
+_EXP6 = tuple((v << 2) | (v >> 4) for v in range(64))
+
+
+def _png_chunk(tag, payload):
+    crc = binascii.crc32(tag)
+    crc = binascii.crc32(payload, crc) & 0xFFFFFFFF
+    return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
+
+
+def _png_from_rgb565(data, w, h):
+    """Encode RGB565Swapped framebuffer bytes (big-endian u16, see above)
+    as a PNG (filter 0 per row, LUT expansion to RGB888). Pure stdlib."""
+    if len(data) < w * h * 2:
+        raise DeviceError("screenshot data too short: %d bytes for %dx%d" % (len(data), w, h))
+    pixels = struct.unpack(">%dH" % (w * h), data[:w * h * 2])
+    raw = bytearray()
+    exp5, exp6 = _EXP5, _EXP6
+    idx = 0
+    for _y in range(h):
+        raw.append(0)  # filter: None
+        for _x in range(w):
+            px = pixels[idx]
+            idx += 1
+            raw.append(exp5[(px >> 11) & 0x1F])
+            raw.append(exp6[(px >> 5) & 0x3F])
+            raw.append(exp5[px & 0x1F])
+    png = bytearray(b"\x89PNG\r\n\x1a\n")
+    png += _png_chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+    png += _png_chunk(b"IDAT", zlib.compress(bytes(raw), 6))
+    png += _png_chunk(b"IEND", b"")
+    return bytes(png)
+
+
+def _downscale_rgb565(data, w, h, max_w):
+    """Nearest-neighbour downscale on u16 values; aspect preserved."""
+    if max_w >= w:
+        return data, w, h
+    out_w = max_w
+    out_h = max(1, int(round(h * out_w / float(w))))
+    pixels = struct.unpack(">%dH" % (w * h), data[:w * h * 2])
+    out = []
+    for oy in range(out_h):
+        sy = oy * h // out_h
+        base = sy * w
+        for ox in range(out_w):
+            sx = ox * w // out_w
+            out.append(pixels[base + sx])
+    return struct.pack(">%dH" % len(out), *out), out_w, out_h
+
+
+def _shot_header(headers, name):
+    if headers is None:
+        return None
+    try:
+        v = headers.get(name)
+    except Exception:
+        v = None
+    if v is not None:
+        return v
+    try:
+        items = headers.items()
+    except Exception:
+        return None
+    lname = name.lower()
+    for k, v in items:
+        if k.lower() == lname:
+            return v
+    return None
+
+
+def _post_touch(sess, form, label):
+    status, _h, body = sess.device.request("POST", "/api/debug/cmd", form=form)
+    text = body.decode("utf-8", "replace").strip()
+    if status != 200:
+        raise DeviceError("POST /api/debug/cmd %s -> HTTP %d: %s" % (label, status, text[:200]))
+    return label + " -> HTTP 200: " + (text[:500] if text else "(empty body)")
+
+
+def tool_tap(sess, args):
+    x = _check_int_arg("x", args.get("x"), 0, 359)
+    y = _check_int_arg("y", args.get("y"), 0, 359)
+    form = {"cmd": "touch", "x": str(x), "y": str(y)}
+    return _post_touch(sess, form, "touch tap x=%d y=%d" % (x, y))
+
+
+def tool_drag(sess, args):
+    x0 = _check_int_arg("x0", args.get("x0"), 0, 359)
+    y0 = _check_int_arg("y0", args.get("y0"), 0, 359)
+    x1 = _check_int_arg("x1", args.get("x1"), 0, 359)
+    y1 = _check_int_arg("y1", args.get("y1"), 0, 359)
+    form = {"cmd": "touch", "x": str(x0), "y": str(y0), "x2": str(x1), "y2": str(y1)}
+    if args.get("fling_vy") is not None:
+        vy = _check_int_arg("fling_vy", args["fling_vy"], -2600, 2600)
+        form["fling"] = str(vy)
+    return _post_touch(sess, form,
+                       "touch drag x0=%d y0=%d x1=%d y1=%d fling=%s" %
+                       (x0, y0, x1, y1, form.get("fling", "-")))
+
+
+def tool_screenshot(sess, args):
+    max_w = _check_int_arg("max_w", args.get("max_w", 360), 90, 360)
+    dev = sess.device
+    data = None
+    gen = None
+    total = SHOT_TOTAL
+    w, h = SHOT_W, SHOT_H
+    for _attempt in range(3):
+        chunks = []
+        off = 0
+        gen = None
+        total = SHOT_TOTAL
+        w, h = SHOT_W, SHOT_H
+        changed = False
+        first = True
+        while off < total:
+            want = min(SHOT_CHUNK, total - off) if not first else SHOT_CHUNK
+            path = "/api/debug/shot?off=%d&len=%d" % (off, want)
+            if first:
+                path += "&fresh=1"
+            status, headers, body = dev.request("GET", path)
+            if status != 200:
+                raise DeviceError("GET %s -> HTTP %d: %s" %
+                                  (path, status, body.decode("utf-8", "replace")[:200]))
+            err = _fs_is_json_error(headers, body)
+            if err is not None:
+                raise DeviceError("GET %s -> screenshot error: %s" % (path, err))
+            cgen = _shot_header(headers, "X-Shot-Gen")
+            if first:
+                if cgen is None:
+                    raise DeviceError("GET %s -> missing X-Shot-Gen header" % path)
+                try:
+                    gen = int(cgen)
+                except (TypeError, ValueError):
+                    raise DeviceError("GET %s -> bad X-Shot-Gen %r" % (path, cgen))
+                ctotal = _shot_header(headers, "X-Shot-Total")
+                try:
+                    total = int(ctotal) if ctotal is not None else SHOT_TOTAL
+                except (TypeError, ValueError):
+                    raise DeviceError("GET %s -> bad X-Shot-Total %r" % (path, ctotal))
+                if total != SHOT_TOTAL:
+                    raise DeviceError("GET %s -> unexpected X-Shot-Total %d (want %d)" %
+                                      (path, total, SHOT_TOTAL))
+                try:
+                    cw = _shot_header(headers, "X-Shot-W")
+                    ch = _shot_header(headers, "X-Shot-H")
+                    w = int(cw) if cw is not None else SHOT_W
+                    h = int(ch) if ch is not None else SHOT_H
+                except (TypeError, ValueError):
+                    raise DeviceError("GET %s -> bad X-Shot-W/H headers" % path)
+            elif cgen is not None:
+                try:
+                    cgen_i = int(cgen)
+                except (TypeError, ValueError):
+                    cgen_i = None
+                if cgen_i is not None and cgen_i != gen:
+                    changed = True
+                    break
+            first = False
+            if not body:
+                raise DeviceError("GET %s -> empty chunk at off=%d (total=%d)" % (path, off, total))
+            chunks.append(body)
+            off += len(body)
+        if changed:
+            continue  # restart assembly with fresh=1 (max 2 restarts)
+        data = b"".join(chunks)
+        break
+    if data is None:
+        raise DeviceError("frame changed during grab")
+    if len(data) != total:
+        raise DeviceError("screenshot assembly incomplete: %d of %d bytes" % (len(data), total))
+    if w * h * 2 != total:
+        raise DeviceError("screenshot dimensions %dx%d do not match total %d" % (w, h, total))
+    page = None
+    try:
+        st = dev.get_json("/api/debug/status")
+        if isinstance(st, dict) and isinstance(st.get("page"), int) and not isinstance(st.get("page"), bool):
+            page = st["page"]
+    except Exception:
+        page = None
+    enc_data, out_w, out_h = _downscale_rgb565(data, w, h, max_w)
+    png = _png_from_rgb565(enc_data, out_w, out_h)
+    summary_parts = []
+    if page is not None:
+        summary_parts.append("page=%d" % page)
+    summary_parts.append("%dx%d" % (w, h))
+    summary_parts.append("gen=%s" % gen)
+    summary_parts.append("png=%dB" % len(png))
+    if (out_w, out_h) != (w, h):
+        summary_parts.append("image=%dx%d" % (out_w, out_h))
+    summary_parts.append("coords=panel-360-space")
+    return [
+        {"type": "text", "text": " ".join(summary_parts)},
+        {"type": "image", "data": base64.b64encode(png).decode("ascii"),
+         "mimeType": "image/png"},
+    ]
+
+
 TOOLS = {
     "debug_status": (
         "Read-only device snapshot: state, ssid/ip, page, heap/psram, cpu0/cpu1, "
@@ -480,6 +700,46 @@ TOOLS = {
              "max_hits": {"type": "integer", "default": 20, "minimum": 1, "maximum": 200},
          }},
         tool_logfile_search,
+    ),
+    "debug_tap": (
+        "Inject a tap at panel coordinates (360x360 panel space, x/y 0..359; "
+        "origin top-left). Do not touch the physical panel concurrently.",
+        {"type": "object",
+         "required": ["x", "y"],
+         "properties": {
+             "x": {"type": "integer", "minimum": 0, "maximum": 359},
+             "y": {"type": "integer", "minimum": 0, "maximum": 359},
+         }},
+        tool_tap,
+    ),
+    "debug_drag": (
+        "Inject a drag from (x0,y0) to (x1,y1) in panel coordinates "
+        "(360x360 panel space, each 0..359); optional fling_vy signed px/s "
+        "(-2600..2600) is sent as form field fling only when provided. "
+        "Do not touch the physical panel concurrently.",
+        {"type": "object",
+         "required": ["x0", "y0", "x1", "y1"],
+         "properties": {
+             "x0": {"type": "integer", "minimum": 0, "maximum": 359},
+             "y0": {"type": "integer", "minimum": 0, "maximum": 359},
+             "x1": {"type": "integer", "minimum": 0, "maximum": 359},
+             "y1": {"type": "integer", "minimum": 0, "maximum": 359},
+             "fling_vy": {"type": "integer", "minimum": -2600, "maximum": 2600},
+         }},
+        tool_drag,
+    ),
+    "debug_screenshot": (
+        "Grab a fresh 360x360 panel screenshot (panel coordinates, 360x360 "
+        "panel space; coordinates in results stay in 360-space even when "
+        "downscaled). Costs ~1-3s (32 chunks of 8KiB). Returns a PNG image "
+        "content block plus a text summary (page/gen). Do not touch the "
+        "physical panel concurrently.",
+        {"type": "object",
+         "properties": {
+             "max_w": {"type": "integer", "default": 360, "minimum": 90, "maximum": 360,
+                       "description": "Optional nearest-neighbour downscale width (90..360); height scales proportionally."},
+         }},
+        tool_screenshot,
     ),
 }
 
@@ -536,8 +796,11 @@ def handle(sess, req):
     elif method == "tools/list":
         result = tools_list_result()
     elif method == "tools/call":
-        text, is_error = call_tool(sess, params)
-        result = {"content": [{"type": "text", "text": text}], "isError": is_error}
+        content, is_error = call_tool(sess, params)
+        if isinstance(content, list):
+            result = {"content": content, "isError": is_error}
+        else:
+            result = {"content": [{"type": "text", "text": content}], "isError": is_error}
     else:
         return {"jsonrpc": "2.0", "id": req_id,
                 "error": {"code": -32601, "message": "method not found: %s" % method}}

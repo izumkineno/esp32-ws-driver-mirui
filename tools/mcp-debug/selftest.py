@@ -7,12 +7,15 @@ subprocess, drives it over stdio JSON-RPC, asserts behaviour, then tears
 everything down. Exit code 0 iff all checks pass. Stdlib only.
 """
 
+import base64
 import json
 import os
+import struct
 import subprocess
 import sys
 import threading
 import urllib.parse
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -49,7 +52,22 @@ DEBUG_LOG_BYTES = ("\n".join(
     [""]
 )).encode("utf-8")
 
-received = {"cmd": [], "reboot": 0, "fs_read": 0}
+received = {"cmd": [], "reboot": 0, "fs_read": 0, "shot": 0}
+
+# Deterministic RGB565Swapped framebuffer: byte0 = high byte (big-endian
+# u16, see server.py _png_from_rgb565 comment). First row is the canonical
+# red/green/blue/white/black sequence; rest is a simple x/y pattern.
+SHOT_W = SHOT_H = 360
+_first_row = [0xF800, 0x07E0, 0x001F, 0xFFFF, 0x0000]
+_pixels = []
+for _y in range(SHOT_H):
+    for _x in range(SHOT_W):
+        if _y == 0 and _x < len(_first_row):
+            _pixels.append(_first_row[_x])
+        else:
+            _pixels.append(((_x & 0x1F) << 11) | ((_y & 0x3F) << 5) | (_x & 0x1F))
+SHOT_FRAME = struct.pack(">%dH" % len(_pixels), *_pixels)
+shot_state = {"mode": "normal", "grab": 0, "chunk_in_grab": 0}
 
 
 class StubHandler(BaseHTTPRequestHandler):
@@ -58,11 +76,13 @@ class StubHandler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):  # keep test output clean
         pass
 
-    def _send(self, code, body, ctype="application/json"):
+    def _send(self, code, body, ctype="application/json", extra=None):
         if isinstance(body, str):
             body = body.encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", ctype)
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Connection", "close")
         self.end_headers()
@@ -122,6 +142,23 @@ class StubHandler(BaseHTTPRequestHandler):
             length = min(int(q.get("len", "8192")), 8192)
             chunk = DEBUG_LOG_BYTES[off:off + length]
             return self._send(200, chunk, "application/octet-stream")
+        if path == "/api/debug/shot":
+            received["shot"] += 1
+            off = int(q.get("off", "0"))
+            length = min(int(q.get("len", "8192")), 8192)
+            if q.get("fresh") == "1":
+                shot_state["grab"] += 1
+                shot_state["chunk_in_grab"] = 0
+            shot_state["chunk_in_grab"] += 1
+            if shot_state["mode"] == "flip_once":
+                # first grab: gen flips 41->42 after chunk0; restart grab is steady 42
+                gen = 41 if (shot_state["grab"] == 1 and shot_state["chunk_in_grab"] <= 1) else 42
+            else:
+                gen = 7
+            chunk = SHOT_FRAME[off:off + length]
+            return self._send(200, chunk, "application/octet-stream", extra={
+                "X-Shot-Gen": str(gen), "X-Shot-Total": str(len(SHOT_FRAME)),
+                "X-Shot-W": str(SHOT_W), "X-Shot-H": str(SHOT_H)})
         return self._send(404, '{"ok":false,"error":"notfound"}')
 
     def do_POST(self):
@@ -215,6 +252,29 @@ def seqs_in(text):
     return out
 
 
+def touch_count():
+    return len([c for c in received["cmd"] if c.get("cmd") == "touch"])
+
+
+def decode_png(png):
+    """Return (w, h, first_row_rgb_triples) for a filter-0 RGB PNG."""
+    assert png[:8] == b"\x89PNG\r\n\x1a\n", png[:8]
+    assert png[12:16] == b"IHDR"
+    w, h = struct.unpack(">II", png[16:24])
+    idat = b""
+    pos = 8
+    while pos < len(png):
+        ln, tag = struct.unpack(">I4s", png[pos:pos + 8])
+        if tag == b"IDAT":
+            idat += png[pos + 8:pos + 8 + ln]
+        pos += 12 + ln
+    raw = zlib.decompress(idat)
+    stride = 1 + w * 3
+    assert all(raw[y * stride] == 0 for y in range(h)), "filter bytes"
+    row = raw[1:1 + w * 3]
+    triples = [tuple(row[i:i + 3]) for i in range(0, min(w, 5) * 3, 3)]
+    return w, h, triples
+
 def main():
     stub = ThreadingHTTPServer(("127.0.0.1", PORT), StubHandler)
     thread = threading.Thread(target=stub.serve_forever, daemon=True)
@@ -251,9 +311,10 @@ def main():
 
         resp = client.request("tools/list")
         names = [t.get("name") for t in (resp.get("result") or {}).get("tools", [])]
-        check("tools/list has the 5 debug tools",
+        check("tools/list has the 8 debug tools",
               names == ["debug_status", "debug_logs", "debug_cmd",
-                        "debug_restart", "debug_logfile_search"], names)
+                        "debug_restart", "debug_logfile_search",
+                        "debug_tap", "debug_drag", "debug_screenshot"], names)
 
         is_err, text, _ = client.call("debug_status")
         check("debug_status ok via 2nd host (failover) + X-Token sent",
@@ -314,6 +375,92 @@ def main():
         check("debug_logfile_search reuses cache on size match",
               not is_err and "reused" in text and received["fs_read"] == reads_before,
               (text[:200], received["fs_read"], reads_before))
+
+        # --- touch injection -------------------------------------------------
+        expected_first = [(255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 255), (0, 0, 0)]
+
+        tc_before = touch_count()
+        for bad in ({"x": 360, "y": 0}, {"x": -1, "y": 0}, {"x": True, "y": 0}, {"x": "12", "y": 0}):
+            is_err, text, _ = client.call("debug_tap", bad)
+            check("debug_tap rejects x=%r without sending" % (bad["x"],),
+                  is_err and touch_count() == tc_before, text[:200])
+        is_err, text, _ = client.call("debug_drag",
+                                      {"x0": 0, "y0": 0, "x1": 10, "y1": 10, "fling_vy": 2601})
+        check("debug_drag rejects fling_vy=2601 without sending",
+              is_err and touch_count() == tc_before, text[:200])
+
+        is_err, text, _ = client.call("debug_tap", {"x": 10, "y": 20})
+        check("debug_tap reaches stub with exact fields",
+              not is_err and received["cmd"][-1] == {"cmd": "touch", "x": "10", "y": "20"},
+              (text[:200], received["cmd"][-1:]))
+
+        is_err, text, _ = client.call("debug_drag", {"x0": 1, "y0": 2, "x1": 30, "y1": 40})
+        check("debug_drag (no fling) reaches stub without fling field",
+              not is_err and received["cmd"][-1] ==
+              {"cmd": "touch", "x": "1", "y": "2", "x2": "30", "y2": "40"},
+              (text[:200], received["cmd"][-1:]))
+
+        is_err, text, _ = client.call("debug_drag",
+                                      {"x0": 1, "y0": 2, "x1": 30, "y1": 40, "fling_vy": -1200})
+        check("debug_drag with fling_vy=-1200 sends fling=-1200",
+              not is_err and received["cmd"][-1] ==
+              {"cmd": "touch", "x": "1", "y": "2", "x2": "30", "y2": "40", "fling": "-1200"},
+              (text[:200], received["cmd"][-1:]))
+
+        # --- screenshot ------------------------------------------------------
+        shots_before = received["shot"]
+        is_err, text, _ = client.call("debug_screenshot", {"max_w": 89})
+        check("debug_screenshot rejects max_w=89 without sending",
+              is_err and received["shot"] == shots_before, text[:200])
+
+        resp = client.request("tools/call", {"name": "debug_screenshot", "arguments": {}})
+        result = resp.get("result") or {}
+        content = result.get("content") or []
+        ok_blocks = (len(content) == 2 and content[0].get("type") == "text" and
+                     content[1].get("type") == "image" and content[1].get("mimeType") == "image/png")
+        check("debug_screenshot -> text+image content blocks", not result.get("isError") and ok_blocks, result.get("isError"))
+        summary = content[0].get("text", "") if content else ""
+        check("debug_screenshot summary has page/gen/coords",
+              "page=2" in summary and "gen=7" in summary and "360x360" in summary and
+              "coords=panel-360-space" in summary, summary)
+        try:
+            png = base64.b64decode(content[1]["data"])
+            pw, ph, first = decode_png(png)
+            check("debug_screenshot PNG is 360x360 with expected first row",
+                  (pw, ph) == (360, 360) and first == expected_first, (pw, ph, first))
+        except Exception as e:
+            check("debug_screenshot PNG decodes", False, repr(e))
+
+        resp = client.request("tools/call", {"name": "debug_screenshot", "arguments": {"max_w": 180}})
+        result = resp.get("result") or {}
+        content = result.get("content") or []
+        try:
+            png = base64.b64decode(content[1]["data"])
+            pw, ph, first = decode_png(png)
+            # NN 180-wide: out x=1 samples source x=2 (blue)
+            check("debug_screenshot max_w=180 -> 180x180 PNG, NN first row",
+                  not result.get("isError") and (pw, ph) == (180, 180) and
+                  first[0] == (255, 0, 0) and first[1] == (0, 0, 255), (pw, ph, first))
+        except Exception as e:
+            check("debug_screenshot max_w=180 PNG decodes", False, repr(e))
+
+        # gen flips mid-grab: implementation restarts assembly (fresh=1) and wins
+        shot_state["mode"] = "flip_once"
+        shot_state["grab"] = 0
+        shot_state["chunk_in_grab"] = 0
+        resp = client.request("tools/call", {"name": "debug_screenshot", "arguments": {}})
+        result = resp.get("result") or {}
+        content = result.get("content") or []
+        shot_state["mode"] = "normal"
+        try:
+            png = base64.b64decode(content[1]["data"])
+            pw, ph, first = decode_png(png)
+            summary = content[0].get("text", "") if content else ""
+            check("debug_screenshot gen-flip mid-grab restarts and succeeds (gen=42)",
+                  not result.get("isError") and "gen=42" in summary and
+                  (pw, ph) == (360, 360) and first == expected_first, (summary, pw, ph, first))
+        except Exception as e:
+            check("debug_screenshot gen-flip restart succeeds", False, repr(e))
 
         is_err, text, _ = client.call("no_such_tool")
         check("unknown tool -> isError text (server alive)", is_err and "no_such_tool" in text, text[:200])
