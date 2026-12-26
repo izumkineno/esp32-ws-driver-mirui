@@ -12,6 +12,10 @@ pub struct MonitorSnapshot {
     pub cpu1_pct: u8,
     pub heap_used_kib: u32,
     pub heap_total_kib: u32,
+    /// Internal SRAM gauge (statics + heap arenas used/total);
+    /// rendered on the monitor page in place of the heap row.
+    pub sram_used_kib: u32,
+    pub sram_total_kib: u32,
     pub psram_used_kib: u32,
     pub psram_total_kib: u32,
     pub flash_used_kib: u32,
@@ -161,6 +165,10 @@ pub struct MonitorModel {
     #[observe]
     pub heap_total_kib: u32,
     #[observe]
+    pub sram_used_kib: u32,
+    #[observe]
+    pub sram_total_kib: u32,
+    #[observe]
     pub psram_used_kib: u32,
     #[observe]
     pub psram_total_kib: u32,
@@ -279,6 +287,8 @@ impl MonitorModel {
             cpu1_pct: s.cpu1_pct,
             heap_used_kib: s.heap_used_kib,
             heap_total_kib: s.heap_total_kib,
+            sram_used_kib: s.sram_used_kib,
+            sram_total_kib: s.sram_total_kib,
             psram_used_kib: s.psram_used_kib,
             psram_total_kib: s.psram_total_kib,
             flash_used_kib: s.flash_used_kib,
@@ -335,6 +345,8 @@ impl MonitorModel {
         self.cpu1_pct = s.cpu1_pct;
         self.heap_used_kib = s.heap_used_kib;
         self.heap_total_kib = s.heap_total_kib;
+        self.sram_used_kib = s.sram_used_kib;
+        self.sram_total_kib = s.sram_total_kib;
         self.psram_used_kib = s.psram_used_kib;
         self.psram_total_kib = s.psram_total_kib;
         self.flash_used_kib = s.flash_used_kib;

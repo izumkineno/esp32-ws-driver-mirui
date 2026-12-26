@@ -54,6 +54,16 @@ fn used_kib(total: u32, cap: esp_alloc::MemoryCapability) -> u32 {
     total.saturating_sub(free) / 1024
 }
 
+/// Internal-SRAM gauge for the monitor page: denominator is the
+/// physical on-chip SRAM (512 KiB); numerator is everything not in
+/// the free internal heap pool (linked statics/stacks/reserved
+/// regions + heap allocations), i.e. 512 - free_internal_heap.
+fn sram_kib(heap_used_kib: u32, heap_total_kib: u32) -> (u32, u32) {
+    const SRAM_TOTAL_KIB: u32 = 512;
+    let free_internal_kib = heap_total_kib.saturating_sub(heap_used_kib);
+    (SRAM_TOTAL_KIB - free_internal_kib.min(SRAM_TOTAL_KIB), SRAM_TOTAL_KIB)
+}
+
 #[esp_rtos::main]
 async fn main(spawner: Spawner) -> ! {
     esp_println::logger::init_logger_from_env();
@@ -133,11 +143,15 @@ async fn main(spawner: Spawner) -> ! {
 
     let b_mv = battery.read_mv();
     let (b_pct, b_state) = gauge.update(b_mv);
+    let heap_used_kib = used_kib(heap_internal_total, esp_alloc::MemoryCapability::Internal);
+    let (sram_used_kib, sram_total_kib) = sram_kib(heap_used_kib, heap_internal_total / 1024);
     let initial = MonitorSnapshot {
         cpu0_pct: 0,
         cpu1_pct: 0,
-        heap_used_kib: used_kib(heap_internal_total, esp_alloc::MemoryCapability::Internal),
+        heap_used_kib,
         heap_total_kib: heap_internal_total / 1024,
+        sram_used_kib,
+        sram_total_kib,
         psram_used_kib: used_kib(psram_total, esp_alloc::MemoryCapability::External),
         psram_total_kib: psram_total / 1024,
         flash_used_kib,
@@ -319,11 +333,16 @@ async fn main(spawner: Spawner) -> ! {
             }
             let mv = battery.read_mv();
             let (pct, state) = gauge.update(mv);
+            let heap_used_kib = used_kib(heap_internal_total, esp_alloc::MemoryCapability::Internal);
+            let (sram_used_kib, sram_total_kib) =
+                sram_kib(heap_used_kib, heap_internal_total / 1024);
             let snap = MonitorSnapshot {
                 cpu0_pct: cpu0,
                 cpu1_pct: cpu1,
-                heap_used_kib: used_kib(heap_internal_total, esp_alloc::MemoryCapability::Internal),
+                heap_used_kib,
                 heap_total_kib: heap_internal_total / 1024,
+                sram_used_kib,
+                sram_total_kib,
                 psram_used_kib: used_kib(psram_total, esp_alloc::MemoryCapability::External),
                 psram_total_kib: psram_total / 1024,
                 flash_used_kib,

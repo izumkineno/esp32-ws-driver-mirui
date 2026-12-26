@@ -10,9 +10,9 @@ pub(super) struct HomeMonitor {
     #[property]
     pub cpu1: Fixed,
     #[property]
-    pub heap_used: Fixed,
+    pub sram_used: Fixed,
     #[property]
-    pub heap_total: Fixed,
+    pub sram_total: Fixed,
     #[property]
     pub psram_used: Fixed,
     #[property]
@@ -132,8 +132,8 @@ pub(crate) fn home_monitor_render(
 
     let cpu0 = demo.cpu0.to_int().max(0);
     let cpu1 = demo.cpu1.to_int().max(0);
-    let heap_used = demo.heap_used.to_int().max(0);
-    let heap_total = demo.heap_total.to_int().max(0);
+    let sram_used = demo.sram_used.to_int().max(0);
+    let sram_total = demo.sram_total.to_int().max(0);
     let psram_used = demo.psram_used.to_int().max(0);
     let psram_total = demo.psram_total.to_int().max(0);
     let flash_used = demo.flash_used.to_int().max(0);
@@ -152,7 +152,7 @@ pub(crate) fn home_monitor_render(
     // when the filesystem exposes free space (FAT32 FSInfo /
     // exFAT); capacity-only with an empty bar otherwise; no bar
     // when absent. A battery
-    let labels: [&[u8]; 7] = [b"CPU0", b"CPU1", b"HEAP", b"PSRAM", b"FLASH", b"SD", b"BATTERY"];
+    let labels: [&[u8]; 7] = [b"CPU0", b"CPU1", b"SRAM", b"PSRAM", b"FLASH", b"SD", b"BATTERY"];
     let mut y = MONITOR_ROW_Y0;
     for i in 0..7usize {
         let mut v = NumBuf::new();
@@ -175,12 +175,12 @@ pub(crate) fn home_monitor_render(
                 bar_den = 100;
             }
             2 => {
-                v.push_u32(heap_used as u32);
+                v.push_u32(sram_used as u32);
                 v.push_byte(b'/');
-                v.push_u32(heap_total as u32);
+                v.push_u32(sram_total as u32);
                 v.push_str(" KiB");
-                bar_num = heap_used;
-                bar_den = heap_total.max(1);
+                bar_num = sram_used;
+                bar_den = sram_total.max(1);
             }
             3 => {
                 v.push_u32(psram_used as u32);
