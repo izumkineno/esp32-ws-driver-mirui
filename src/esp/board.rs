@@ -131,7 +131,7 @@ pub fn board_uptime_ns() -> u64 {
 /// One-shot PSRAM slice (same pattern as `drivers::wifi`'s private
 /// helper): never freed, zero-filled so any `T: Sized` is sound to
 /// hand out as `&'static mut [T]`. Keeps big buffers out of the
-/// tight 128 KiB internal heap.
+/// tight 168 KiB internal heap.
 pub(crate) fn alloc_psram_slice<T>(len: usize) -> &'static mut [T] {
     let layout = alloc::alloc::Layout::array::<T>(len).expect("layout");
     let ptr = unsafe {
@@ -210,13 +210,13 @@ impl Plugin for PhaseLogPlugin {
 
 /// Single source of the internal heap arena addresses and byte
 /// lengths, in registration order: reclaimed (64 KiB) first, then the
-/// ordinary BSS arena (96 KiB). Never create references to the arenas;
+/// ordinary BSS arena (104 KiB). Never create references to the arenas;
 /// callers receive raw pointers only.
 pub(crate) fn internal_heaps() -> [(*mut u8, usize); 2] {
     #[ram(reclaimed)]
     static mut RECLAIMED_HEAP: core::mem::MaybeUninit<[u32; 64 * 1024 / 4]> =
         core::mem::MaybeUninit::uninit();
-    static mut BSS_HEAP: core::mem::MaybeUninit<[u32; 96 * 1024 / 4]> =
+    static mut BSS_HEAP: core::mem::MaybeUninit<[u32; 104 * 1024 / 4]> =
         core::mem::MaybeUninit::uninit();
 
     const fn parts<const N: usize>(
@@ -357,15 +357,23 @@ pub fn init(peripherals: Peripherals) -> BoardPeripherals {
 
     // (1) Internal heaps FIRST (plan §4.6a deviation from esp_slint's
     // PSRAM-first order; see module docs). The main region is sized
-    // 96 KiB (160 KiB internal total) so the lazy WiFi bring-up fits:
-    // esp-radio needs ~50-60 KiB beyond the ~60 KiB UI baseline.
+    // 104 KiB (168 KiB internal total: 64 KiB reclaimed + 104 KiB BSS)
+    // so the lazy WiFi bring-up fits: esp-radio needs ~50-60 KiB
+    // beyond the ~60 KiB UI baseline.
     // (72/80 KiB were tried first: with the WiFi driver's BSS the
     // main stack fell under esp-hal's 8 KiB assert / boot-guard
     // write; HTTP+DHCP buffers live in PSRAM for the same reason.)
-    // The extra 32 KiB over the original 64 KiB sizing is the former
-    // display CHUNK_BUF, moved to PSRAM (ffe31de): _bss_end lands
-    // where it was before that move, so stack-guard geometry is
-    // unchanged from the proven baseline while free heap grows.
+    // The first extra 32 KiB over the original 64 KiB sizing was the
+    // former display CHUNK_BUF, moved to PSRAM (ffe31de). Enlarging
+    // this arena shrinks the remainder stack 1:1: measured
+    // post-playback watermark peak is 52.9 KiB (54140 B) of the
+    // 71480 B span measured before this step. (A +24 KiB attempt,
+    // 120 KiB arena, panicked the stack guard on first MP3 decode:
+    // "Detected a write to the stack guard value on ProCpu" right
+    // after "[MP3] decoder 22784B".) This +8 KiB step to a 104 KiB
+    // arena leaves the span ~61.8 KiB, ~8.9 KiB above the measured
+    // peak. Do not enlarge further without re-measuring the
+    // post-torture watermark with >= 8 KiB margin.
     // SAFETY: the arenas from `internal_heaps` are exclusively owned by
     // the heap and registered exactly once here, before any allocation.
     for (ptr, len) in internal_heaps() {

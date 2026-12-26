@@ -91,15 +91,6 @@ struct ScanEntry {
     secured: bool,
 }
 
-impl ScanEntry {
-    const EMPTY: Self = Self {
-        ssid: [0; 33],
-        ssid_len: 0,
-        rssi: 0,
-        secured: false,
-    };
-}
-
 // --- Mailboxes and shared state (see module docs) ---
 static AP_CMD: AtomicU32 = AtomicU32::new(AP_CMD_NONE);
 static CRED_PENDING: AtomicU32 = AtomicU32::new(0);
@@ -128,7 +119,23 @@ static mut MAILBOX_CRED: Credentials = Credentials {
 };
 static mut STA_SSID: [u8; 32] = [0; 32];
 static mut STA_SSID_LEN: u8 = 0;
-static mut SCAN_ENTRIES: [ScanEntry; MAX_SCAN] = [ScanEntry::EMPTY; MAX_SCAN];
+/// Scan results, PSRAM-backed (see `scan_entries_mut`).
+static mut SCAN_ENTRIES_PTR: *mut ScanEntry = core::ptr::null_mut();
+
+/// Lazily PSRAM-allocated scan results (CPU0-only single accessor,
+/// like `sd_browser::entries_mut`): the first call allocates
+/// zero-filled PSRAM via `alloc_psram_slice`, matching the former
+/// `[ScanEntry; MAX_SCAN]` static (every field is zero bytes).
+fn scan_entries_mut() -> &'static mut [ScanEntry; MAX_SCAN] {
+    // SAFETY: CPU0-only; the pointer is set once and never freed.
+    unsafe {
+        let slot = core::ptr::addr_of_mut!(SCAN_ENTRIES_PTR);
+        if (*slot).is_null() {
+            *slot = crate::esp::board::alloc_psram_slice::<ScanEntry>(MAX_SCAN).as_mut_ptr();
+        }
+        &mut *(*slot).cast::<[ScanEntry; MAX_SCAN]>()
+    }
+}
 
 /// Queue an AP on/off change for the controller task.
 pub fn set_ap(on: bool) {
@@ -291,7 +298,11 @@ pub fn start(spawner: Spawner, wifi: WIFI<'static>) {
     let initial = Config::AccessPointStation(StationConfig::default(), ap_config());
     let mut controller = match WifiController::new(
         wifi,
-        ControllerConfig::default().with_initial_config(initial),
+        // Static RX buffers are an internal-only hard reservation
+        // (~1.6 KiB each); 6 is the AMPDU rx_ba_win floor.
+        ControllerConfig::default()
+            .with_static_rx_buf_num(6)
+            .with_initial_config(initial),
     ) {
         Ok(c) => c,
         Err(error) => {
@@ -316,16 +327,17 @@ pub fn start(spawner: Spawner, wifi: WIFI<'static>) {
         dns_servers: Default::default(),
     });
     let sta_net = embassy_net::Config::dhcpv4(Default::default());
+    // StackResources<3>: 2 live sockets per stack (DHCP + 1 TCP) + 1 margin.
     let (ap_stack, ap_runner) = embassy_net::new(
         ap_interface,
         ap_net,
-        mk_static!(StackResources<4>, StackResources::<4>::new()),
+        mk_static!(StackResources<3>, StackResources::<3>::new()),
         seed,
     );
     let (sta_stack, sta_runner) = embassy_net::new(
         sta_interface,
         sta_net,
-        mk_static!(StackResources<4>, StackResources::<4>::new()),
+        mk_static!(StackResources<3>, StackResources::<3>::new()),
         seed,
     );
     set_state(WIFI_ST_AP_ON);
@@ -617,11 +629,7 @@ async fn wifi_controller(mut controller: WifiController<'static>, sta_stack: Sta
                         }
                         let bytes = ap.ssid.as_str().as_bytes();
                         let len = bytes.len().min(32);
-                        let entry = unsafe {
-                            &mut *core::ptr::addr_of_mut!(SCAN_ENTRIES)
-                                .cast::<ScanEntry>()
-                                .add(count)
-                        };
+                        let entry = &mut scan_entries_mut()[count];
                         entry.ssid = [0; 33];
                         entry.ssid[..len].copy_from_slice(&bytes[..len]);
                         entry.ssid_len = len as u8;
@@ -743,15 +751,19 @@ async fn run_dhcp(stack: Stack<'static>) {
         Packet,
     };
 
-    let mut rx_metadata = [PacketMetadata::EMPTY; 8];
-    let mut tx_metadata = [PacketMetadata::EMPTY; 8];
+    // Packet metadata in leaked PSRAM slices instead of task-future
+    // arrays held across await points.
+    let rx_metadata = crate::esp::board::alloc_psram_slice::<PacketMetadata>(8);
+    rx_metadata.fill(PacketMetadata::EMPTY);
+    let tx_metadata = crate::esp::board::alloc_psram_slice::<PacketMetadata>(8);
+    tx_metadata.fill(PacketMetadata::EMPTY);
     let rx_buffer = alloc_psram_slice(1024);
     let tx_buffer = alloc_psram_slice(1024);
     let mut socket = UdpSocket::new(
         stack,
-        &mut rx_metadata,
+        rx_metadata,
         rx_buffer,
-        &mut tx_metadata,
+        tx_metadata,
         tx_buffer,
     );
     let dhcp_endpoint = IpEndpoint::new(IpAddress::v4(0, 0, 0, 0), 67);
@@ -1389,9 +1401,9 @@ fn wifi_results_json() -> String {
     let count = SCAN_COUNT.load(Ordering::Relaxed) as usize;
     let mut output = String::new();
     let _ = write!(output, "{{\"state\":{},\"count\":{},\"items\":[", state, count);
-    let base = core::ptr::addr_of!(SCAN_ENTRIES).cast::<ScanEntry>();
+    let entries = scan_entries_mut();
     for index in 0..count.min(MAX_SCAN) {
-        let entry = unsafe { &*base.add(index) };
+        let entry = &entries[index];
         if index != 0 {
             output.push(',');
         }

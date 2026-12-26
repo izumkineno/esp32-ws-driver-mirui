@@ -1,9 +1,11 @@
 //! SD file browser state machine: probe + mount, directory listing
 //! (depth-4 DirCursor stack) and a text-file paging window.
 //!
-//! Directory entries and the text window are mirrored into `static mut`
-//! buffers (CPU0 single-threaded writer/reader, mirroring the row-texture
-//! cache precedent in `ui::home`) so paint code can read names/window
+//! Directory entries and the text window are mirrored into
+//! PSRAM-backed static buffers (CPU0 single-threaded writer/reader,
+//! mirroring the row-texture cache precedent in `ui::home`; the two
+//! large mirrors are lazily PSRAM-allocated to free .bss) so paint
+//! code can read names/window
 //! bytes without borrowing the browser. The mirrors hold *copies*, so
 //! they stay valid across `Fs` sector-buffer reuse.
 //!
@@ -50,13 +52,45 @@ const EMPTY_META: EntryMeta = EntryMeta {
 
 static mut ENTRY_COUNT: u32 = 0;
 static mut DEPTH_MIRROR: u32 = 0;
-static mut ENTRIES: [EntryMeta; MAX_ENTRIES] = [EMPTY_META; MAX_ENTRIES];
+/// Entry mirror, PSRAM-backed (CPU-only access via `entries_mut`,
+/// lazily allocated after board heap registration) to free .bss.
+static mut ENTRIES_PTR: *mut EntryMeta = core::ptr::null_mut();
 static mut TEXT_NAME_BUF: [u8; TEXT_NAME_MAX] = [0; TEXT_NAME_MAX];
 static mut TEXT_NAME_LEN: u8 = 0;
-static mut TEXT_WIN: [u8; TEXT_WIN_MAX] = [0; TEXT_WIN_MAX];
+/// Text window mirror, PSRAM-backed (see `ENTRIES_PTR`).
+static mut TEXT_WIN_PTR: *mut u8 = core::ptr::null_mut();
 static mut TEXT_WIN_LEN: usize = 0;
 static mut TEXT_WIN_POS: u64 = 0;
 static mut TEXT_FILE_SIZE: u64 = 0;
+
+/// Lazily PSRAM-allocated entry mirror (CPU0-only single accessor,
+/// like `display::chunk_buf`): the first call allocates zero-filled
+/// PSRAM via `alloc_psram_slice`, matching the former all-zero
+/// `[EMPTY_META; MAX_ENTRIES]` static (EMPTY_META is all zero bytes).
+fn entries_mut() -> &'static mut [EntryMeta; MAX_ENTRIES] {
+    // SAFETY: CPU0-only; the pointer is set once and never freed.
+    unsafe {
+        let slot = core::ptr::addr_of_mut!(ENTRIES_PTR);
+        if (*slot).is_null() {
+            *slot = crate::esp::board::alloc_psram_slice::<EntryMeta>(MAX_ENTRIES).as_mut_ptr();
+        }
+        &mut *(*slot).cast::<[EntryMeta; MAX_ENTRIES]>()
+    }
+}
+
+/// Lazily PSRAM-allocated text window mirror; see [`entries_mut`]
+/// for the pattern. The helper zero-fills, matching the former
+/// `[0; TEXT_WIN_MAX]` static.
+fn text_win_mut() -> &'static mut [u8; TEXT_WIN_MAX] {
+    // SAFETY: CPU0-only; the pointer is set once and never freed.
+    unsafe {
+        let slot = core::ptr::addr_of_mut!(TEXT_WIN_PTR);
+        if (*slot).is_null() {
+            *slot = crate::esp::board::alloc_psram_slice::<u8>(TEXT_WIN_MAX).as_mut_ptr();
+        }
+        &mut *(*slot).cast::<[u8; TEXT_WIN_MAX]>()
+    }
+}
 
 /// Number of entries in the current directory listing (0 when unmounted).
 pub fn entry_count() -> u32 {
@@ -82,8 +116,8 @@ pub fn entry_name(i: u32) -> &'static [u8] {
     }
     // SAFETY: CPU0-only; entries buffer outlives the firmware.
     unsafe {
-        let base = core::ptr::addr_of!(ENTRIES) as *const EntryMeta;
-        let meta = &*base.add(i as usize);
+        let entries = entries_mut();
+        let meta = &entries[i as usize];
         core::slice::from_raw_parts(meta.name.as_ptr(), meta.len as usize)
     }
 }
@@ -95,8 +129,7 @@ pub fn entry_kind(i: u32) -> u8 {
     }
     // SAFETY: CPU0-only access.
     unsafe {
-        let base = core::ptr::addr_of!(ENTRIES) as *const EntryMeta;
-        (*base.add(i as usize)).kind
+        entries_mut()[i as usize].kind
     }
 }
 
@@ -117,7 +150,7 @@ pub fn text_window() -> (&'static [u8], u64, u64) {
         let len = core::ptr::addr_of!(TEXT_WIN_LEN).read();
         let pos = core::ptr::addr_of!(TEXT_WIN_POS).read();
         let size = core::ptr::addr_of!(TEXT_FILE_SIZE).read();
-        let ptr = core::ptr::addr_of!(TEXT_WIN) as *const u8;
+        let ptr = text_win_mut().as_ptr();
         (core::slice::from_raw_parts(ptr, len), pos, size)
     }
 }
@@ -130,7 +163,7 @@ fn set_entry_count(n: u32) {
 fn clear_mirror() {
     // SAFETY: CPU0-only writer.
     unsafe {
-        core::ptr::addr_of_mut!(ENTRIES).write([EMPTY_META; MAX_ENTRIES]);
+        *entries_mut() = [EMPTY_META; MAX_ENTRIES];
         core::ptr::addr_of_mut!(ENTRY_COUNT).write(0);
     }
 }
@@ -350,7 +383,7 @@ impl SdBrowser {
         }
         // SAFETY: CPU0-only writer; mirror fully rebuilt before publish.
         unsafe {
-            core::ptr::addr_of_mut!(ENTRIES).write(metas);
+            *entries_mut() = metas;
             core::ptr::addr_of_mut!(ENTRY_COUNT).write(count as u32);
         }
         sync_depth_mirror(self.depth);
@@ -387,7 +420,7 @@ impl SdBrowser {
     }
 
     /// (Re)load the static text window at `win_pos`: seek, then up to
-    /// 4 sector fills copied into `TEXT_WIN` before each reuse of the
+    /// 4 sector fills copied into `text_win_mut()` before each reuse of the
     /// shared sector buffer. Errors/zero fills leave a short window.
     fn load_text_window(&mut self) -> bool {
         let loaded = self.loaded_pos == self.win_pos && self.text_cur.is_some();
@@ -438,7 +471,7 @@ impl SdBrowser {
         }
         // SAFETY: CPU0-only writer; window slice published after copy.
         unsafe {
-            let buf = &mut *core::ptr::addr_of_mut!(TEXT_WIN);
+            let buf = text_win_mut();
             buf[..len].copy_from_slice(&win[..len]);
             core::ptr::addr_of_mut!(TEXT_WIN_LEN).write(len);
         }
