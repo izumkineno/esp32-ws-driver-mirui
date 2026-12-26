@@ -223,7 +223,7 @@ fn ensure_alloc(p: &mut Mp3Player) -> bool {
             .expect("MP3: input window layout");
         let ptr = alloc_psram::<[u8; INPUT_WIN]>(layout);
         if ptr.is_null() {
-            esp_println::println!("[MP3] input_win alloc failed");
+            crate::dlog!("[MP3] input_win alloc failed");
             return false;
         }
         // SAFETY: fresh PSRAM allocation of exactly INPUT_WIN
@@ -231,7 +231,7 @@ fn ensure_alloc(p: &mut Mp3Player) -> bool {
         p.input_win = Some(unsafe { Box::from_raw(ptr) });
     }
     if p.decoder.is_none() {
-        esp_println::println!("[MP3] decoder {}B", core::mem::size_of::<Decoder>());
+        crate::dlog!("[MP3] decoder {}B", core::mem::size_of::<Decoder>());
         // Internal RAM preferred (ESPHome wheel: decoder in
         // internal RAM cuts PSRAM cache-miss decode cost);
         // PSRAM fallback when the heap cannot hold it.
@@ -241,7 +241,7 @@ fn ensure_alloc(p: &mut Mp3Player) -> bool {
             ptr = alloc_psram::<Decoder>(layout);
         }
         if ptr.is_null() {
-            esp_println::println!("[MP3] decoder alloc failed");
+            crate::dlog!("[MP3] decoder alloc failed");
             return false;
         }
         // SAFETY: fresh PSRAM allocation sized for one Decoder,
@@ -256,7 +256,7 @@ fn ensure_alloc(p: &mut Mp3Player) -> bool {
             .expect("MP3: pcm scratch layout");
         let ptr = alloc_internal::<[i16; PCM_MAX]>(layout);
         if ptr.is_null() {
-            esp_println::println!("[MP3] pcm alloc failed (internal)");
+            crate::dlog!("[MP3] pcm alloc failed (internal)");
             return false;
         }
         // SAFETY: fresh PSRAM allocation of exactly PCM_MAX
@@ -373,7 +373,7 @@ fn sync(p: &mut Mp3Player, handle: &MonitorHandle) {
     }
     if cur.0 != prev.0 {
         handle.set_mp3_state(cur.0);
-        esp_println::println!("[MP3] state {}->{}", prev.0, cur.0);
+        crate::dlog!("[MP3] state {}->{}", prev.0, cur.0);
     }
     if cur.1 != prev.1 {
         handle.set_mp3_pos_s(cur.1);
@@ -482,7 +482,7 @@ pub fn tick(browser: &mut SdBrowser, handle: &MonitorHandle) {
         p.cursor = None;
         p.state = ST_PLAYING;
         handle.set_mp3_state(ST_PLAYING);
-        esp_println::println!("[MP3] start");
+        crate::dlog!("[MP3] start");
         p.last_synced.0 = ST_PLAYING;
     }
 
@@ -792,7 +792,7 @@ pub fn tick(browser: &mut SdBrowser, handle: &MonitorHandle) {
             } else {
                 0
             };
-            esp_println::println!(
+            crate::dlog!(
                 "[MP3] frames={} pos={}s total={}s rate={} rms={} peak={} fed={}B dec={}us fill={}us push={}B perr={} avok={} averr={} avlast={} zfill={}",
                 p.frames,
                 pos_s(p),

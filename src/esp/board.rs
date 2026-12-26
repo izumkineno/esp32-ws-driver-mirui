@@ -43,9 +43,9 @@
 //!
 //! Logging: esp_slint's bsp crate provides `esp_info!`/`esp_warn!` via
 //! `#[macro_export]` (`esp_slint/bsp/src/logging.rs:33-45`); this binary
-//! crate has no such macros, so these modules call
-//! `esp_println::println!` directly — the same emit path the esp_slint
-//! macros wrap (`logging.rs:10`), with the same `[LEVEL][module]` shape.
+//! crate has no such macros, so these modules call `crate::dlog!`
+//! (PSRAM ring + same serial emit path the esp_slint macros wrap,
+//! `logging.rs:10`), with the same `[LEVEL][module]` shape.
 
 use esp_hal::{
     delay::Delay,
@@ -128,6 +128,22 @@ pub fn board_uptime_ns() -> u64 {
         * 1000
 }
 
+/// One-shot PSRAM slice (same pattern as `drivers::wifi`'s private
+/// helper): never freed, zero-filled so any `T: Sized` is sound to
+/// hand out as `&'static mut [T]`. Keeps big buffers out of the
+/// tight 128 KiB internal heap.
+pub(crate) fn alloc_psram_slice<T>(len: usize) -> &'static mut [T] {
+    let layout = alloc::alloc::Layout::array::<T>(len).expect("layout");
+    let ptr = unsafe {
+        esp_alloc::HEAP.alloc_caps(esp_alloc::MemoryCapability::External.into(), layout)
+    } as *mut T;
+    assert!(!ptr.is_null(), "psram slice alloc failed");
+    unsafe {
+        core::ptr::write_bytes(ptr as *mut u8, 0, layout.size());
+        core::slice::from_raw_parts_mut(ptr, len)
+    }
+}
+
 /// mirui clock wiring (plan Step 3 `clock.rs`): registers the board
 /// uptime source with mirui's global clock hook and publishes a
 /// `MonoClock` resource backed by it. `MonoClock::from_time_source()`
@@ -184,7 +200,7 @@ where
         self.wall_ns += sample.wall_ns.unwrap_or(0);
         if self.ops >= 30 {
             let n = u64::from(self.ops);
-            esp_println::println!(
+            crate::dlog!(
                 "[PHASE] ops={} input={}us systems={}us layout={}us render={}us flush={}us seed={}us wall={}us",
                 self.ops,
                 self.input_ns / n / 1000,
@@ -212,7 +228,7 @@ where
 /// (`board/mod.rs:58-61`) is deliberately not copied — with no radio
 /// features it would never call `start` and Embassy timers never fire.
 pub fn init(peripherals: Peripherals) -> BoardPeripherals {
-    esp_println::println!(
+    crate::dlog!(
         "[INFO][{}] BOARD: initializing ESP32-S3 peripherals",
         module_path!()
     );
@@ -256,7 +272,7 @@ pub fn init(peripherals: Peripherals) -> BoardPeripherals {
         esp_alloc::HEAP.free_caps(esp_alloc::MemoryCapability::Internal.into()) as u32;
     let psram_total =
         esp_alloc::HEAP.free_caps(esp_alloc::MemoryCapability::External.into()) as u32;
-    esp_println::println!(
+    crate::dlog!(
         "[INFO][{}] BOARD: heaps registered (internal-first), free_internal={} free_external={} bytes",
         module_path!(),
         heap_internal_total,
@@ -268,7 +284,7 @@ pub fn init(peripherals: Peripherals) -> BoardPeripherals {
     // esp-rtos 0.5 steals FROM_CPU_INTR0..3 internally; no
     // software-interrupt handle is passed in anymore.
     esp_rtos::start(timg0.timer0);
-    esp_println::println!("[INFO][{}] BOARD: Embassy RTOS started", module_path!());
+    crate::dlog!("[INFO][{}] BOARD: Embassy RTOS started", module_path!());
 
     let delay = Delay::new();
 
@@ -295,7 +311,7 @@ pub fn init(peripherals: Peripherals) -> BoardPeripherals {
         peripherals.GPIO21,
     )
     .expect("DISPLAY: ST77916 panel initialization failed");
-    esp_println::println!(
+    crate::dlog!(
         "[INFO][{}] BOARD: ST77916 panel initialized",
         module_path!()
     );
@@ -328,14 +344,14 @@ pub fn init(peripherals: Peripherals) -> BoardPeripherals {
 
     let touch = match Cst816Touch::new(i2c, peripherals.GPIO4) {
         Ok(t) => {
-            esp_println::println!(
+            crate::dlog!(
                 "[INFO][{}] BOARD: CST816S touch initialized",
                 module_path!()
             );
             Some(t)
         }
         Err(e) => {
-            esp_println::println!(
+            crate::dlog!(
                 "[ERROR][{}] BOARD: CST816S touch init failed ({:?}); continuing without touch",
                 module_path!(),
                 e
@@ -349,7 +365,7 @@ pub fn init(peripherals: Peripherals) -> BoardPeripherals {
     // jobs via the handle and drains touch edges from the queue.
     let sampler = TouchSampler::new(touch);
     let flush = display::start_flush_core(peripherals.CPU_CTRL, display, sampler);
-    esp_println::println!(
+    crate::dlog!(
         "[INFO][{}] BOARD: CPU1 flush core started",
         module_path!()
     );
@@ -378,7 +394,7 @@ pub fn init(peripherals: Peripherals) -> BoardPeripherals {
 
 /// TCA9554PWR I2C GPIO expander used for board reset lines.
 /// Ported verbatim from `esp_slint/bsp/src/drivers/tca9554.rs` (sole
-/// deviation: `esp_println::println!` instead of the bsp `esp_info!`).
+/// deviation: `crate::dlog!` instead of the bsp `esp_info!`).
 mod tca9554 {
     use esp_hal::{i2c::master::I2c, Blocking};
 
@@ -398,7 +414,7 @@ mod tca9554 {
             match i2c.write(ADDRESS, &[reg, value]) {
                 Ok(()) => return,
                 Err(e) => {
-                    esp_println::println!(
+                    crate::dlog!(
                         "[WARN][{}] TCA9554 write reg=0x{:02X} attempt {} failed: {:?}",
                         module_path!(),
                         reg,
@@ -409,7 +425,7 @@ mod tca9554 {
                 }
             }
         }
-        esp_println::println!(
+        crate::dlog!(
             "[ERROR][{}] TCA9554 write reg=0x{:02X} gave up after retries (reset lines may be stuck)",
             module_path!(),
             reg
@@ -419,7 +435,7 @@ mod tca9554 {
     pub fn configure(i2c: &mut I2c<'_, Blocking>) {
         write_retry(i2c, CONFIG_REG, 0x00);
         write_retry(i2c, OUTPUT_REG, SD_D3_BIT);
-        esp_println::println!(
+        crate::dlog!(
             "[INFO][{}] GPIO: TCA9554 configured at address 0x{:02X}",
             module_path!(),
             ADDRESS
@@ -428,7 +444,7 @@ mod tca9554 {
 
     pub fn write_output(i2c: &mut I2c<'_, Blocking>, value: u8) {
         write_retry(i2c, OUTPUT_REG, value);
-        esp_println::println!(
+        crate::dlog!(
             "[DEBUG][{}] GPIO: TCA9554 output set to 0x{:02X}",
             module_path!(),
             value

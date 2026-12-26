@@ -242,7 +242,7 @@ impl BoardSurface {
             FB_LEN,
             FB_LEN + 4096
         );
-        esp_println::println!(
+        crate::dlog!(
             "[INFO][{}] SURFACE buffer_count=1 fb_len={} align=32 psram_drop={}",
             module_path!(),
             FB_LEN,
@@ -269,7 +269,7 @@ impl BoardSurface {
             shadow_bytes,
             shadow_bytes + 4096
         );
-        esp_println::println!(
+        crate::dlog!(
             "[INFO][{}] SURFACE shadow_len={} shadow_valid_bytes={} psram_drop={}",
             module_path!(),
             FB_LEN,
@@ -382,7 +382,7 @@ impl BoardSurface {
                     let scanned_chunks = pushed_chunks.max(1);
                     let full_est_us =
                         dt_us.saturating_mul(FULL_FRAME_CHUNKS) / scanned_chunks;
-                    esp_println::println!(
+                    crate::dlog!(
                         "FLUSH_MS last={}ms full_est={}ms chunks={} scanned={} rects={} err_count={}",
                         dt_us / 1000,
                         full_est_us / 1000,
@@ -401,7 +401,7 @@ impl BoardSurface {
                     .iter()
                     .map(|&(_, _, w, h)| w as usize * h as usize * 2)
                     .sum();
-                esp_println::println!(
+                crate::dlog!(
                     "[WARN][{}] FLUSH_ERR rects={} len={} err_count={}",
                     module_path!(),
                     count,

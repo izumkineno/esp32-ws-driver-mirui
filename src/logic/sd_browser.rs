@@ -310,7 +310,7 @@ impl SdBrowser {
 
     /// Report a card IO failure from outside (mp3 tick).
     pub fn on_card_lost(&mut self, handle: &MonitorHandle) {
-        esp_println::println!("[SD] card lost -> invalidate");
+        crate::dlog!("[SD] card lost -> invalidate");
         self.invalidate(handle);
     }
 

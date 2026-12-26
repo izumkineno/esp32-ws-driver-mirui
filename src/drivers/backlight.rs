@@ -84,7 +84,7 @@ impl<'d> Backlight<'d> {
             })
             .expect("BACKLIGHT: LEDC channel configure failed");
 
-        esp_println::println!(
+        crate::dlog!(
             "[INFO][{}] BACKLIGHT: duty {}% (init, LEDC 5kHz/13bit)",
             module_path!(),
             TIERS[0]
@@ -103,12 +103,12 @@ impl<'d> Backlight<'d> {
     pub fn set_duty(&mut self, pct: u8) {
         let pct = pct.min(100);
         match self.channel.set_duty(pct) {
-            Ok(()) => esp_println::println!(
+            Ok(()) => crate::dlog!(
                 "[INFO][{}] BACKLIGHT: duty {}% (LEDC 5kHz/13bit)",
                 module_path!(),
                 pct
             ),
-            Err(e) => esp_println::println!(
+            Err(e) => crate::dlog!(
                 "[WARN][{}] BACKLIGHT: set_duty {}% FAILED: {:?} (requested duty not applied)",
                 module_path!(),
                 pct,

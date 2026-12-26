@@ -129,7 +129,7 @@ pub fn init(
     cs: impl OutputPin + 'static,
 ) -> Result<St77916Display, esp_hal::spi::Error> {
     let delay = Delay::new();
-    esp_println::println!(
+    crate::dlog!(
         "[INFO][{}] DISPLAY: initializing ST77916 panel",
         module_path!()
     );
@@ -151,7 +151,7 @@ pub fn init(
 
     let mut display = St77916Display { spi, cs };
     display.initialize_panel(&delay)?;
-    esp_println::println!(
+    crate::dlog!(
         "[INFO][{}] DISPLAY: ST77916 panel initialized",
         module_path!()
     );
@@ -202,20 +202,20 @@ impl St77916Display {
         let mut register_data = [0u8; 4];
         let probe = self.read_register(0x04, &mut register_data);
         let command_stream = if probe.is_ok() && register_data == [0x00, 0x02, 0x7F, 0x7F] {
-            esp_println::println!(
+            crate::dlog!(
                 "[INFO][{}] DISPLAY: panel-init stream NEW selected (ID register 0x04 matched)",
                 module_path!()
             );
             panel_init::NEW
         } else if probe.is_err() {
-            esp_println::println!(
+            crate::dlog!(
                 "[WARN][{}] DISPLAY: panel-init stream DEFAULT selected (ID probe failed: {:?})",
                 module_path!(),
                 probe.err()
             );
             panel_init::DEFAULT
         } else {
-            esp_println::println!("[WARN][{}] DISPLAY: panel-init stream DEFAULT selected (ID register 0x04 mismatch: {:?})", module_path!(), register_data);
+            crate::dlog!("[WARN][{}] DISPLAY: panel-init stream DEFAULT selected (ID register 0x04 mismatch: {:?})", module_path!(), register_data);
             panel_init::DEFAULT
         };
 
@@ -237,7 +237,7 @@ impl St77916Display {
         }
 
         self.send_command(0x29, &[])?;
-        esp_println::println!(
+        crate::dlog!(
             "[INFO][{}] DISPLAY: panel command stream completed",
             module_path!()
         );

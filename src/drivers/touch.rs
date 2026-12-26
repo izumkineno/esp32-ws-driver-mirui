@@ -58,13 +58,13 @@ impl<'d> Cst816Touch<'d> {
     ) -> Result<Self, I2cError> {
         let mut chip_id = [0u8; 1];
         i2c.write_read(CST816S_ADDRESS, &[CHIP_ID_REG], &mut chip_id)?;
-        esp_println::println!(
+        crate::dlog!(
             "[DEBUG][{}] TOUCH: CST816S chip id=0x{:02X}",
             module_path!(),
             chip_id[0]
         );
         i2c.write(CST816S_ADDRESS, &[AUTO_SLEEP_REG, 1])?;
-        esp_println::println!("[INFO][{}] TOUCH: automatic sleep disabled", module_path!());
+        crate::dlog!("[INFO][{}] TOUCH: automatic sleep disabled", module_path!());
 
         let interrupt = Input::new(interrupt_pin, InputConfig::default().with_pull(Pull::Up));
 

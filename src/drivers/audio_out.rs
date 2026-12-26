@@ -191,7 +191,7 @@ pub async fn audio_out_task(
         .expect("frame queue layout");
     let qptr = alloc_psram::<[u32; FRAME_WORDS * FRAME_Q]>(layout);
     if qptr.is_null() {
-        esp_println::println!("[MP3] frame queue alloc failed");
+        crate::dlog!("[MP3] frame queue alloc failed");
         loop {
             embassy_time::Timer::after_secs(3600).await;
         }
@@ -219,7 +219,7 @@ pub async fn audio_out_task(
     let i2s = match I2s::new(i2s, ch, cfg) {
         Ok(v) => v,
         Err(e) => {
-            esp_println::println!("[MP3] I2S init failed: {:?}", e);
+            crate::dlog!("[MP3] I2S init failed: {:?}", e);
             loop {
                 embassy_time::Timer::after_secs(3600).await;
             }
@@ -294,7 +294,7 @@ pub async fn audio_out_task(
     let transfer = match tx.write(ring) {
         Ok(t) => t,
         Err((e, _, _)) => {
-            esp_println::println!("[MP3] I2S TX start failed: {:?}", e);
+            crate::dlog!("[MP3] I2S TX start failed: {:?}", e);
             loop {
                 embassy_time::Timer::after_secs(3600).await;
             }
@@ -304,7 +304,7 @@ pub async fn audio_out_task(
     // (stopping halts BCK/LRCK and the PCM5101 PLL relocks
     // audibly). The transfer is leaked on purpose.
     core::mem::forget(transfer);
-    esp_println::println!("[MP3] I2S TX started (44100 Hz stereo16 Philips -> PCM5101, circular ring)");
+    crate::dlog!("[MP3] I2S TX started (44100 Hz stereo16 Philips -> PCM5101, circular ring)");
 
     // Feeder: track the playhead by elapsed time at the fixed
     // 44100 Hz clock and refill each slot while it is still

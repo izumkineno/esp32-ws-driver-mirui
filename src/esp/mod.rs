@@ -4,5 +4,6 @@
 //! partition table) in `power`.
 
 pub mod board;
+pub mod dbglog;
 pub mod power;
 pub mod surface;
