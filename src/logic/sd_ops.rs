@@ -339,7 +339,7 @@ impl SdRemote {
         let result: Result<u32, WErr> = match op {
             OP_LIST => match w.resolve_dir(probe, path) {
                 Ok(dir) => {
-                    let mut json = alloc::format!("{{\"exfat\":{},\"items\":[", w.is_exfat() as u8);
+                    let mut json = alloc::format!("{{\"ok\":true,\"exfat\":{},\"items\":[", w.is_exfat() as u8);
                     let mut first = true;
                     let scan = w.scan_entries(probe, dir, &mut |f: &Found| {
                         let name = &f.name[..f.name_len as usize];
