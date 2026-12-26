@@ -22,7 +22,7 @@ extern crate alloc;
 
 use alloc::boxed::Box;
 
-use nanomp3_core::{DecodeError, Decoder};
+use nanomp3_core::{DecodeError, Decoder, FrameInfo};
 use crate::drivers::audio_out::{self, FRAME_WORDS, I2S_RATE_HZ};
 
 use crate::drivers::sd_card::SdProbe;
@@ -98,7 +98,7 @@ fn dsp_push(
         st.env -= (st.env >> 10).max(1);
     }
     if st.env > ceil && st.env > 0 {
-        y = ((y as i64 * (((ceil as i64) << 15) / st.env as i64)) >> 15) as i32;
+        y = ((y as i64 * (((ceil as i64) << 15) / (st.env | 1) as i64)) >> 15) as i32;
     }
     y.clamp(-32768, 32767) as i16
 }
@@ -213,6 +213,22 @@ fn alloc_internal<T>(layout: alloc::alloc::Layout) -> *mut T {
     ptr as *mut T
 }
 
+/// Construct a Decoder directly in allocated storage. `Decoder`
+/// is 22784B and `Decoder::new()` returns it by value; a plain
+/// `*dst = Decoder::new()` may materialize the temporary on the
+/// caller's stack, which (measured on device) overflowed the
+/// ~33KiB main stack into the stack guard on track start.
+/// #[inline(never)] + destination pointer argument forces sret
+/// construction at `dst` with no large stack temporary.
+#[inline(never)]
+fn decoder_init_in_place(dst: *mut Decoder) {
+    // SAFETY: dst points to fresh, exclusively owned Decoder
+    // storage (raw allocation in ensure_alloc / live Box in
+    // reset_stats). Decoder is plain arrays (no Drop), so
+    // overwriting a live value wholesale matches assignment.
+    unsafe { dst.write(Decoder::new()) }
+}
+
 /// Lazily allocate the input window, PCM scratch and decoder.
 /// Returns false (allocations made so far are kept) when PSRAM is
 /// exhausted; the caller publishes the Error state instead of
@@ -247,9 +263,8 @@ fn ensure_alloc(p: &mut Mp3Player) -> bool {
         // SAFETY: fresh PSRAM allocation sized for one Decoder,
         // exclusively owned by the player.
         p.decoder = Some(unsafe { Box::from_raw(ptr) });
-        if let Some(dec) = p.decoder.as_deref_mut() {
-            *dec = Decoder::new();
-        }
+        let dec_ptr = p.decoder.as_deref_mut().expect("just allocated") as *mut Decoder;
+        decoder_init_in_place(dec_ptr);
     }
     if p.pcm.is_none() {
         let layout = alloc::alloc::Layout::array::<i16>(PCM_MAX)
@@ -267,6 +282,7 @@ fn ensure_alloc(p: &mut Mp3Player) -> bool {
 }
 
 
+#[inline(never)]
 fn reset_stats(p: &mut Mp3Player) {
     p.input_len = 0;
     p.input_pos = 0;
@@ -291,7 +307,7 @@ fn reset_stats(p: &mut Mp3Player) {
     p.queue_slot = core::ptr::null_mut();
     p.queue_words = 0;
     if let Some(dec) = p.decoder.as_deref_mut() {
-        *dec = Decoder::new();
+        decoder_init_in_place(dec);
     }
 }
 
@@ -361,7 +377,7 @@ fn pos_s(p: &Mp3Player) -> u32 {
     if p.rate == 0 {
         return 0;
     }
-    u32::try_from(p.samples_total / p.rate as u64).unwrap_or(u32::MAX)
+    u32::try_from(p.samples_total / (p.rate | 1) as u64).unwrap_or(u32::MAX)
 }
 
 /// Publish only the fields that changed since the last sync.
@@ -454,6 +470,123 @@ fn now_us() -> u64 {
 /// Silence is the feeder's job now (zero-filled descriptors keep
 /// the clocks running); state transitions only stop the producer.
 fn audio_silence(_p: &mut Mp3Player) {}
+
+/// Resample one decoded frame to 44100 Hz stereo and push words
+/// into the audio_out frame queue (DSP chain per sample).
+/// Extracted from tick #[inline(never)] so tick's own stack
+/// frame stays small: measured tick frame was 8832B, which with
+/// the embassy main future overflowed the ~33KiB main stack
+/// into the stack guard on track start (on-device trap).
+#[inline(never)]
+fn push_resampled(
+    p: &mut Mp3Player,
+    info: &FrameInfo,
+    src: &[i16],
+    chan_mode: u8,
+    bass_add: i32,
+    treb_add: i32,
+    gain_q15: i32,
+    ceil: i32,
+) {
+                // I2S output: decoded frame resampled (linear
+                // interpolation, fixed-point phase) from the
+                // file rate to the fixed 44100 Hz stereo16
+                // Philips clock, packed (R<<16)|L per word.
+                // Output words stream into queue slots (word0
+                // = count, data from +1); a full slot commits
+                // mid-frame, the partial tail commits at EOF.
+                // Full DSP chain per channel (DC-block HP,
+                // shelves, gain, peak limiter ceiling).
+                // slots; chan_mode 0/2 duplicate L/R, MIX =
+                // true stereo. (Restored 2026-12-25 to the
+                // resampler build: 2.MP3 normal speed; its
+                // 1.MP3 speedup report remains unresolved.)
+                let n_in = info.samples_produced as usize;
+                let prev_l = p.rs_prev_l as i32;
+                let prev_r = p.rs_prev_r as i32;
+                let pair = |i: usize| -> (i32, i32) {
+                    if i == 0 {
+                        (prev_l, prev_r)
+                    } else {
+                        let j = i - 1;
+                        if info.channels.num() == 1 {
+                            let s = src[j] as i32;
+                            (s, s)
+                        } else {
+                            let l = src[2 * j] as i32;
+                            let r = src[2 * j + 1] as i32;
+                            match chan_mode {
+                                0 => (l, l),
+                                2 => (r, r),
+                                _ => (l, r),
+                            }
+                        }
+                    }
+                };
+                let rate_hz = if info.sample_rate == 0 {
+                    I2S_RATE_HZ
+                } else {
+                    info.sample_rate
+                };
+                let step_q16 =
+                    ((rate_hz as u64 * 65536) + (I2S_RATE_HZ as u64) / 2) / I2S_RATE_HZ as u64;
+                let mut pos = p.rs_pos_q16 as u64;
+                let mut pushed = 0usize;
+                while (pos >> 16) < n_in as u64 {
+                    let idx = (pos >> 16) as usize;
+                    let frac = (pos & 0xffff) as i32;
+                    let (al, ar) = pair(idx);
+                    let (bl, br) = pair(idx + 1);
+                    let l = al + (((bl - al) * frac) >> 16);
+                    let r = ar + (((br - ar) * frac) >> 16);
+                    let gl = dsp_push(&mut p.dsp_l, l, bass_add, treb_add, gain_q15, ceil);
+                    let gr = dsp_push(&mut p.dsp_r, r, bass_add, treb_add, gain_q15, ceil);
+                    let word = (gl as u16 as u32) | ((gr as u16 as u32) << 16);
+                    if p.queue_slot.is_null() {
+                        p.queue_slot = audio_out::queue_reserve();
+                        p.queue_words = 0;
+                    }
+                    if !p.queue_slot.is_null() {
+                        // SAFETY: reserved slot, < FRAME_WORDS-1
+                        // data words written so far.
+                        unsafe { *p.queue_slot.add(1 + p.queue_words) = word };
+                        p.queue_words += 1;
+                        pushed += 1;
+                        if p.queue_words >= FRAME_WORDS - 1 {
+                            unsafe { *p.queue_slot = p.queue_words as u32 };
+                            audio_out::queue_commit();
+                            p.queue_slot = core::ptr::null_mut();
+                            p.queue_words = 0;
+                        }
+                    } else {
+                        p.push_errs = p.push_errs.saturating_add(1);
+                    }
+                    pos += step_q16;
+                }
+                p.rs_pos_q16 = (pos - ((n_in as u64) << 16)) as u32;
+                if n_in > 0 {
+                    let (pl, pr) = pair(n_in);
+                    p.rs_prev_l = pl as i16;
+                    p.rs_prev_r = pr as i16;
+                }
+                if pushed > 0 {
+                    p.av_ok = p.av_ok.saturating_add(1);
+                    p.pushed_bytes = p.pushed_bytes.saturating_add((pushed * 4) as u64);
+                }
+}
+/// Decode one frame through a noinline wrapper: nanomp3's decode
+/// carries KBs of stack scratch, and letting fat-LTO inline it
+/// into tick inflated tick's frame to ~8.8KiB (measured), which
+/// with the embassy main future overflowed the ~33KiB main
+/// stack into the stack guard on track start.
+#[inline(never)]
+fn decode_one(
+    decoder: &mut Decoder,
+    input: &[u8],
+    pcm: &mut [i16],
+) -> (usize, Result<FrameInfo, DecodeError>) {
+    decoder.decode(input, pcm)
+}
 
 #[inline(never)]
 pub fn tick(browser: &mut SdBrowser, handle: &MonitorHandle) {
@@ -595,7 +728,7 @@ pub fn tick(browser: &mut SdBrowser, handle: &MonitorHandle) {
         let out_len;
         let (consumed, result) = {
             let dec_t0 = now_us();
-            let (c, r) = decoder.decode(&win[p.input_pos..p.input_len], &mut pcm[..]);
+            let (c, r) = decode_one(decoder, &win[p.input_pos..p.input_len], &mut pcm[..]);
             out_len = match &r {
                 Ok(info) => info.samples_produced * info.channels.num() as usize,
                 Err(e) => match e.frame_info() {
@@ -619,7 +752,7 @@ pub fn tick(browser: &mut SdBrowser, handle: &MonitorHandle) {
                     // at the first frame's bitrate. Exact for CBR,
                     // a few percent off for VBR (ID3 bytes included).
                     if let Some(f) = p.file.as_ref() {
-                        let est = (f.size * 8) / (info.bitrate as u64 * 1000);
+                        let est = (f.size * 8) / (((info.bitrate | 1) as u64) * 1000);
                         p.total_s = u32::try_from(est).unwrap_or(u32::MAX);
                     }
                 }
@@ -632,92 +765,16 @@ pub fn tick(browser: &mut SdBrowser, handle: &MonitorHandle) {
                     }
                 }
                 p.rms_n = p.rms_n.saturating_add(out_len as u64);
-                // I2S output: decoded frame resampled (linear
-                // interpolation, fixed-point phase) from the
-                // file rate to the fixed 44100 Hz stereo16
-                // Philips clock, packed (R<<16)|L per word.
-                // Output words stream into queue slots (word0
-                // = count, data from +1); a full slot commits
-                // mid-frame, the partial tail commits at EOF.
-                // Full DSP chain per channel (DC-block HP,
-                // shelves, gain, peak limiter ceiling).
-                // slots; chan_mode 0/2 duplicate L/R, MIX =
-                // true stereo. (Restored 2026-12-25 to the
-                // resampler build: 2.MP3 normal speed; its
-                // 1.MP3 speedup report remains unresolved.)
-                let src = &pcm[..out_len.min(PCM_MAX)];
-                let n_in = info.samples_produced as usize;
-                let prev_l = p.rs_prev_l as i32;
-                let prev_r = p.rs_prev_r as i32;
-                let pair = |i: usize| -> (i32, i32) {
-                    if i == 0 {
-                        (prev_l, prev_r)
-                    } else {
-                        let j = i - 1;
-                        if info.channels.num() == 1 {
-                            let s = src[j] as i32;
-                            (s, s)
-                        } else {
-                            let l = src[2 * j] as i32;
-                            let r = src[2 * j + 1] as i32;
-                            match chan_mode {
-                                0 => (l, l),
-                                2 => (r, r),
-                                _ => (l, r),
-                            }
-                        }
-                    }
+                // SAFETY: pcm scratch is exclusively owned by the
+                // player and untouched by push_resampled; the raw
+                // slice breaks the borrow overlap with &mut p.
+                let src = unsafe {
+                    core::slice::from_raw_parts(
+                        core::ptr::addr_of_mut!(*pcm).cast::<i16>(),
+                        out_len.min(PCM_MAX),
+                    )
                 };
-                let rate_hz = if info.sample_rate == 0 {
-                    I2S_RATE_HZ
-                } else {
-                    info.sample_rate
-                };
-                let step_q16 =
-                    ((rate_hz as u64 * 65536) + (I2S_RATE_HZ as u64) / 2) / I2S_RATE_HZ as u64;
-                let mut pos = p.rs_pos_q16 as u64;
-                let mut pushed = 0usize;
-                while (pos >> 16) < n_in as u64 {
-                    let idx = (pos >> 16) as usize;
-                    let frac = (pos & 0xffff) as i32;
-                    let (al, ar) = pair(idx);
-                    let (bl, br) = pair(idx + 1);
-                    let l = al + (((bl - al) * frac) >> 16);
-                    let r = ar + (((br - ar) * frac) >> 16);
-                    let gl = dsp_push(&mut p.dsp_l, l, bass_add, treb_add, gain_q15, ceil);
-                    let gr = dsp_push(&mut p.dsp_r, r, bass_add, treb_add, gain_q15, ceil);
-                    let word = (gl as u16 as u32) | ((gr as u16 as u32) << 16);
-                    if p.queue_slot.is_null() {
-                        p.queue_slot = audio_out::queue_reserve();
-                        p.queue_words = 0;
-                    }
-                    if !p.queue_slot.is_null() {
-                        // SAFETY: reserved slot, < FRAME_WORDS-1
-                        // data words written so far.
-                        unsafe { *p.queue_slot.add(1 + p.queue_words) = word };
-                        p.queue_words += 1;
-                        pushed += 1;
-                        if p.queue_words >= FRAME_WORDS - 1 {
-                            unsafe { *p.queue_slot = p.queue_words as u32 };
-                            audio_out::queue_commit();
-                            p.queue_slot = core::ptr::null_mut();
-                            p.queue_words = 0;
-                        }
-                    } else {
-                        p.push_errs = p.push_errs.saturating_add(1);
-                    }
-                    pos += step_q16;
-                }
-                p.rs_pos_q16 = (pos - ((n_in as u64) << 16)) as u32;
-                if n_in > 0 {
-                    let (pl, pr) = pair(n_in);
-                    p.rs_prev_l = pl as i16;
-                    p.rs_prev_r = pr as i16;
-                }
-                if pushed > 0 {
-                    p.av_ok = p.av_ok.saturating_add(1);
-                    p.pushed_bytes = p.pushed_bytes.saturating_add((pushed * 4) as u64);
-                }
+                push_resampled(p, &info, src, chan_mode, bass_add, treb_add, gain_q15, ceil);
                 decoded += 1;
             }
             Err(DecodeError::ReservoirUnavailable(info)) => {

@@ -39,7 +39,9 @@ fn alloc_psram<T>(layout: alloc::alloc::Layout) -> *mut T {
 /// the decode side's PCM scratch (`logic::mp3` PCM_MAX).
 pub const FRAME_WORDS: usize = 2304;
 const FRAME_Q: usize = 32;
-/// Circular DMA ring: RING_SLOTS x SLOT_BYTES (~186 ms total).
+/// Circular DMA ring: RING_SLOTS x SLOT_BYTES (~93 ms total;
+/// halved from 16 slots to free 32 KiB of .bss for main-stack
+/// headroom — see logic::mp3 stack-guard note).
 /// Descriptors chain in a loop (last.next = first, suc_eof =
 /// false) so one `write` circulates forever and the I2S clocks
 /// never stop. The feeder refills each slot while it is still
@@ -48,7 +50,7 @@ const FRAME_Q: usize = 32;
 /// aimindseye Assistant ESP-IDF i2s_std Philips (see
 /// audio_out_task); the feeder math assumes stereo16 frames.
 pub const I2S_RATE_HZ: u32 = 44100;
-const RING_SLOTS: usize = 16;
+const RING_SLOTS: usize = 8;
 const SLOT_BYTES: usize = 4092;
 const RING_BYTES: usize = RING_SLOTS * SLOT_BYTES;
 const GUARD_SLOTS: usize = 5;
