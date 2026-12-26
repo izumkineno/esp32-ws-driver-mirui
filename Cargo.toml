@@ -22,8 +22,10 @@ embassy-futures = "0.1"
 embassy-net = { version = "0.8.0", features = ["dhcpv4", "medium-ethernet", "tcp", "dns", "udp"] }
 edge-dhcp = { version = "0.7.0", default-features = false }
 embedded-io-async = "0.7"
-esp-radio = { version = "1.0.0-rc.0", features = ["esp32s3", "wifi", "unstable", "log-04"] }
+esp-radio = { version = "1.0.0-rc.0", features = ["esp32s3", "wifi", "ble", "unstable", "log-04"] }
 static_cell = "2"
+trouble-host = { version = "=0.7.0", default-features = false, features = ["central", "scan"] }
+bt-hci = { version = "=0.9.0" }
 
 # esp100 rustc-LLVM cannot select Constant<4608> in upstream nanomp3-core
 # (minimp3::l3_decode); vendor copy carries 9x #[inline(never)] workarounds.

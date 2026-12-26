@@ -23,7 +23,8 @@ use crate::logic::model::{
 };
 use crate::logic::model::{
     gain_q15_of, AUDIO_TRACK_X0, AUDIO_TRACK_X1, FX_TRACK_X0, FX_TRACK_X1, GAIN_DB_X10_MAX,
-    GAIN_DB_X10_MIN, PAGE_AUDIO, PAGE_FX, PAGE_WIFI, WIFI_ACT_START, WIFI_ACT_STOP,
+    GAIN_DB_X10_MIN, PAGE_AUDIO, PAGE_BLE, PAGE_FX, PAGE_WIFI, WIFI_ACT_START, WIFI_ACT_STOP,
+    BLE_ACT_CONNECT, BLE_ACT_FORGET, BLE_ACT_START, BLE_ACT_STOP,
 };
 use crate::logic::sd_browser::{
     dir_depth, entry_count, entry_kind, entry_name, text_name, text_window, ENTRY_KIND_DIR,
@@ -36,6 +37,7 @@ use super::text::{glyph, norm_byte, NumBuf};
 pub use crate::logic::model::MonitorHandle;
 
 mod audio;
+mod ble;
 mod footer;
 mod fx;
 mod header;
@@ -47,6 +49,7 @@ mod text_reader;
 mod wifi;
 
 use audio::HomeAudio;
+use ble::HomeBle;
 use footer::HomeFooter;
 use fx::HomeFx;
 use header::HomeHeader;
@@ -58,6 +61,7 @@ use text_reader::HomeText;
 use wifi::HomeWifi;
 
 pub(crate) use audio::home_audio_render;
+pub(crate) use ble::home_ble_render;
 pub(crate) use footer::home_footer_render;
 pub(crate) use fx::home_fx_render;
 pub(crate) use header::home_header_render;
@@ -161,6 +165,9 @@ pub(crate) fn build_home(model: model!(MonitorModel)) {
                                     model.queue_wifi_action(WIFI_ACT_START);
                                 } else if row == 7 {
                                     model.queue_sd_action(SD_ACT_AUDIO, 0);
+                                } else if row == 8 {
+                                    model.goto_ble();
+                                    model.queue_ble_action(BLE_ACT_START, 0);
                                 }
                             }
                         }
@@ -386,6 +393,27 @@ pub(crate) fn build_home(model: model!(MonitorModel)) {
                     if model.page() == PAGE_WIFI {
                         model.queue_wifi_action(WIFI_ACT_STOP);
                         model.goto_list();
+                    }
+                }
+                HomeBle (visible: ${ model.page() == PAGE_BLE }, left: 0, top: 0, width: 360, height: 336,
+                    ble_state: ${ if model.page() == PAGE_BLE { Fixed::from_int(i32::from(model.ble_state())) } else { Fixed::ZERO } },
+                    ble_count: ${ if model.page() == PAGE_BLE { Fixed::from_int(model.ble_count() as i32) } else { Fixed::ZERO } },
+                    ble_sel: ${ if model.page() == PAGE_BLE { Fixed::from_int(model.ble_sel() as i32) } else { Fixed::from_int(0xFF) } }
+                ) on Tap {
+                    if model.page() == PAGE_BLE {
+                        let y_local = event.y.to_int() - TAP_TOP_INSET;
+                        let x_local = event.x.to_int();
+                        if y_local < 48 && x_local < 150 {
+                            model.queue_ble_action(BLE_ACT_STOP, 0);
+                            model.goto_list();
+                        } else if x_local >= ble::BLE_FORGET_X0 && y_local >= ble::BLE_FORGET_Y0 {
+                            model.queue_ble_action(BLE_ACT_FORGET, 0);
+                        } else if y_local >= ble::BLE_ROWS_Y0 && y_local < ble::BLE_ROWS_Y0 + 5 * ble::BLE_ROW_H && model.ble_state() == crate::drivers::ble::BLE_ST_SCAN {
+                            let idx = ((y_local - ble::BLE_ROWS_Y0) / ble::BLE_ROW_H) as u32;
+                            if idx < model.ble_count() {
+                                model.queue_ble_action(BLE_ACT_CONNECT, idx);
+                            }
+                        }
                     }
                 }
             }

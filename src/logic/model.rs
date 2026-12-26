@@ -38,6 +38,7 @@ pub const PAGE_MP3: u8 = 4;
 pub const PAGE_AUDIO: u8 = 5;
 pub const PAGE_FX: u8 = 6;
 pub const PAGE_WIFI: u8 = 7;
+pub const PAGE_BLE: u8 = 8;
 
 /// FX slider track span (surface px; narrower than the gain
 /// slider so rows stay inside the top-row chord).
@@ -114,6 +115,16 @@ pub const WIFI_ACT_NONE: u32 = 0;
 pub const WIFI_ACT_START: u32 = 1;
 pub const WIFI_ACT_STOP: u32 = 2;
 
+/// BLE actions queued by the UI (`queue_ble_action`) and consumed
+/// by the main loop (`take_ble_action`).
+pub const BLE_ACT_NONE: u32 = 0;
+pub const BLE_ACT_START: u32 = 1;
+pub const BLE_ACT_STOP: u32 = 2;
+pub const BLE_ACT_SCAN_ON: u32 = 3;
+pub const BLE_ACT_SCAN_OFF: u32 = 4;
+pub const BLE_ACT_CONNECT: u32 = 5;
+pub const BLE_ACT_FORGET: u32 = 6;
+
 /// SD list geometry: row pitch and viewport height (px).
 pub const SD_ROW_H: i32 = 44;
 pub const SD_VIEW_H: i32 = 264;
@@ -131,7 +142,7 @@ pub const BATTERY_STATE_FULL: u8 = 3;
 /// the last row bottom flush with the viewport bottom.
 pub const LIST_ROW_H: u32 = 60;
 pub const LIST_VIEWPORT_H: u32 = 240;
-pub const LIST_ITEM_COUNT: u32 = 8;
+pub const LIST_ITEM_COUNT: u32 = 9;
 pub const LIST_MAX_SCROLL: u32 = LIST_ITEM_COUNT * LIST_ROW_H - LIST_VIEWPORT_H;
 
 /// Rubber-band overscroll cap (px) past either bound while
@@ -246,6 +257,18 @@ pub struct MonitorModel {
     pub wifi_token: u32,
     #[observe]
     pub wifi_action: u32,
+    /// BLE state (`drivers::ble::BLE_ST_*`), mirrored by main loop.
+    #[observe]
+    pub ble_state: u8,
+    #[observe]
+    pub ble_action: u32,
+    #[observe]
+    pub ble_action_idx: u32,
+    #[observe]
+    pub ble_count: u32,
+    /// Active peer: 0xFF = none, 0xFE = saved device, else peer idx.
+    #[observe]
+    pub ble_sel: u32,
     /// Last absolute finger y of the SD-list drag (surface px);
     /// set by `begin_sd_drag`, consumed by `sd_drag_to`. Also
     /// reused as the text-page swipe baseline (DragStart/DragEnd).
@@ -322,6 +345,11 @@ impl MonitorModel {
             wifi_ip: 0,
             wifi_token: 0,
             wifi_action: 0,
+            ble_state: 0,
+            ble_action: 0,
+            ble_action_idx: 0,
+            ble_count: 0,
+            ble_sel: 0xFF,
         }
     }
 }
@@ -421,6 +449,33 @@ impl MonitorModel {
 
     pub fn set_wifi_token(&mut self, token: u32) {
         self.wifi_token = token;
+    }
+
+    /// Open the BLE page (list row 8 tap).
+    pub fn goto_ble(&mut self) {
+        self.page = PAGE_BLE;
+    }
+
+    /// Queue one BLE action (`BLE_ACT_*`) for the main loop.
+    pub fn queue_ble_action(&mut self, act: u32, idx: u32) {
+        self.ble_action = act;
+        self.ble_action_idx = idx;
+    }
+
+    /// Mirror the driver BLE state (main loop, on change).
+    pub fn set_ble_state(&mut self, state: u8) {
+        self.ble_state = state;
+    }
+
+    /// Mirror the discovered peer count (main loop, on change).
+    pub fn set_ble_count(&mut self, count: u32) {
+        self.ble_count = count;
+    }
+
+    /// Mirror the active peer selection (main loop, on change):
+    /// 0xFF = none, 0xFE = saved device, else peer idx.
+    pub fn set_ble_sel(&mut self, sel: u32) {
+        self.ble_sel = sel;
     }
 
     /// Set bass shelf from a slider x (-12..+12 dB, 0.5 steps).
@@ -808,6 +863,11 @@ impl MonitorHandle {
     pub fn wifi_state(&self) -> u8 { self.model.wifi_state() }
     pub fn set_wifi_ip(&self, v: u32) { self.model.set_wifi_ip(v); }
     pub fn set_wifi_token(&self, v: u32) { self.model.set_wifi_token(v); }
+    pub fn queue_ble_action(&self, act: u32, idx: u32) { self.model.queue_ble_action(act, idx); }
+    pub fn take_ble_action(&self) -> (u32, u32) { let a = self.model.ble_action(); let i = self.model.ble_action_idx(); if a != BLE_ACT_NONE { self.model.queue_ble_action(BLE_ACT_NONE, 0); } (a, i) }
+    pub fn set_ble_state(&self, v: u8) { self.model.set_ble_state(v); }
+    pub fn set_ble_count(&self, v: u32) { self.model.set_ble_count(v); }
+    pub fn set_ble_sel(&self, v: u32) { self.model.set_ble_sel(v); }
     pub fn sd_scroll_by(&self, dy: i32) { self.model.sd_scroll_by(dy); }
     pub fn set_sd_scroll(&self, v: i32) { self.model.set_sd_scroll(v); }
     pub fn set_sd_count(&self, v: u32) { self.model.set_sd_count(v); }
