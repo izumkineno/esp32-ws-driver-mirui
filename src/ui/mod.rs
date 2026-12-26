@@ -41,7 +41,11 @@ pub fn install<B: Surface, F: RendererFactory<B>>(
     app.with_widget(home::home_audio_render::view());
     app.with_widget(home::home_fx_render::view());
     app.with_widget(home::home_wifi_render::view());
+    app.with_widget(home::home_perf_stats_render::view());
+    app.with_widget(home::home_perf_bar_render::view());
+    app.with_widget(home::home_perf_quad_render::view());
     let root = app.spawn_root().id();
     app.compose(root, home::build_home(handle.clone()));
-    MonitorHandle { model: handle }
+    let perf_bar_entity = home::perf_bar_entity(&app.world);
+    MonitorHandle { model: handle, perf_bar_entity }
 }

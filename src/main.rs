@@ -203,6 +203,9 @@ async fn main(spawner: Spawner) -> ! {
     let mut last_wifi_token: u32 = 0;
     let mut last_log_us = boot_us;
     let mut last_tick_us = boot_us;
+    let mut perf_frames: u32 = 0;
+    let mut perf_window_start_us: u64 = boot_us;
+    let mut perf_prev_page: u8 = crate::logic::model::PAGE_LIST;
     loop {
         let step_start_us = esp::board::board_uptime_ns() / 1000;
         let result = app.try_step();
@@ -210,16 +213,25 @@ async fn main(spawner: Spawner) -> ! {
         window_busy_us += step_us;
         match result {
             Ok(StepOutcome::Presented) => {
-                // Frame pacing: sleep out the remainder of the 30 Hz
-                // budget so back-to-back presented frames don't spin.
-                // `step_us` is the elapsed time since `step_start_us`
-                // and was already added to `window_busy_us` above, so
-                // this sleep stays outside the busy accounting.
-                // `tick_scroll` below measures dt after this sleep, so
-                // physics sees the real elapsed time. Overruns sleep 0.
-                let remaining_us = FRAME_BUDGET_US.saturating_sub(step_us);
-                if remaining_us > 0 {
-                    Timer::after_micros(remaining_us).await;
+                if handle.page() == crate::logic::model::PAGE_PERF {
+                    // Perf test: forced refresh — count the frame
+                    // and yield 1 ms (starvation guard so the
+                    // sampler/other services still run) instead
+                    // of the 30 Hz budget sleep below.
+                    perf_frames = perf_frames.saturating_add(1);
+                    Timer::after_millis(1).await;
+                } else {
+                    // Frame pacing: sleep out the remainder of the 30 Hz
+                    // budget so back-to-back presented frames don't spin.
+                    // `step_us` is the elapsed time since `step_start_us`
+                    // and was already added to `window_busy_us` above, so
+                    // this sleep stays outside the busy accounting.
+                    // `tick_scroll` below measures dt after this sleep, so
+                    // physics sees the real elapsed time. Overruns sleep 0.
+                    let remaining_us = FRAME_BUDGET_US.saturating_sub(step_us);
+                    if remaining_us > 0 {
+                        Timer::after_micros(remaining_us).await;
+                    }
                 }
             }
             Ok(StepOutcome::Idle) => {
@@ -247,6 +259,43 @@ async fn main(spawner: Spawner) -> ! {
         handle.tick_scroll(dt_ms);
         handle.tick_sd_scroll(dt_ms);
         handle.tick_sd_press(dt_ms);
+        // PERF TEST drive (wsesp32-rs forced-refresh口径): on
+        // the perf page, advance the wall-clock looping anim
+        // (2000 ms period, 0->full wrap) every iteration —
+        // the change dirties the bar/ring so the next step presents — and
+        // roll a 1 s window-normalized FPS/delay publish.
+        if handle.page() == crate::logic::model::PAGE_PERF {
+            let now_us = esp::board::board_uptime_ns() / 1000;
+            if perf_prev_page != crate::logic::model::PAGE_PERF {
+                perf_frames = 0;
+                perf_window_start_us = now_us;
+            }
+            // Looping sweep (not ping-pong): permille ramps
+            // 0..1000 over the 2000 ms period, then wraps —
+            // bar fills 0->full cyclically, ring arc grows
+            // 0->360deg cyclically (pct stays 0..=99).
+            let phase_ms = (now_us / 1000) % 2000;
+            let permille = (phase_ms * 1000 / 2000) as u32;
+            if handle.perf_ring() {
+                handle.set_perf_anim(permille);
+            } else if let Some(ent) = handle.perf_bar_entity {
+                crate::ui::home::poke_perf_bar(&mut app.world, ent, (permille * 10) as i32);
+            }
+            let elapsed_us = now_us.saturating_sub(perf_window_start_us);
+            if elapsed_us >= 1_000_000 {
+                if perf_frames > 0 {
+                    let fps = perf_frames as u64 * 1_000_000 / elapsed_us;
+                    let ms10 = elapsed_us / (perf_frames as u64 * 100);
+                    handle.set_perf_stats(
+                        fps.min(u32::MAX as u64) as u32,
+                        ms10.min(u32::MAX as u64) as u32,
+                    );
+                }
+                perf_frames = 0;
+                perf_window_start_us = now_us;
+            }
+        }
+        perf_prev_page = handle.page();
         // SD browser action queued by the UI, then the mp3 tick.
         let (act, idx) = handle.take_sd_action();
         if act != crate::logic::model::SD_ACT_NONE {

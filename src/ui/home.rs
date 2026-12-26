@@ -23,7 +23,7 @@ use crate::logic::model::{
 };
 use crate::logic::model::{
     gain_q15_of, AUDIO_TRACK_X0, AUDIO_TRACK_X1, FX_TRACK_X0, FX_TRACK_X1, GAIN_DB_X10_MAX,
-    GAIN_DB_X10_MIN, PAGE_AUDIO, PAGE_FX, PAGE_WIFI, WIFI_ACT_START, WIFI_ACT_STOP,
+    GAIN_DB_X10_MIN, PAGE_AUDIO, PAGE_FX, PAGE_WIFI, PAGE_PERF, WIFI_ACT_START, WIFI_ACT_STOP,
 };
 use crate::logic::sd_browser::{
     dir_depth, entry_count, entry_kind, entry_name, text_name, text_window, ENTRY_KIND_DIR,
@@ -45,6 +45,8 @@ mod mp3;
 mod sd;
 mod text_reader;
 mod wifi;
+mod perf;
+use perf::{HomePerfBar, HomePerfQuad, HomePerfStats, quadrant_overlap};
 
 use audio::HomeAudio;
 use footer::HomeFooter;
@@ -67,6 +69,7 @@ pub(crate) use mp3::home_mp3_render;
 pub(crate) use sd::home_sd_render;
 pub(crate) use text_reader::home_text_render;
 pub(crate) use wifi::home_wifi_render;
+pub(crate) use perf::{home_perf_bar_render, home_perf_quad_render, home_perf_stats_render, perf_bar_entity, poke_perf_bar};
 
 /// List row pitch (px) and viewport height re-typed for paint math.
 const LIST_ROW_H_PX: i32 = LIST_ROW_H as i32;
@@ -161,6 +164,8 @@ pub(crate) fn build_home(model: model!(MonitorModel)) {
                                     model.queue_wifi_action(WIFI_ACT_START);
                                 } else if row == 7 {
                                     model.queue_sd_action(SD_ACT_AUDIO, 0);
+                                } else if row == 8 {
+                                    model.goto_perf();
                                 }
                             }
                         }
@@ -385,6 +390,43 @@ pub(crate) fn build_home(model: model!(MonitorModel)) {
                         model.set_gain_from_x(event.x.to_int());
                     }
                 }
+                HomePerfStats (visible: ${ model.page() == PAGE_PERF }, left: 0, top: 0, width: 360, height: 336,
+                    perf_fps: ${ if model.page() == PAGE_PERF { Fixed::from_int(model.perf_fps() as i32) } else { Fixed::ZERO } },
+                    perf_ms10: ${ if model.page() == PAGE_PERF { Fixed::from_int(model.perf_ms10() as i32) } else { Fixed::ZERO } },
+                    perf_ring: ${ if model.page() == PAGE_PERF { Fixed::from_int(if model.perf_ring() { 1 } else { 0 }) } else { Fixed::ZERO } }
+                ) on Tap {
+                    if model.page() == PAGE_PERF {
+                        let y_local = event.y.to_int() - TAP_TOP_INSET;
+                        if y_local < 48 && event.x.to_int() < 150 {
+                            model.goto_list();
+                        } else if y_local >= 288 {
+                            model.toggle_perf_mode();
+                        }
+                    }
+                }
+                HomePerfBar (visible: ${ model.page() == PAGE_PERF && !model.perf_ring() }, left: 52, top: 196, width: 256, height: 14,
+                    anim: ${ Fixed::ZERO }
+                )
+                HomePerfQuad (visible: ${ model.page() == PAGE_PERF && model.perf_ring() }, left: 65, top: 53, width: 115, height: 115,
+                    start_deg: ${ Fixed::from_int(270) },
+                    from: ${ quadrant_overlap((model.perf_anim() / 10) as u8, 270).0 },
+                    to: ${ quadrant_overlap((model.perf_anim() / 10) as u8, 270).1 }
+                )
+                HomePerfQuad (visible: ${ model.page() == PAGE_PERF && model.perf_ring() }, left: 180, top: 53, width: 115, height: 115,
+                    start_deg: ${ Fixed::from_int(0) },
+                    from: ${ quadrant_overlap((model.perf_anim() / 10) as u8, 0).0 },
+                    to: ${ quadrant_overlap((model.perf_anim() / 10) as u8, 0).1 }
+                )
+                HomePerfQuad (visible: ${ model.page() == PAGE_PERF && model.perf_ring() }, left: 65, top: 168, width: 115, height: 115,
+                    start_deg: ${ Fixed::from_int(180) },
+                    from: ${ quadrant_overlap((model.perf_anim() / 10) as u8, 180).0 },
+                    to: ${ quadrant_overlap((model.perf_anim() / 10) as u8, 180).1 }
+                )
+                HomePerfQuad (visible: ${ model.page() == PAGE_PERF && model.perf_ring() }, left: 180, top: 168, width: 115, height: 115,
+                    start_deg: ${ Fixed::from_int(90) },
+                    from: ${ quadrant_overlap((model.perf_anim() / 10) as u8, 90).0 },
+                    to: ${ quadrant_overlap((model.perf_anim() / 10) as u8, 90).1 }
+                )
                 HomeWifi (visible: ${ model.page() == PAGE_WIFI }, left: 0, top: 0, width: 360, height: 336,
                     wifi_state: ${ if model.page() == PAGE_WIFI { Fixed::from_int(i32::from(model.wifi_state())) } else { Fixed::ZERO } },
                     wifi_ip: ${ if model.page() == PAGE_WIFI { Fixed::from_bits(model.wifi_ip() as i32) } else { Fixed::ZERO } },

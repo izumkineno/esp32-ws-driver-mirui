@@ -67,6 +67,7 @@ pub const PAGE_MP3: u8 = 4;
 pub const PAGE_AUDIO: u8 = 5;
 pub const PAGE_FX: u8 = 6;
 pub const PAGE_WIFI: u8 = 7;
+pub const PAGE_PERF: u8 = 8;
 
 /// FX slider track span (surface px; narrower than the gain
 /// slider so rows stay inside the top-row chord).
@@ -160,7 +161,7 @@ pub const BATTERY_STATE_FULL: u8 = 3;
 /// the last row bottom flush with the viewport bottom.
 pub const LIST_ROW_H: u32 = 60;
 pub const LIST_VIEWPORT_H: u32 = 240;
-pub const LIST_ITEM_COUNT: u32 = 8;
+pub const LIST_ITEM_COUNT: u32 = 9;
 pub const LIST_MAX_SCROLL: u32 = LIST_ITEM_COUNT * LIST_ROW_H - LIST_VIEWPORT_H;
 
 /// Rubber-band overscroll cap (px) past either bound while
@@ -312,6 +313,18 @@ pub struct MonitorModel {
     pub sd_press_target: u8,
     #[observe]
     pub sd_press_ms_left: i32,
+    /// PERF TEST page: looping sweep permille (0..=999,
+    /// main-loop driven), window-normalized FPS / frame delay
+    /// (0.1 ms), and form select (false = bar, true = ring).
+    /// All UI-owned: `update` never overwrites them.
+    #[observe]
+    pub perf_anim: u32,
+    #[observe]
+    pub perf_fps: u32,
+    #[observe]
+    pub perf_ms10: u32,
+    #[observe]
+    pub perf_ring: bool,
 }
 
 impl MonitorModel {
@@ -378,6 +391,10 @@ impl MonitorModel {
             wifi_ip: 0,
             wifi_token: 0,
             wifi_action: 0,
+            perf_anim: 0,
+            perf_fps: 0,
+            perf_ms10: 0,
+            perf_ring: false,
         }
     }
 }
@@ -467,6 +484,29 @@ impl MonitorModel {
     /// Open the WiFi debug page (list row 6 tap).
     pub fn goto_wifi(&mut self) {
         self.page = PAGE_WIFI;
+    }
+
+    /// Open the PERF TEST page (list row 8 tap).
+    pub fn goto_perf(&mut self) {
+        self.page = PAGE_PERF;
+    }
+
+    /// Toggle bar/ring form on the PERF TEST page.
+    pub fn toggle_perf_mode(&mut self) {
+        self.perf_ring = !self.perf_ring;
+    }
+
+    /// Looping-sweep animation permille (0..=999), poked by the
+    /// main loop every iteration while the perf page shows.
+    pub fn set_perf_anim(&mut self, permille: u32) {
+        self.perf_anim = permille.min(1000);
+    }
+
+    /// Window-normalized stats from the main loop (1 s window):
+    /// frames per second and mean frame delay in 0.1 ms units.
+    pub fn set_perf_stats(&mut self, fps: u32, ms10: u32) {
+        self.perf_fps = fps;
+        self.perf_ms10 = ms10;
     }
 
     /// Queue one WiFi debug action (`WIFI_ACT_*`) for the main loop.
@@ -832,6 +872,9 @@ fn advance_milli(pos: &mut i32, frac_milli: &mut i32, milli_px: i32) {
 #[derive(Clone)]
 pub struct MonitorHandle {
     pub(crate) model: MonitorModelHandle,
+    /// HomePerfBar entity for the shell's direct anim poke
+    /// (resolved once at install; see ui::home::poke_perf_bar).
+    pub(crate) perf_bar_entity: Option<mirui::ecs::Entity>,
 }
 
 impl MonitorHandle {
@@ -866,6 +909,10 @@ impl MonitorHandle {
     pub fn goto_audio(&self) { self.model.goto_audio(); }
     pub fn gain_db_x10(&self) -> i32 { self.model.gain_db_x10() }
     pub fn queue_sd_action(&self, act: u32, idx: u32) { self.model.queue_sd_action(act, idx); }
+    pub fn goto_perf(&self) { self.model.goto_perf(); }
+    pub fn perf_ring(&self) -> bool { self.model.perf_ring() }
+    pub fn set_perf_anim(&self, permille: u32) { self.model.set_perf_anim(permille); }
+    pub fn set_perf_stats(&self, fps: u32, ms10: u32) { self.model.set_perf_stats(fps, ms10); }
     pub fn take_sd_action(&self) -> (u32, u32) { let a = self.model.sd_action(); let i = self.model.sd_action_idx(); if a != SD_ACT_NONE { self.model.queue_sd_action(SD_ACT_NONE, 0); } (a, i) }
     pub fn queue_wifi_action(&self, act: u32) { self.model.queue_wifi_action(act); }
     pub fn take_wifi_action(&self) -> u32 { let a = self.model.wifi_action(); if a != WIFI_ACT_NONE { self.model.queue_wifi_action(WIFI_ACT_NONE); } a }
