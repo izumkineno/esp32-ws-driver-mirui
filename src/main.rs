@@ -207,58 +207,6 @@ async fn main(spawner: Spawner) -> ! {
     let mut perf_window_start_us: u64 = boot_us;
     let mut perf_prev_page: u8 = crate::logic::model::PAGE_LIST;
     loop {
-        let step_start_us = esp::board::board_uptime_ns() / 1000;
-        let result = app.try_step();
-        let step_us = (esp::board::board_uptime_ns() / 1000).saturating_sub(step_start_us);
-        window_busy_us += step_us;
-        match result {
-            Ok(StepOutcome::Presented) => {
-                if handle.page() == crate::logic::model::PAGE_PERF {
-                    // Perf test: forced refresh — count the frame
-                    // and yield 1 ms (starvation guard so the
-                    // sampler/other services still run) instead
-                    // of the 30 Hz budget sleep below.
-                    perf_frames = perf_frames.saturating_add(1);
-                    Timer::after_millis(1).await;
-                } else {
-                    // Frame pacing: sleep out the remainder of the 30 Hz
-                    // budget so back-to-back presented frames don't spin.
-                    // `step_us` is the elapsed time since `step_start_us`
-                    // and was already added to `window_busy_us` above, so
-                    // this sleep stays outside the busy accounting.
-                    // `tick_scroll` below measures dt after this sleep, so
-                    // physics sees the real elapsed time. Overruns sleep 0.
-                    let remaining_us = FRAME_BUDGET_US.saturating_sub(step_us);
-                    if remaining_us > 0 {
-                        Timer::after_micros(remaining_us).await;
-                    }
-                }
-            }
-            Ok(StepOutcome::Idle) => {
-                // CPU1 samples touch into a queue; wake the step
-                // as soon as an edge lands (1 ms slices, ~8 ms cap
-                // so clock/snapshot publishing stay fed). With no
-                // touch this steps at ~125 Hz worst case.
-                for _ in 0..8 {
-                    if crate::drivers::touch::touch_queue().is_pending() {
-                        break;
-                    }
-                    Timer::after_millis(1).await;
-                }
-            }
-            Ok(StepOutcome::Quit) => break,
-            Err(e) => {
-                crate::dlog!("[WARN][{}] STEP_ERR {:?}", module_path!(), e);
-                Timer::after_millis(50).await;
-            }
-        }
-        // Fling/spring physics step (dt clamped against stalls).
-        let tick_now_us = esp::board::board_uptime_ns() / 1000;
-        let dt_ms = (tick_now_us.saturating_sub(last_tick_us).min(50_000) / 1000) as u32;
-        last_tick_us = tick_now_us;
-        handle.tick_scroll(dt_ms);
-        handle.tick_sd_scroll(dt_ms);
-        handle.tick_sd_press(dt_ms);
         // PERF TEST drive (wsesp32-rs forced-refresh口径): on
         // the perf page, advance the wall-clock looping anim
         // (2000 ms period, 0->full wrap) every iteration —
@@ -296,6 +244,74 @@ async fn main(spawner: Spawner) -> ! {
             }
         }
         perf_prev_page = handle.page();
+        let step_start_us = esp::board::board_uptime_ns() / 1000;
+        let result = app.try_step();
+        let step_us = (esp::board::board_uptime_ns() / 1000).saturating_sub(step_start_us);
+        window_busy_us += step_us;
+        match result {
+            Ok(StepOutcome::Presented) => {
+                if handle.page() == crate::logic::model::PAGE_PERF {
+                    // Perf test: forced refresh — count the frame
+                    // and yield 1 ms (starvation guard so the
+                    // sampler/other services still run) instead
+                    // of the 30 Hz budget sleep below.
+                    perf_frames = perf_frames.saturating_add(1);
+                    Timer::after_millis(1).await;
+                } else {
+                    // Frame pacing: sleep out the remainder of the 30 Hz
+                    // budget so back-to-back presented frames don't spin.
+                    // `step_us` is the elapsed time since `step_start_us`
+                    // and was already added to `window_busy_us` above, so
+                    // this sleep stays outside the busy accounting.
+                    // `tick_scroll` below measures dt after this sleep, so
+                    // physics sees the real elapsed time. Overruns sleep 0.
+                    let remaining_us = FRAME_BUDGET_US.saturating_sub(step_us);
+                    if remaining_us > 0 {
+                        Timer::after_micros(remaining_us).await;
+                    }
+                }
+            }
+            Ok(StepOutcome::Idle) => {
+                if handle.page() == crate::logic::model::PAGE_PERF {
+                    // Perf test (wsesp32 recipe): 1 ms yield so the
+                    // ring pct poke (drive block above try_step)
+                    // lands within a frame; the 8 ms touch-poll
+                    // sleep below would gate the poke cadence and
+                    // halve the ring update rate.
+                    Timer::after_millis(1).await;
+                } else {
+                    // CPU1 samples touch into a queue; wake the step
+                    // as soon as an edge lands (1 ms slices, ~8 ms cap
+                    // so clock/snapshot publishing stay fed). With no
+                    // touch this steps at ~125 Hz worst case.
+                    for _ in 0..8 {
+                        if crate::drivers::touch::touch_queue().is_pending() {
+                            break;
+                        }
+                        Timer::after_millis(1).await;
+                    }
+                }
+            }
+            Ok(StepOutcome::Quit) => break,
+            Err(e) => {
+                crate::dlog!("[WARN][{}] STEP_ERR {:?}", module_path!(), e);
+                Timer::after_millis(50).await;
+            }
+        }
+        // Fling/spring physics step (dt clamped against stalls).
+        let tick_now_us = esp::board::board_uptime_ns() / 1000;
+        let dt_ms = (tick_now_us.saturating_sub(last_tick_us).min(50_000) / 1000) as u32;
+        last_tick_us = tick_now_us;
+        handle.tick_scroll(dt_ms);
+        handle.tick_sd_scroll(dt_ms);
+        handle.tick_sd_press(dt_ms);
+        // PERF TEST page: skip SD/mp3/remote/log services so
+        // the iteration is step+yield only (wsesp32 core loop
+        // shape); snapshot publish + WiFi mirroring below stay
+        // live so [MON] keeps its 1 s beat, and debug_ops runs
+        // (MCP touch injection lives there). Queued SD actions
+        // and remote ops drain on leaving the perf page.
+        if handle.page() != crate::logic::model::PAGE_PERF {
         // SD browser action queued by the UI, then the mp3 tick.
         let (act, idx) = handle.take_sd_action();
         if act != crate::logic::model::SD_ACT_NONE {
@@ -315,6 +331,7 @@ async fn main(spawner: Spawner) -> ! {
         // the same slot sd_remote.service() drains above (their
         // ops execute on the next tick's service call).
         logic::debug_log::service(&mut sd_remote);
+        }
         logic::debug_ops::service(
             &handle,
             &mut sd_remote,

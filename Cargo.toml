@@ -25,6 +25,16 @@ embedded-io-async = "0.7"
 esp-radio = { version = "1.0.0-rc.0", features = ["esp32s3", "wifi", "unstable", "log-04"] }
 static_cell = "2"
 
+[features]
+# IRAM placement tiers for the mirui frame path (wsesp32-rs
+# targets/esp32s3-mirui-core recipe): build.rs writes an
+# rwtext_hook.x placing the symbol groups below into IRAM.
+# Budgets: base 24 KiB, +frame 64 KiB, +fast 104 KiB.
+# Default (no feature): empty hook, everything from flash.
+mirui-iram = []
+mirui-iram-frame = ["mirui-iram"]
+mirui-iram-fast = ["mirui-iram-frame"]
+
 # esp100 rustc-LLVM cannot select Constant<4608> in upstream nanomp3-core
 # (minimp3::l3_decode); vendor copy carries 9x #[inline(never)] workarounds.
 [patch.crates-io]

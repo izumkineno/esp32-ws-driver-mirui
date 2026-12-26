@@ -131,7 +131,7 @@ pub fn board_uptime_ns() -> u64 {
 /// One-shot PSRAM slice (same pattern as `drivers::wifi`'s private
 /// helper): never freed, zero-filled so any `T: Sized` is sound to
 /// hand out as `&'static mut [T]`. Keeps big buffers out of the
-/// tight 192 KiB internal heap.
+/// tight 168 KiB internal heap.
 pub(crate) fn alloc_psram_slice<T>(len: usize) -> &'static mut [T] {
     let layout = alloc::alloc::Layout::array::<T>(len).expect("layout");
     let ptr = unsafe {
@@ -210,13 +210,13 @@ impl Plugin for PhaseLogPlugin {
 
 /// Single source of the internal heap arena addresses and byte
 /// lengths, in registration order: reclaimed (64 KiB) first, then the
-/// ordinary BSS arena (128 KiB). Never create references to the arenas;
+/// ordinary BSS arena (104 KiB). Never create references to the arenas;
 /// callers receive raw pointers only.
 pub(crate) fn internal_heaps() -> [(*mut u8, usize); 2] {
     #[ram(reclaimed)]
     static mut RECLAIMED_HEAP: core::mem::MaybeUninit<[u32; 64 * 1024 / 4]> =
         core::mem::MaybeUninit::uninit();
-    static mut BSS_HEAP: core::mem::MaybeUninit<[u32; 128 * 1024 / 4]> =
+    static mut BSS_HEAP: core::mem::MaybeUninit<[u32; 104 * 1024 / 4]> =
         core::mem::MaybeUninit::uninit();
 
     const fn parts<const N: usize>(
@@ -357,7 +357,7 @@ pub fn init(peripherals: Peripherals) -> BoardPeripherals {
 
     // (1) Internal heaps FIRST (plan §4.6a deviation from esp_slint's
     // PSRAM-first order; see module docs). The main region is sized
-    // 128 KiB (192 KiB internal total: 64 KiB reclaimed + 128 KiB BSS)
+    // 104 KiB (168 KiB internal total: 64 KiB reclaimed + 104 KiB BSS)
     // so the lazy WiFi bring-up fits: esp-radio needs ~50-60 KiB
     // beyond the ~60 KiB UI baseline.
     // (72/80 KiB were tried first: with the WiFi driver's BSS the
@@ -373,10 +373,18 @@ pub fn init(peripherals: Peripherals) -> BoardPeripherals {
     // a 120 KiB arena panicked the stack guard on first MP3 decode
     // -- "Detected a write to the stack guard value on ProCpu" right
     // after "[MP3] decoder 22784B" -- against a 63288 B span; do not
-    // conflate the two.) This step, +24 KiB to a 128 KiB arena,
-    // leaves span ~71464 B, headroom ~16.5 KiB above the peak.
-    // Near the limit again: do not enlarge further without
-    // re-measuring the post-torture watermark with >= 8 KiB margin.
+    // conflate the two.)
+    // This step funds the mirui-iram BASE tier (paint+damage
+    // symbol groups, 15267 B actual of the 24 KiB budget) by
+    // trading the arena back to 104 KiB: stack span 80488 B vs
+    // the 54140 B measured peak (26 KiB margin, memdump-verified
+    // on this layout). Heap total 168 KiB (boot free ~58 KiB,
+    // post-playback ~29.5 KiB). FRAME tier (46252 B actual) was
+    // tried at a 96 KiB arena: span ~57695 B < peak — first MP3
+    // decode hung the board (unreachable, reproduced twice);
+    // do not retry without freeing >=12 KiB of .bss statics
+    // first. Fast tier (~104 KiB) cannot fit the 341760 B
+    // dram_seg pool at all.
     // SAFETY: the arenas from `internal_heaps` are exclusively owned by
     // the heap and registered exactly once here, before any allocation.
     for (ptr, len) in internal_heaps() {

@@ -502,6 +502,7 @@ impl MonitorModel {
         self.perf_anim = permille.min(1000);
     }
 
+
     /// Window-normalized stats from the main loop (1 s window):
     /// frames per second and mean frame delay in 0.1 ms units.
     pub fn set_perf_stats(&mut self, fps: u32, ms10: u32) {

@@ -116,6 +116,7 @@ pub(crate) fn perf_bar_entity(world: &mirui::ecs::World) -> Option<mirui::ecs::E
     world.query::<HomePerfBar>().iter().next().map(|(entity, _)| entity)
 }
 
+
 #[view(component = HomePerfStats, name = "HomePerfStats", priority = 60)]
 pub(crate) fn home_perf_stats_render(
     perf: component!(),
