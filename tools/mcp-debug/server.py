@@ -57,6 +57,10 @@ _MEMDUMP_START_RE = re.compile(
     r"dram2=0x([0-9a-fA-F]{8}),(\d+),(\d+) "
     r"dram_bss=0x([0-9a-fA-F]{8}),(\d+),(\d+)")
 _MEMDUMP_DONE_RE = re.compile(r"\[MEMDUMP\] done bytes=(\d+) errors=(\d+)")
+MP3STAT_POLL_TIMEOUT_S = 10
+MP3STAT_MARKER = "[MP3STAT] "
+MP3STB_MARKER = "[MP3STB] "
+MP3STB_GRACE_S = 2.0
 
 SHOT_W = 360
 SHOT_H = 360
@@ -67,7 +71,7 @@ SERVER_NAME = "mirui-debug"
 SERVER_VERSION = "0.1"
 DEFAULT_PROTOCOL = "2024-11-05"
 
-DEBUG_CMDS = ("page", "mp3", "ap", "loglevel", "clearlog", "memdump", "diag")
+DEBUG_CMDS = ("page", "mp3", "ap", "loglevel", "clearlog", "memdump", "diag", "mp3stat")
 
 
 def log(*args):
@@ -815,6 +819,131 @@ def tool_memdump(sess, args):
     }, indent=2, ensure_ascii=False, sort_keys=True)
 
 
+def _parse_mp3stat_line(raw):
+    """Parse '[MP3STAT] k=v ...' into {k: int}; non-k=v/non-int tokens skipped."""
+    fields = {}
+    for tok in raw.split():
+        if "=" not in tok:
+            continue
+        k, v = tok.split("=", 1)
+        k = k.strip()
+        if not k:
+            continue
+        try:
+            fields[k] = int(v)
+        except ValueError:
+            continue
+    return fields
+
+
+def _poll_mp3stat_line(sess, since, timeout_s):
+    """Poll /api/debug/log from `since` until an '[MP3STAT] ' line appears,
+    then briefly keep polling for the following '[MP3STB] ' line (same
+    overall deadline, capped at MP3STB_GRACE_S after the STAT line).
+    Returns (stat_text, stb_text_or_None), or None if no STAT line arrives
+    before the deadline. Transient poll failures are retried until the
+    deadline (mirrors _poll_memdump_done)."""
+    dev = sess.device
+    cursor = since
+    deadline = time.monotonic() + timeout_s
+    stat_raw = None
+    stb_deadline = deadline
+    while True:
+        try:
+            path = "/api/debug/log?since=%d&max=200" % cursor
+            status, _h, body = dev.request("GET", path)
+            if status != 200:
+                raise DeviceError("GET %s -> HTTP %d: %s" %
+                                  (path, status, body.decode("utf-8", "replace")[:200]))
+            header, rows = _parse_log_page(body)
+            try:
+                nxt = int(header.get("next", cursor))
+            except (TypeError, ValueError):
+                nxt = cursor
+            if rows:
+                nxt = max(nxt, rows[-1][0] + 1)
+            cursor = nxt
+            sess.last_seq = cursor
+            for _seq, _ts, text in rows:
+                if stat_raw is None:
+                    found = _memdump_marker_text(text, MP3STAT_MARKER)
+                    if found is not None:
+                        stat_raw = found
+                        stb_deadline = min(deadline,
+                                           time.monotonic() + MP3STB_GRACE_S)
+                    continue
+                found_b = _memdump_marker_text(text, MP3STB_MARKER)
+                if found_b is not None:
+                    return (stat_raw, found_b)
+        except Exception:
+            pass  # retry until the deadline; caller reports the timeout
+        now = time.monotonic()
+        if stat_raw is not None:
+            if now >= stb_deadline:
+                return (stat_raw, None)
+        elif now >= deadline:
+            return None
+        time.sleep(0.5)
+
+
+def _mp3stat_fail(reason):
+    return json.dumps({"ok": False, "error": str(reason)},
+                      ensure_ascii=False, sort_keys=True)
+
+
+def tool_mp3stat(sess, args):
+    """Trigger cmd=mp3stat and poll the log for '[MP3STAT] ...' counters.
+
+    Never raises: arg/submit/poll/parse failures return
+    {"ok": false, "error": ...} JSON text; success returns
+    {"ok": true, "raw": <STAT line, plus "\\n" + STB line when present>,
+    <each k=v field as int>}."""
+    try:
+        timeout_s = _check_int_arg(
+            "timeout_s", args.get("timeout_s", MP3STAT_POLL_TIMEOUT_S), 1, 120)
+    except Exception as e:
+        return _mp3stat_fail(e)
+    try:
+        since = _log_head_seq(sess)
+    except Exception as e:
+        return _mp3stat_fail(
+            "cannot determine log head seq before mp3stat trigger: %s" % e)
+    try:
+        form = {"cmd": "mp3stat"}
+        status, _h, body = sess.device.request(
+            "POST", "/api/debug/cmd", form=form)
+    except Exception as e:
+        return _mp3stat_fail("mp3stat submit failed: %s" % e)
+    text = body.decode("utf-8", "replace").strip()
+    body_obj = None
+    if text.startswith("{"):
+        try:
+            body_obj = json.loads(text)
+        except Exception:
+            body_obj = None
+    low = text.lower()
+    refused = (status != 200 or (isinstance(body_obj, dict) and body_obj.get("ok") is False)
+               or low.startswith(("busy", "refused", "error")))
+    if refused:
+        return _mp3stat_fail(
+            "mp3stat trigger refused by device (HTTP %d): %s" % (status, text[:500]))
+    polled = _poll_mp3stat_line(sess, since, timeout_s)
+    if polled is None:
+        return _mp3stat_fail(
+            "timeout waiting for '[MP3STAT] ' log line after %ds (since=%d)"
+            % (timeout_s, since))
+    raw, raw_b = polled
+    fields = _parse_mp3stat_line(raw)
+    if raw_b:
+        fields.update(_parse_mp3stat_line(raw_b))
+    if not fields:
+        return _mp3stat_fail(
+            "could not parse any integer k=v fields from MP3STAT line: %s" % raw[:200])
+    result = {"ok": True, "raw": raw if raw_b is None else raw + "\n" + raw_b}
+    result.update(fields)
+    return json.dumps(result, ensure_ascii=False, sort_keys=True)
+
+
 # --------------------------------------------------------------------------
 # Remote UI interaction: touch injection + screenshot
 # --------------------------------------------------------------------------
@@ -1107,6 +1236,21 @@ TOOLS = {
                            "description": "Max seconds to wait for the '[MEMDUMP] done' log line."},
          }},
         tool_memdump,
+    ),
+    "debug_mp3stat": (
+        "Trigger the firmware mp3stat debug command (cmd=mp3stat via the debug "
+        "cmd mailbox), poll the log ring for a '[MP3STAT] ' line (default "
+        "timeout 10s), and return its per-track MP3 producer/consumer counters "
+        "as JSON {ok:true, raw, frames, state, dec_max_us, fill_max_us, "
+        "tick_gap_max_us, qfree_min, perr, zfill, qempty, feed_gap_max_us, "
+        "qdepth_min, fed}; on submit failure/timeout returns {ok:false, error}. "
+        "The firmware must be connected (with mp3stat support) for this to succeed.",
+        {"type": "object",
+         "properties": {
+             "timeout_s": {"type": "integer", "default": 10, "minimum": 1, "maximum": 120,
+                           "description": "Max seconds to wait for the '[MP3STAT] ' log line."},
+         }},
+        tool_mp3stat,
     ),
     "debug_tap": (
         "Inject a tap at panel coordinates (360x360 panel space, x/y 0..359; "

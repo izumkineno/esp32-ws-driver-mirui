@@ -75,6 +75,10 @@ shot_state = {"mode": "normal", "grab": 0, "chunk_in_grab": 0}
 MEMDUMP_BASE = 0x3FC90000
 MEMDUMP_UPTIME_MS = 123456
 memdump_state = {"data": None, "start": "", "done": ""}
+MP3STAT_LINE = ("[MP3STAT] frames=4242 state=1 dec_max_us=5100 fill_max_us=900 "
+                "tick_gap_max_us=41000 qfree_min=3 perr=0")
+MP3STB_LINE = ("[MP3STB] zfill=7 qempty=2 feed_gap_max_us=38000 "
+               "qdepth_min=1 fed=123456")
 
 def _fixture_fnv1a32(data):
     h = 0x811C9DC5
@@ -252,6 +256,11 @@ class StubHandler(BaseHTTPRequestHandler):
                 ts = LOG_LINES[-1][1] + 10 if LOG_LINES else 1000
                 LOG_LINES.append((seq, ts, memdump_state["start"]))
                 LOG_LINES.append((seq + 1, ts + 10, memdump_state["done"]))
+            if form.get("cmd") == "mp3stat":
+                seq = _current_log_head()
+                ts = LOG_LINES[-1][1] + 10 if LOG_LINES else 1000
+                LOG_LINES.append((seq, ts, MP3STAT_LINE))
+                LOG_LINES.append((seq + 1, ts + 10, MP3STB_LINE))
             return self._send(200, json.dumps({"ok": True, "cmd": form.get("cmd")}))
         if path == "/api/debug/reboot":
             form = self._form()
@@ -398,9 +407,10 @@ def main():
 
         resp = client.request("tools/list")
         names = [t.get("name") for t in (resp.get("result") or {}).get("tools", [])]
-        check("tools/list has the 9 debug tools",
+        check("tools/list has the 10 debug tools",
               names == ["debug_status", "debug_logs", "debug_cmd",
                         "debug_restart", "debug_logfile_search", "debug_memdump",
+                        "debug_mp3stat",
                         "debug_tap", "debug_drag", "debug_screenshot"], names)
 
         is_err, text, _ = client.call("debug_status")
@@ -612,6 +622,19 @@ def main():
                 check("debug_memdump done errors>0 does not download stale data",
                       received["memdump_reads"] == reads_before,
                       (received["memdump_reads"], reads_before))
+
+        # --- mp3stat ----------------------------------------------------
+        is_err, text, _ = client.call("debug_mp3stat", {})
+        try:
+            stat = json.loads(text)
+        except Exception:
+            stat = {}
+        check("debug_mp3stat ok=true frames=4242 zfill=7 qdepth_min=1 "
+              "qempty=2 feed_gap_max_us=38000",
+              not is_err and stat.get("ok") is True and
+              stat.get("frames") == 4242 and stat.get("zfill") == 7 and
+              stat.get("qdepth_min") == 1 and stat.get("qempty") == 2 and
+              stat.get("feed_gap_max_us") == 38000, text[:300])
 
         unknown_name = "no_such_tool_é"
         is_err, text, _ = client.call(unknown_name)

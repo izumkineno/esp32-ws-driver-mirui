@@ -41,8 +41,10 @@ const ST_ERROR: u8 = 4;
 const INPUT_WIN: usize = 16384;
 /// PCM scratch samples (the decoder minimum is 1152 x 2 channels).
 const PCM_MAX: usize = nanomp3_core::MAX_SAMPLES_PER_FRAME;
-/// Per-tick budgets: one sector fill, two frames.
-const MAX_FRAMES_PER_TICK: u32 = 3;
+/// Per-tick frame budget: up to 7 frames, further bounded by
+/// the 240 ms time budget (backstop) and queue pacing in `tick`
+/// (stop when fewer than 2 queue slots are free).
+const MAX_FRAMES_PER_TICK: u32 = 7;
 /// Decode only with at least this much buffered (or at EOF):
 /// minimp3 skips a frame cut off at the window end as junk, so
 /// decoding right after a single 512 B fill would eat every
@@ -144,6 +146,13 @@ struct Mp3Player {
     rs_prev_l: i16,
     rs_prev_r: i16,
     rs_pos_q16: u32,
+    // MP3STAT lifetime maxima/minima (reset per track).
+    dec_max_us: u64,
+    fill_max_us: u64,
+    tick_gap_max_us: u64,
+    last_tick_us: u64,
+    qfree_min: u32,
+    perr_total: u64,
 }
 
 const EMPTY_PLAYER: Mp3Player = Mp3Player {
@@ -181,6 +190,12 @@ const EMPTY_PLAYER: Mp3Player = Mp3Player {
     rs_prev_l: 0,
     rs_prev_r: 0,
     rs_pos_q16: 0,
+    dec_max_us: 0,
+    fill_max_us: 0,
+    tick_gap_max_us: 0,
+    last_tick_us: 0,
+    qfree_min: u32::MAX,
+    perr_total: 0,
 };
 
 /// CPU0 single-threaded player (mirrors the `ui::home` texture
@@ -297,6 +312,14 @@ fn reset_stats(p: &mut Mp3Player) {
     p.fed_bytes = 0;
     p.dec_us = 0;
     p.fill_us = 0;
+    p.dec_max_us = 0;
+    p.fill_max_us = 0;
+    p.tick_gap_max_us = 0;
+    p.last_tick_us = 0;
+    p.qfree_min = u32::MAX;
+    p.perr_total = 0;
+    audio_out::reset_stats();
+    audio_out::stream_begin();
     p.eof = false;
     p.dsp_l = DSP_IDLE;
     p.dsp_r = DSP_IDLE;
@@ -560,6 +583,7 @@ fn push_resampled(
                         }
                     } else {
                         p.push_errs = p.push_errs.saturating_add(1);
+                        p.perr_total = p.perr_total.saturating_add(1);
                     }
                     pos += step_q16;
                 }
@@ -589,8 +613,15 @@ fn decode_one(
 }
 
 #[inline(never)]
-pub fn tick(browser: &mut SdBrowser, handle: &MonitorHandle) {
+pub async fn tick(browser: &mut SdBrowser, handle: &MonitorHandle) {
     let p = player();
+    if p.state == ST_PLAYING && p.last_tick_us > 0 {
+        let gap_us = now_us().saturating_sub(p.last_tick_us);
+        if gap_us > p.tick_gap_max_us {
+            p.tick_gap_max_us = gap_us;
+        }
+    }
+    p.last_tick_us = now_us();
     let gain_q15: i32 = if handle.model.muted() {
         0
     } else {
@@ -674,10 +705,11 @@ pub fn tick(browser: &mut SdBrowser, handle: &MonitorHandle) {
         sync(p, handle);
     }
 
-    // 4/5. Bounded work per tick: up to 4 fills + up to
-    // MAX_FRAMES_PER_TICK frames, audio-paced: stop decoding
-    // while the I2S DMA cannot hold one whole frame (4608 B),
-    // so a frame is never truncated by the push (see below).
+    // 4/5. Bounded work per tick: up to 16 fills + up to
+    // MAX_FRAMES_PER_TICK (7) frames, further bounded by the
+    // 240 ms time budget (backstop) and queue pacing (stop
+    // decoding when fewer than 2 queue slots are free, so a
+    // frame is never truncated by the push; see below).
     let t0_us = now_us();
     let mut fills = 0u32;
     let mut decoded: u32 = 0;
@@ -697,20 +729,28 @@ pub fn tick(browser: &mut SdBrowser, handle: &MonitorHandle) {
                     return;
                 }
             }
-            p.fill_us = p.fill_us.saturating_add(now_us().saturating_sub(ft0));
+            let dur_us = now_us().saturating_sub(ft0);
+            p.fill_us = p.fill_us.saturating_add(dur_us);
+            if dur_us > p.fill_max_us {
+                p.fill_max_us = dur_us;
+            }
             if p.input_len - p.input_pos < MIN_DECODE_BUFFER && !p.eof {
                 continue;
             }
         }
-        // Time budget per tick: with DMA overlap a frame costs
-        // ~26 ms of drain; allow up to 8 frames so the UI step
-        // amortizes (playback page is static while playing).
+        // Time budget per tick (backstop): with DMA overlap a
+        // frame costs ~26 ms of drain; allow up to 7 frames so
+        // the UI step amortizes (playback page is static while playing).
         if decoded > 0 && now_us().saturating_sub(t0_us) > 240_000 {
             break;
         }
         // Pace by queue space: never decode a frame we would
         // have to drop (queue full = consumer behind realtime).
-        if audio_out::queue_free_slots() < 2 {
+        let qfree = audio_out::queue_free_slots();
+        if qfree < p.qfree_min {
+            p.qfree_min = qfree;
+        }
+        if qfree < 2 {
             break;
         }
         if p.total_s == 0 && p.frames == 0 {
@@ -736,7 +776,11 @@ pub fn tick(browser: &mut SdBrowser, handle: &MonitorHandle) {
                     None => 0,
                 },
             };
-            p.dec_us = p.dec_us.saturating_add(now_us().saturating_sub(dec_t0));
+            let dur_us = now_us().saturating_sub(dec_t0);
+            p.dec_us = p.dec_us.saturating_add(dur_us);
+            if dur_us > p.dec_max_us {
+                p.dec_max_us = dur_us;
+            }
             (c, r)
         };
         match result {
@@ -799,6 +843,7 @@ pub fn tick(browser: &mut SdBrowser, handle: &MonitorHandle) {
                 if fills >= 16 {
                     break;
                 }
+                let ft0 = now_us();
                 match fill_once(p, fs, probe) {
                     Ok(_) => {
                         fills += 1;
@@ -808,6 +853,10 @@ pub fn tick(browser: &mut SdBrowser, handle: &MonitorHandle) {
                         browser.on_card_lost(handle);
                         return;
                     }
+                }
+                let dur_us = now_us().saturating_sub(ft0);
+                if dur_us > p.fill_max_us {
+                    p.fill_max_us = dur_us;
                 }
                 if p.input_pos >= p.input_len {
                     break;
@@ -821,6 +870,11 @@ pub fn tick(browser: &mut SdBrowser, handle: &MonitorHandle) {
                 return;
             }
         }
+        // Yield between frames so the feeder task polls during
+        // decode bursts; without it the feeder starves past the
+        // 162 ms guard and the catch-up skip replays a stale DMA
+        // slot (intro stutter).
+        embassy_time::Timer::after_micros(1).await;
     }
 
 
@@ -875,4 +929,29 @@ pub fn tick(browser: &mut SdBrowser, handle: &MonitorHandle) {
             p.av_err = 0;
         }
     }
+}
+
+/// MP3STAT producer+consumer counters as two field lines joined
+/// by '\n' (no `[MP3STAT]`/`[MP3STB]` prefix; the debug_ops arm
+/// adds them via dlog!). Split because the single line exceeded
+/// the 120-byte log slot and trailing fields were truncated.
+pub fn stats_line() -> alloc::string::String {
+    let p = player();
+    let (zfill, qempty, feed_gap_max_us, qdepth_min, skip) = audio_out::stats();
+    alloc::format!(
+        "frames={} state={} dec_max_us={} fill_max_us={} tick_gap_max_us={} qfree_min={} perr={}\nzfill={} qempty={} feed_gap_max_us={} qdepth_min={} fed={} skip={}",
+        p.frames,
+        p.state,
+        p.dec_max_us,
+        p.fill_max_us,
+        p.tick_gap_max_us,
+        p.qfree_min,
+        p.perr_total,
+        zfill,
+        qempty,
+        feed_gap_max_us,
+        qdepth_min,
+        p.fed_bytes,
+        skip
+    )
 }

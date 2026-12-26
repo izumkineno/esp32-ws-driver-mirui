@@ -256,7 +256,7 @@ async fn main(spawner: Spawner) -> ! {
                 browser.do_action(act, idx, &handle);
             }
         }
-        crate::logic::mp3::tick(&mut browser, &handle);
+        crate::logic::mp3::tick(&mut browser, &handle).await;
         // Remote (WiFi portal) SD ops queued by HTTP tasks.
         if let Some(info) = sd_remote.service(&mut browser, &handle) {
             sd_mib = Some(info.total_mib);
@@ -266,11 +266,16 @@ async fn main(spawner: Spawner) -> ! {
         // the same slot sd_remote.service() drains above (their
         // ops execute on the next tick's service call).
         logic::debug_log::service(&mut sd_remote);
-        logic::debug_ops::service(&handle, &mut sd_remote, &|| {
-            let mut s = alloc::string::String::new();
-            let _ = app.diagnostics_snapshot().format(&mut s);
-            s
-        });
+        logic::debug_ops::service(
+            &handle,
+            &mut sd_remote,
+            &|| {
+                let mut s = alloc::string::String::new();
+                let _ = app.diagnostics_snapshot().format(&mut s);
+                s
+            },
+            &|| crate::logic::mp3::stats_line(),
+        );
         esp::surface::service_snapshot();
         // WiFi debug actions queued by the UI, then mirror the
         // driver connection state into the model on change.

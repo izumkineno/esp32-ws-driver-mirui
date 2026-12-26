@@ -1736,6 +1736,8 @@ async fn handle_debug_cmd(request: &[u8]) -> (String, HttpBody) {
         ops::CMD_CLEARLOG
     } else if cmd_name == b"diag" {
         ops::CMD_DIAG
+    } else if cmd_name == b"mp3stat" {
+        ops::CMD_MP3STAT
     } else {
         return debug_err("400 Bad Request", "unknown_cmd");
     };

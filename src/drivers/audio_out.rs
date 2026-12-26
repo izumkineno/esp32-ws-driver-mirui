@@ -11,7 +11,7 @@
 //! `take_zfill`. Slot layout: word0 = valid data-word count,
 //! data words follow at +1.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use embassy_time::Instant;
 use esp_hal::{
@@ -53,12 +53,25 @@ pub const I2S_RATE_HZ: u32 = 44100;
 const RING_SLOTS: usize = 8;
 const SLOT_BYTES: usize = 4092;
 const RING_BYTES: usize = RING_SLOTS * SLOT_BYTES;
-const GUARD_SLOTS: usize = 5;
+/// Guard ahead of the playhead: 7 slots ≈162 ms. Must exceed
+/// the worst feeder starvation during decode bursts (~150-180 ms
+/// on the same executor) or the catch-up skip fires and the DMA
+/// replays a stale slot.
+const GUARD_SLOTS: usize = 7;
 
 static mut FRAME_BUF: *mut u32 = core::ptr::null_mut();
 static FRAME_HEAD: AtomicU32 = AtomicU32::new(0);
 static FRAME_TAIL: AtomicU32 = AtomicU32::new(0);
 static ZFILL: AtomicU32 = AtomicU32::new(0);
+// u32-backed (Xtensa has no AtomicU64; repo precedent in
+// drivers::display busy_us): widened to u64 in `stats()`.
+// Per-track reset keeps every value far from the u32 wrap.
+static ZFILL_TOT: AtomicU32 = AtomicU32::new(0);
+static QEMPTY: AtomicU32 = AtomicU32::new(0);
+static FEED_GAP_MAX_US: AtomicU32 = AtomicU32::new(0);
+static QDEPTH_MIN: AtomicU32 = AtomicU32::new(u32::MAX);
+static STALE_SKIP: AtomicU32 = AtomicU32::new(0);
+static STREAM_BEGIN: AtomicBool = AtomicBool::new(false);
 
 
 /// Free committed queue slots (partial uncommitted slot not
@@ -112,6 +125,15 @@ fn queue_read_slot() -> Option<*mut u32> {
 
 fn queue_consume_one() {
     FRAME_TAIL.fetch_add(1, Ordering::Release);
+}
+
+/// Committed frame-queue depth (head - tail); min-sampled by
+/// the feeder for MP3STAT. Consumer-side ordering mirrors
+/// `queue_read_slot`.
+pub(crate) fn queue_depth() -> u32 {
+    let head = FRAME_HEAD.load(Ordering::Acquire);
+    let tail = FRAME_TAIL.load(Ordering::Relaxed);
+    head.wrapping_sub(tail).min(FRAME_Q as u32)
 }
 
 /// Circular TX ring buffer: descriptors chained in a loop so
@@ -282,7 +304,11 @@ pub async fn audio_out_task(
         }
         if filled < dst.len() {
             ZFILL.fetch_add(1, Ordering::Relaxed);
+            ZFILL_TOT.fetch_add(1, Ordering::Relaxed);
             dst[filled..].fill(0);
+        }
+        if filled == 0 {
+            QEMPTY.fetch_add(1, Ordering::Relaxed);
         }
     };
 
@@ -310,14 +336,52 @@ pub async fn audio_out_task(
 
     // Feeder: track the playhead by elapsed time at the fixed
     // 44100 Hz clock and refill each slot while it is still
-    // GUARD_SLOTS ahead of the DMA. (Per-track adaptive clock
-    // tried 2026-12-25: 22050 Hz switch logged OK but produced
-    // silence — reverted; rate adaptation needs another route.)
+    // GUARD_SLOTS ahead of the DMA. On stream_begin (track
+    // start) re-anchor filled_until to the current DMA
+    // position and prime the ring ahead of the playing slot;
+    // if the feeder ever falls behind the playhead, skip
+    // ahead instead of refilling stale slots the DMA would
+    // replay. (Per-track adaptive clock tried 2026-12-25:
+    // 22050 Hz switch logged OK but produced silence —
+    // reverted; rate adaptation needs another route.)
     let t0 = Instant::now();
     let mut filled_until = RING_BYTES as u64;
+    let mut prev_feed = Instant::now();
     loop {
         embassy_time::Timer::after_millis(5).await;
+        let now_feed = Instant::now();
+        let gap_us = now_feed.duration_since(prev_feed).as_micros();
+        prev_feed = now_feed;
+        FEED_GAP_MAX_US.fetch_max(gap_us.min(u32::MAX as u64) as u32, Ordering::Relaxed);
+        QDEPTH_MIN.fetch_min(queue_depth(), Ordering::Relaxed);
         let playhead = t0.elapsed().as_micros() * (I2S_RATE_HZ as u64 * 4) / 1_000_000;
+        if STREAM_BEGIN.swap(false, Ordering::Relaxed) {
+            // Re-anchor the logical timeline to the current DMA
+            // position: prime every slot ahead of the playing
+            // slot in ascending order so queue data lands
+            // sequentially (zero-pads when the queue is empty).
+            let cur = playhead - (playhead % SLOT_BYTES as u64);
+            let mut pos = cur + SLOT_BYTES as u64;
+            let end = cur + RING_BYTES as u64;
+            while pos < end {
+                let idx = ((pos / SLOT_BYTES as u64) % RING_SLOTS as u64) as usize;
+                // SAFETY: slot at cur is playing and skipped;
+                // slots ahead are still in the future.
+                let dst = unsafe {
+                    core::slice::from_raw_parts_mut(ring_base.add(idx * SLOT_BYTES), SLOT_BYTES)
+                };
+                fill_slot(dst);
+                pos += SLOT_BYTES as u64;
+            }
+            filled_until = end;
+        }
+        let cur = playhead - (playhead % SLOT_BYTES as u64);
+        if filled_until <= cur {
+            // Feeder fell behind the DMA: jump to the first
+            // unplayed slot instead of filling stale slots.
+            filled_until = cur + SLOT_BYTES as u64;
+            STALE_SKIP.fetch_add(1, Ordering::Relaxed);
+        }
         let target = playhead + (GUARD_SLOTS * SLOT_BYTES) as u64;
         while filled_until < target {
             let idx = ((filled_until / SLOT_BYTES as u64) % RING_SLOTS as u64) as usize;
@@ -336,4 +400,34 @@ pub async fn audio_out_task(
 /// Zero-fill slot count since the last take (stats reporting).
 pub fn take_zfill() -> u32 {
     ZFILL.swap(0, Ordering::Relaxed)
+}
+
+/// Signal the feeder to re-anchor its logical timeline to the
+/// current DMA position (track start, called from
+/// `logic::mp3::reset_stats` alongside `reset_stats`).
+pub fn stream_begin() {
+    STREAM_BEGIN.store(true, Ordering::Relaxed);
+}
+
+/// Reset cumulative MP3STAT consumer counters (track start,
+/// called from `logic::mp3::reset_stats`). The windowed
+/// `ZFILL` counter behind `take_zfill` is untouched.
+pub fn reset_stats() {
+    ZFILL_TOT.store(0, Ordering::Relaxed);
+    QEMPTY.store(0, Ordering::Relaxed);
+    FEED_GAP_MAX_US.store(0, Ordering::Relaxed);
+    QDEPTH_MIN.store(u32::MAX, Ordering::Relaxed);
+    STALE_SKIP.store(0, Ordering::Relaxed);
+}
+
+/// Cumulative consumer MP3STAT counters in contract order:
+/// (zfill, qempty, feed_gap_max_us, qdepth_min, skip).
+pub fn stats() -> (u64, u64, u64, u32, u64) {
+    (
+        ZFILL_TOT.load(Ordering::Relaxed) as u64,
+        QEMPTY.load(Ordering::Relaxed) as u64,
+        FEED_GAP_MAX_US.load(Ordering::Relaxed) as u64,
+        QDEPTH_MIN.load(Ordering::Relaxed),
+        STALE_SKIP.load(Ordering::Relaxed) as u64,
+    )
 }
