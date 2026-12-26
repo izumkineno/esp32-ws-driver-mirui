@@ -153,12 +153,8 @@ pub(crate) fn alloc_psram_slice<T>(len: usize) -> &'static mut [T] {
 /// - resource: `MonoClock`
 pub struct BoardClockPlugin;
 
-impl<B, F> Plugin<B, F> for BoardClockPlugin
-where
-    B: Surface,
-    F: mirui::app::RendererFactory<B>,
-{
-    fn build(&mut self, app: &mut App<B, F>) {
+impl Plugin for BoardClockPlugin {
+    fn build(&mut self, app: &mut mirui::app::PluginContext<'_>) {
         mirui::core::time::set_clock(board_uptime_ns);
         app.add_resource(MonoClock::from_time_source());
     }
@@ -178,12 +174,8 @@ pub struct PhaseLogPlugin {
     wall_ns: u64,
 }
 
-impl<B, F> Plugin<B, F> for PhaseLogPlugin
-where
-    B: Surface,
-    F: mirui::app::RendererFactory<B>,
-{
-    fn build(&mut self, _app: &mut App<B, F>) {}
+impl Plugin for PhaseLogPlugin {
+    fn build(&mut self, _app: &mut mirui::app::PluginContext<'_>) {}
     fn on_timing(
         &mut self,
         _world: &mut mirui::ecs::World,
@@ -214,6 +206,124 @@ where
             *self = Self::default();
         }
     }
+}
+
+/// Single source of the internal heap arena addresses and byte
+/// lengths, in registration order: reclaimed (64 KiB) first, then the
+/// ordinary BSS arena (96 KiB). Never create references to the arenas;
+/// callers receive raw pointers only.
+pub(crate) fn internal_heaps() -> [(*mut u8, usize); 2] {
+    #[ram(reclaimed)]
+    static mut RECLAIMED_HEAP: core::mem::MaybeUninit<[u32; 64 * 1024 / 4]> =
+        core::mem::MaybeUninit::uninit();
+    static mut BSS_HEAP: core::mem::MaybeUninit<[u32; 96 * 1024 / 4]> =
+        core::mem::MaybeUninit::uninit();
+
+    const fn parts<const N: usize>(
+        p: *mut core::mem::MaybeUninit<[u32; N]>,
+    ) -> (*mut u8, usize) {
+        (p.cast(), core::mem::size_of::<[u32; N]>())
+    }
+
+    [
+        parts(core::ptr::addr_of_mut!(RECLAIMED_HEAP)),
+        parts(core::ptr::addr_of_mut!(BSS_HEAP)),
+    ]
+}
+extern "C" {
+    static _data_start: u8;
+    static _stack_start_cpu0: u8;
+    static _stack_end_cpu0: u8;
+}
+
+/// Non-heap internal SRAM linked between `_data_start` and
+/// `_stack_start_cpu0`: data/wifi/BSS statics, alignment padding and
+/// the CPU0 stack reservation, excluding the ordinary BSS heap arena
+/// inside that span. The reclaimed arena sits outside the span and
+/// is heap, so managed internal SRAM is this value plus heap used.
+pub(crate) fn sram_nonheap_bytes() -> u32 {
+    let stack_top = core::ptr::addr_of!(_stack_start_cpu0) as u32;
+    let data_start = core::ptr::addr_of!(_data_start) as u32;
+    let linked = stack_top.saturating_sub(data_start);
+    let (_, bss_heap_len) = internal_heaps()[1];
+    linked.saturating_sub(bss_heap_len as u32)
+}
+
+/// Copy `dst.len()` bytes starting at `addr` using raw Xtensa byte
+/// loads, without creating Rust references to the (possibly
+/// uninitialized, non-atomic, live) source SRAM.
+///
+/// # Safety
+/// The caller must guarantee that `[addr, addr + dst.len())` lies in
+/// readable internal DRAM and that `dst` is disjoint external staging
+/// that does not alias the source range.
+pub(crate) unsafe fn sample_sram(addr: u32, dst: &mut [u8]) {
+    for (offset, byte) in dst.iter_mut().enumerate() {
+        let value: u32;
+        unsafe {
+            core::arch::asm!(
+                "l8ui {value}, {src}, 0",
+                value = out(reg) value,
+                src = in(reg) addr + offset as u32,
+
+                options(nostack, readonly)
+            );
+        }
+        *byte = value as u8;
+    }
+}
+
+/// Watermark pattern painted over unused stack at boot. Both CPU
+/// stacks use it: a word still holding the pattern was never
+/// touched, so used depth is measured, not estimated.
+pub(crate) const STACK_PATTERN: u32 = 0xA5A5_A5A5;
+
+/// Paint the unused CPU0 stack (below the current SP) with
+/// STACK_PATTERN. Call as the first statement of main. Interrupts
+/// are masked at level 5 during the fill so a firing timer cannot
+/// have a live frame overwritten by the descending paint pointer.
+pub(crate) fn paint_cpu0_stack() {
+    let bottom = (core::ptr::addr_of!(_stack_end_cpu0) as u32 + 64 + 3) & !3;
+    let top_limit = core::ptr::addr_of!(_stack_start_cpu0) as u32;
+    let sp: u32;
+    unsafe {
+        core::arch::asm!("mov {sp}, sp", sp = out(reg) sp, options(nostack, nomem));
+    }
+    let top = sp.min(top_limit) & !3;
+    let old_ps: u32;
+    unsafe {
+        core::arch::asm!("rsil {old}, 5", old = out(reg) old_ps, options(nostack, nomem));
+        let mut p = bottom;
+        while p < top {
+            core::ptr::write_volatile(p as *mut u32, STACK_PATTERN);
+            p += 4;
+        }
+        core::arch::asm!("wsr.ps {old}; rsync", old = in(reg) old_ps, options(nostack, nomem));
+    }
+}
+
+/// Painted CPU0 stack span in bytes (guard-skipped), from linker
+/// symbols — collected, not a fixed constant.
+pub(crate) fn stack_cpu0_capacity_bytes() -> u32 {
+    let bottom = (core::ptr::addr_of!(_stack_end_cpu0) as u32 + 64 + 3) & !3;
+    let top = core::ptr::addr_of!(_stack_start_cpu0) as u32;
+    top.saturating_sub(bottom)
+}
+
+/// CPU0 stack bytes ever touched: capacity minus the untouched
+/// pattern run still present from the stack bottom upward.
+pub(crate) fn stack_cpu0_used_bytes() -> u32 {
+    let bottom = (core::ptr::addr_of!(_stack_end_cpu0) as u32 + 64 + 3) & !3;
+    let cap = stack_cpu0_capacity_bytes();
+    let mut p = bottom;
+    while p < bottom + cap {
+        let w = unsafe { core::ptr::read_volatile(p as *const u32) };
+        if w != STACK_PATTERN {
+            break;
+        }
+        p += 4;
+    }
+    cap.saturating_sub(p - bottom)
 }
 
 /// One-time board bring-up, in dependency order:
@@ -256,8 +366,17 @@ pub fn init(peripherals: Peripherals) -> BoardPeripherals {
     // display CHUNK_BUF, moved to PSRAM (ffe31de): _bss_end lands
     // where it was before that move, so stack-guard geometry is
     // unchanged from the proven baseline while free heap grows.
-    esp_alloc::heap_allocator!(#[ram(reclaimed)] size: 64 * 1024);
-    esp_alloc::heap_allocator!(size: 96 * 1024);
+    // SAFETY: the arenas from `internal_heaps` are exclusively owned by
+    // the heap and registered exactly once here, before any allocation.
+    for (ptr, len) in internal_heaps() {
+        unsafe {
+            esp_alloc::HEAP.add_region(esp_alloc::HeapRegion::new(
+                ptr,
+                len,
+                esp_alloc::MemoryCapability::Internal.into(),
+            ));
+        }
+    }
 
     // (2) PSRAM heap (octal mode), mirroring esp_slint board/mod.rs:35-42.
     esp_alloc::psram_allocator!(

@@ -10,9 +10,23 @@ pub(super) struct HomeMonitor {
     #[property]
     pub cpu1: Fixed,
     #[property]
-    pub sram_used: Fixed,
+    pub sram_used10: Fixed,
     #[property]
-    pub sram_total: Fixed,
+    pub sram_max10: Fixed,
+    #[property]
+    pub sram_total10: Fixed,
+    #[property]
+    pub sram_nonheap10: Fixed,
+    #[property]
+    pub sram_free10: Fixed,
+    #[property]
+    pub stack0_used10: Fixed,
+    #[property]
+    pub stack0_cap10: Fixed,
+    #[property]
+    pub stack1_used10: Fixed,
+    #[property]
+    pub stack1_cap10: Fixed,
     #[property]
     pub psram_used: Fixed,
     #[property]
@@ -132,8 +146,15 @@ pub(crate) fn home_monitor_render(
 
     let cpu0 = demo.cpu0.to_int().max(0);
     let cpu1 = demo.cpu1.to_int().max(0);
-    let sram_used = demo.sram_used.to_int().max(0);
-    let sram_total = demo.sram_total.to_int().max(0);
+    let sram_used10 = demo.sram_used10.to_int().max(0);
+    let sram_max10 = demo.sram_max10.to_int().max(0);
+    let sram_total10 = demo.sram_total10.to_int().max(0);
+    let sram_nonheap10 = demo.sram_nonheap10.to_int().max(0);
+    let sram_free10 = demo.sram_free10.to_int().max(0);
+    let stack0_used10 = demo.stack0_used10.to_int().max(0);
+    let stack0_cap10 = demo.stack0_cap10.to_int().max(0);
+    let stack1_used10 = demo.stack1_used10.to_int().max(0);
+    let stack1_cap10 = demo.stack1_cap10.to_int().max(0);
     let psram_used = demo.psram_used.to_int().max(0);
     let psram_total = demo.psram_total.to_int().max(0);
     let flash_used = demo.flash_used.to_int().max(0);
@@ -175,12 +196,16 @@ pub(crate) fn home_monitor_render(
                 bar_den = 100;
             }
             2 => {
-                v.push_u32(sram_used as u32);
+                v.push_u32((sram_used10 / 10) as u32);
+                v.push_byte(b'.');
+                v.push_u32((sram_used10 % 10) as u32);
                 v.push_byte(b'/');
-                v.push_u32(sram_total as u32);
+                v.push_u32((sram_total10 / 10) as u32);
+                v.push_byte(b'.');
+                v.push_u32((sram_total10 % 10) as u32);
                 v.push_str(" KiB");
-                bar_num = sram_used;
-                bar_den = sram_total.max(1);
+                bar_num = sram_used10;
+                bar_den = sram_total10.max(1);
             }
             3 => {
                 v.push_u32(psram_used as u32);
@@ -279,6 +304,43 @@ pub(crate) fn home_monitor_render(
                 let fw = (bn * bw).checked_div(bar_den.max(1)).unwrap_or(0);
                 fill_rect!(bx, y + 18, fw, 6, fill, 0);
             }
+        }
+        if i == 2 {
+            // SRAM detail line, all directly collected: MAX =
+            // managed peak since boot (sampled), FREE = heap
+            // free now (allocator counters), STA = linked
+            // non-heap footprint, S0/S1 = CPU0/CPU1 stack
+            // watermark used/capacity.
+            let mut cap = NumBuf::new();
+            cap.push_str("MAX ");
+            cap.push_u32((sram_max10 / 10) as u32);
+            cap.push_byte(b'.');
+            cap.push_u32((sram_max10 % 10) as u32);
+            cap.push_str(" FREE ");
+            cap.push_u32((sram_free10 / 10) as u32);
+            cap.push_byte(b'.');
+            cap.push_u32((sram_free10 % 10) as u32);
+            cap.push_str(" STA ");
+            cap.push_u32((sram_nonheap10 / 10) as u32);
+            cap.push_byte(b'.');
+            cap.push_u32((sram_nonheap10 % 10) as u32);
+            cap.push_str(" S0 ");
+            cap.push_u32((stack0_used10 / 10) as u32);
+            cap.push_byte(b'.');
+            cap.push_u32((stack0_used10 % 10) as u32);
+            cap.push_byte(b'/');
+            cap.push_u32((stack0_cap10 / 10) as u32);
+            cap.push_byte(b'.');
+            cap.push_u32((stack0_cap10 % 10) as u32);
+            cap.push_str(" S1 ");
+            cap.push_u32((stack1_used10 / 10) as u32);
+            cap.push_byte(b'.');
+            cap.push_u32((stack1_used10 % 10) as u32);
+            cap.push_byte(b'/');
+            cap.push_u32((stack1_cap10 / 10) as u32);
+            cap.push_byte(b'.');
+            cap.push_u32((stack1_cap10 % 10) as u32);
+            stamp!(lx, y + 25, cap.as_bytes(), 1, subtext);
         }
         y += MONITOR_ROW_H;
     }

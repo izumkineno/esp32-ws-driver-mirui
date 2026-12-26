@@ -437,7 +437,7 @@ pub const FLUSH_MAX_RECTS: usize = 8;
 /// CPU1 stack size. The worker's live frames are shallow
 /// (`write_window` stages chunks in the PSRAM chunk buffer, not on
 /// the stack), so the esp-hal example's 8 KiB leaves ample headroom.
-const FLUSH_CORE_STACK_BYTES: usize = 8192;
+pub(crate) const FLUSH_CORE_STACK_BYTES: usize = 8192;
 
 const FLUSH_DONE_NONE: u8 = 0;
 const FLUSH_DONE_OK: u8 = 1;
@@ -588,6 +588,14 @@ pub fn start_flush_core(
     // fails in `start_app_core` with `CoreAlreadyRunning`).
     let queue: &'static FlushQueue = unsafe { &*core::ptr::addr_of_mut!(FLUSH_QUEUE) };
     let stack = unsafe { &mut *core::ptr::addr_of_mut!(FLUSH_CORE_STACK) };
+ // Paint the whole CPU1 stack before the worker starts: the
+ // watermark scan in flush_stack_used_bytes then measures the
+ // deepest touch directly.
+ for i in 0..FLUSH_CORE_STACK_BYTES / 4 {
+ unsafe {
+ core::ptr::write_volatile(stack.bottom().add(i), crate::esp::board::STACK_PATTERN);
+ }
+ }
     let transfer = DisplayTransfer(display);
     let mut cpu_control = CpuControl::new(cpu_ctrl);
     let guard = cpu_control
@@ -600,6 +608,23 @@ pub fn start_flush_core(
     // flush core with no way to hand the display back).
     core::mem::forget(guard);
     FlushHandle(queue)
+}
+
+/// CPU1 flush-worker stack bytes ever touched (capacity minus the
+/// untouched watermark run from the stack bottom). Diagnostic
+/// read only; the worker owns the stack, scanned words are
+/// read_volatile so no reference to live frames is created.
+pub(crate) fn flush_stack_used_bytes() -> u32 {
+ let base = core::ptr::addr_of!(FLUSH_CORE_STACK) as *const u32;
+ let mut words = 0u32;
+ while words < (FLUSH_CORE_STACK_BYTES / 4) as u32 {
+ let w = unsafe { core::ptr::read_volatile(base.add(words as usize)) };
+ if w != crate::esp::board::STACK_PATTERN {
+ break;
+ }
+ words += 1;
+ }
+ (FLUSH_CORE_STACK_BYTES as u32).saturating_sub(words * 4)
 }
 
 /// CPU1 worker: spin-wait for jobs, flush them one by one. Never

@@ -12,10 +12,35 @@ pub struct MonitorSnapshot {
     pub cpu1_pct: u8,
     pub heap_used_kib: u32,
     pub heap_total_kib: u32,
-    /// Internal SRAM gauge (statics + heap arenas used/total);
-    /// rendered on the monitor page in place of the heap row.
-    pub sram_used_kib: u32,
-    pub sram_total_kib: u32,
+    /// Managed internal SRAM in tenths of KiB, summed from direct
+    /// measurements only: linked non-heap footprint (linker-symbol
+    /// span minus the BSS heap arena inside it) plus internal-heap
+    /// used. No fixed physical total is involved.
+    pub sram_used_kib10: u32,
+    /// Peak managed SRAM since boot (same composition as
+    /// `sram_used_kib10`), in tenths of KiB. Its heap part is the
+    /// highest internal-heap used sample at main-loop points.
+    pub sram_max_kib10: u32,
+    /// Managed capacity in tenths of KiB: non-heap linked span
+    /// plus internal-heap capacity from allocator region stats.
+    pub sram_total_kib10: u32,
+    /// Linked non-heap footprint above, in tenths of KiB: the
+    /// static/stack part of managed SRAM and the main candidate
+    /// for moving to PSRAM or shrinking.
+    pub sram_nonheap_kib10: u32,
+    /// Internal-heap free bytes right now, summed from allocator
+    /// region-stats free counters, in tenths of KiB.
+    pub sram_free_kib10: u32,
+    /// CPU0 stack bytes ever touched (boot watermark scan),
+    /// in tenths of KiB.
+    pub stack0_used_kib10: u32,
+    /// Painted CPU0 stack span from linker symbols, tenths KiB.
+    pub stack0_cap_kib10: u32,
+    /// CPU1 flush-worker stack bytes ever touched (watermark
+    /// scan), in tenths of KiB.
+    pub stack1_used_kib10: u32,
+    /// CPU1 flush-worker stack capacity, tenths of KiB.
+    pub stack1_cap_kib10: u32,
     pub psram_used_kib: u32,
     pub psram_total_kib: u32,
     pub flash_used_kib: u32,
@@ -165,9 +190,23 @@ pub struct MonitorModel {
     #[observe]
     pub heap_total_kib: u32,
     #[observe]
-    pub sram_used_kib: u32,
+    pub sram_total_kib10: u32,
     #[observe]
-    pub sram_total_kib: u32,
+    pub sram_used_kib10: u32,
+    #[observe]
+    pub sram_max_kib10: u32,
+    #[observe]
+    pub sram_nonheap_kib10: u32,
+    #[observe]
+    pub sram_free_kib10: u32,
+    #[observe]
+    pub stack0_used_kib10: u32,
+    #[observe]
+    pub stack0_cap_kib10: u32,
+    #[observe]
+    pub stack1_used_kib10: u32,
+    #[observe]
+    pub stack1_cap_kib10: u32,
     #[observe]
     pub psram_used_kib: u32,
     #[observe]
@@ -287,8 +326,15 @@ impl MonitorModel {
             cpu1_pct: s.cpu1_pct,
             heap_used_kib: s.heap_used_kib,
             heap_total_kib: s.heap_total_kib,
-            sram_used_kib: s.sram_used_kib,
-            sram_total_kib: s.sram_total_kib,
+            sram_used_kib10: s.sram_used_kib10,
+            sram_max_kib10: s.sram_max_kib10,
+            sram_total_kib10: s.sram_total_kib10,
+            sram_nonheap_kib10: s.sram_nonheap_kib10,
+            sram_free_kib10: s.sram_free_kib10,
+            stack0_used_kib10: s.stack0_used_kib10,
+            stack0_cap_kib10: s.stack0_cap_kib10,
+            stack1_used_kib10: s.stack1_used_kib10,
+            stack1_cap_kib10: s.stack1_cap_kib10,
             psram_used_kib: s.psram_used_kib,
             psram_total_kib: s.psram_total_kib,
             flash_used_kib: s.flash_used_kib,
@@ -345,8 +391,15 @@ impl MonitorModel {
         self.cpu1_pct = s.cpu1_pct;
         self.heap_used_kib = s.heap_used_kib;
         self.heap_total_kib = s.heap_total_kib;
-        self.sram_used_kib = s.sram_used_kib;
-        self.sram_total_kib = s.sram_total_kib;
+        self.sram_used_kib10 = s.sram_used_kib10;
+        self.sram_max_kib10 = s.sram_max_kib10;
+        self.sram_total_kib10 = s.sram_total_kib10;
+        self.sram_nonheap_kib10 = s.sram_nonheap_kib10;
+        self.sram_free_kib10 = s.sram_free_kib10;
+        self.stack0_used_kib10 = s.stack0_used_kib10;
+        self.stack0_cap_kib10 = s.stack0_cap_kib10;
+        self.stack1_used_kib10 = s.stack1_used_kib10;
+        self.stack1_cap_kib10 = s.stack1_cap_kib10;
         self.psram_used_kib = s.psram_used_kib;
         self.psram_total_kib = s.psram_total_kib;
         self.flash_used_kib = s.flash_used_kib;

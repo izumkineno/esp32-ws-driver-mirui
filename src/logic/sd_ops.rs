@@ -337,7 +337,11 @@ impl SdRemote {
     /// op executes on a later `service` tick; collect it with
     /// `poll_result`.
     pub fn submit(&mut self, op: u32, path: &[u8], data: &[u8], off: u32, want: u32) -> bool {
-        if path.len() > PATH_MAX || data.len() > CHUNK_MAX {
+        self.submit_with(op, path, data.len(), off, want, |dst| dst.copy_from_slice(data))
+    }
+
+    pub(super) fn submit_with(&mut self, op: u32, path: &[u8], data_len: usize, off: u32, want: u32, fill: impl FnOnce(&mut [u8])) -> bool {
+        if path.len() > PATH_MAX || data_len > CHUNK_MAX {
             return false;
         }
         ensure_buffers();
@@ -356,9 +360,9 @@ impl SdRemote {
         REQ_PATH2_LEN.store(0, Ordering::Relaxed);
         REQ_OFF.store(off, Ordering::Relaxed);
         let is_data_op = op == OP_WRITE_CHUNK || op == OP_APPEND;
-        REQ_LEN.store(if is_data_op { data.len() as u32 } else { want }, Ordering::Relaxed);
-        if is_data_op && !data.is_empty() {
-            buf_in()[..data.len()].copy_from_slice(data);
+        REQ_LEN.store(if is_data_op { data_len as u32 } else { want }, Ordering::Relaxed);
+        if is_data_op && data_len != 0 {
+            fill(&mut buf_in()[..data_len]);
         }
         REQ_SRC.store(1, Ordering::Relaxed);
         REQ_OP.store(op, Ordering::Relaxed);

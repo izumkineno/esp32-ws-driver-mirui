@@ -323,6 +323,14 @@ pub struct BoardSurface {
     last_flush_log_us: u64,
 }
 
+impl mirui::render::DefaultRenderer for BoardSurface {
+    type Factory = mirui::render::SwRendererFactory;
+
+    fn default_renderer(&self) -> Self::Factory {
+        mirui::render::SwRendererFactory::platform_default()
+    }
+}
+
 impl BoardSurface {
     /// Allocates the PSRAM framebuffer, S3 shadow buffer, and
     /// shadow-valid bitset (each with its placement assert) and

@@ -1744,7 +1744,8 @@ impl SdWriter {
             if tail < 2 {
                 return Err(WErr::BadChain);
             }
-            let hops = ((found.size + cb - 1) / cb - 1) as u32;
+            let last_byte = found.size - 1;
+            let hops = (last_byte / cb) as u32;
             let mut guard = self.total_clusters + 2;
             for _ in 0..hops {
                 if guard == 0 {
@@ -1757,8 +1758,10 @@ impl SdWriter {
                 }
                 tail = v;
             }
-            sector_in_cluster = ((found.size % cb) / 512) as u32;
-            sector_used = (found.size % 512) as usize;
+            // Full tail must keep sector_in_cluster == spc so flush_session_sector extends the chain.
+            let tail_bytes = last_byte % cb + 1;
+            sector_in_cluster = (tail_bytes / 512) as u32;
+            sector_used = (tail_bytes % 512) as usize;
             if sector_used > 0 {
                 let lba = self.cluster_lba(tail)? + sector_in_cluster;
                 dev.read_sector(lba, &mut sector_buf)?;

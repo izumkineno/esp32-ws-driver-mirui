@@ -249,6 +249,7 @@ pub(crate) fn home_list_render(
                 transform: paint.transform(),
                 quad: None,
                 texture: &texture,
+                src_rect: None,
                 opa: 255,
                 radius: Fixed::ZERO,
                 composite: CompositeMode::SourceOver,

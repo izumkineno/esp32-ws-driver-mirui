@@ -14,12 +14,13 @@
 //! - per region in table order: `data[len]`, then FNV-1a32 u32
 //!   (init 0x811C9DC5, prime 0x01000193, xor-then-multiply per byte)
 //!
-//! Only internal SRAM is dumped (never PSRAM): the `.data` and
-//! `.bss` ranges bracketed by the linker symbols `_data_start`/
-//! `_data_end` and `_bss_start`/`_bss_end` (verified in the current
-//! release ELF), plus the fixed dram2 window
-//! `0x3FF80000..0x3FF92000` (no linker boundary symbol exists for
-//! it; `_dram2_uninit_bss_*` brackets an empty range in this build).
+//! Only internal SRAM is dumped (never PSRAM): the continuous
+//! range bracketed by the linker symbols `_data_start` through
+//! `_stack_start_cpu0` (`dram_data`, `dram_wifi`, `dram_bss`,
+//! `dram_noinit`, then `cpu0_stack`), plus `dram2`, the actual
+//! registered reclaimed arena from
+//! `crate::esp::board::internal_heaps()`. The ordinary arena sits
+//! inside `dram_bss` and is not dumped twice.
 
 use crate::drivers::sd_write::WErr;
 use crate::logic::sd_ops::{self, SdRemote};
@@ -29,12 +30,16 @@ const CHUNK: usize = 512;
 const INFLIGHT_TIMEOUT_MS: u64 = 2000;
 const FNV_INIT: u32 = 0x811C_9DC5;
 const FNV_PRIME: u32 = 0x0100_0193;
+const REGION_COUNT: usize = 6;
+const HEADER_LEN: usize = 20 * (1 + REGION_COUNT);
 
 extern "C" {
     static _data_start: u8;
     static _data_end: u8;
     static _bss_start: u8;
     static _bss_end: u8;
+    static _stack_end_cpu0: u8;
+    static _stack_start_cpu0: u8;
 }
 
 #[derive(Clone, Copy)]
@@ -48,14 +53,16 @@ fn sym_addr(sym: *const u8) -> u32 {
     sym as u32
 }
 
-fn regions() -> [Region; 3] {
+fn regions(dram2_addr: u32, dram2_len: u32) -> [Region; REGION_COUNT] {
     let data_start = sym_addr(core::ptr::addr_of!(_data_start));
     let data_end = sym_addr(core::ptr::addr_of!(_data_end));
     let bss_start = sym_addr(core::ptr::addr_of!(_bss_start));
     let bss_end = sym_addr(core::ptr::addr_of!(_bss_end));
+    let stack_end = sym_addr(core::ptr::addr_of!(_stack_end_cpu0));
+    let stack_start = sym_addr(core::ptr::addr_of!(_stack_start_cpu0));
     let mut make = |addr: u32, end: u32, name: &[u8]| Region {
         addr,
-        len: end.wrapping_sub(addr),
+        len: end - addr,
         name: {
             let mut n = [0u8; 12];
             n[..name.len()].copy_from_slice(name);
@@ -64,8 +71,19 @@ fn regions() -> [Region; 3] {
     };
     [
         make(data_start, data_end, b"dram_data"),
+        make(data_end, bss_start, b"dram_wifi"),
         make(bss_start, bss_end, b"dram_bss"),
-        make(0x3FF8_0000, 0x3FF9_2000, b"dram2"),
+        make(bss_end, stack_end, b"dram_noinit"),
+        make(stack_end, stack_start, b"cpu0_stack"),
+        Region {
+            addr: dram2_addr,
+            len: dram2_len,
+            name: {
+                let mut n = [0u8; 12];
+                n[..b"dram2".len()].copy_from_slice(b"dram2");
+                n
+            },
+        },
     ]
 }
 
@@ -95,8 +113,10 @@ enum InflightKind {
 #[derive(Clone, Copy)]
 struct Inflight {
     kind: InflightKind,
-    /// Bytes in `buf` for a Data op (FNV advances by these on OK).
+    /// Bytes in the submitted Data chunk; FNV advances to
+    /// `next_fnv` on OK.
     chunk_len: usize,
+    next_fnv: u32,
     since_ms: u64,
 }
 
@@ -114,9 +134,8 @@ fn fnv1a32(mut h: u32, bytes: &[u8]) -> u32 {
 
 /// One dump run. Not `Sync`-shared: owned by the main loop.
 pub struct DumpSession {
-    regions: [Region; 3],
-    header: [u8; 20 + 3 * 20],
-    buf: [u8; CHUNK],
+    regions: [Region; REGION_COUNT],
+    header: [u8; HEADER_LEN],
     phase: Phase,
     inflight: Option<Inflight>,
     region_idx: usize,
@@ -129,12 +148,14 @@ pub struct DumpSession {
 
 impl DumpSession {
     pub fn new() -> Self {
-        let regs = regions();
-        let mut header = [0u8; 20 + 3 * 20];
+        let [(reclaimed, r_len), (bss, b_len)] = crate::esp::board::internal_heaps();
+        let regs = regions(reclaimed as u32, r_len as u32);
+        let uptime_ms = now_ms() as u32;
+        let mut header = [0u8; HEADER_LEN];
         header[0..4].copy_from_slice(b"MDMP");
         header[4..6].copy_from_slice(&1u16.to_le_bytes());
         header[6..8].copy_from_slice(&(regs.len() as u16).to_le_bytes());
-        header[8..12].copy_from_slice(&(now_ms() as u32).to_le_bytes());
+        header[8..12].copy_from_slice(&uptime_ms.to_le_bytes());
         // image_start/image_end unknown: left 0 per format spec.
         for (i, r) in regs.iter().enumerate() {
             let off = 20 + i * 20;
@@ -142,11 +163,23 @@ impl DumpSession {
             header[off + 4..off + 8].copy_from_slice(&r.len.to_le_bytes());
             header[off + 8..off + 20].copy_from_slice(&r.name);
         }
-        crate::dlog!("[MEMDUMP] start regions={}", regs.len());
+        let stats = esp_alloc::HEAP.stats();
+        let dram2_free = stats.region_stats[0].as_ref().unwrap().free;
+        let dram_bss_free = stats.region_stats[1].as_ref().unwrap().free;
+        crate::dlog!(
+            "[MEMDUMP] start regions={} ms={} dram2=0x{:08x},{},{} dram_bss=0x{:08x},{},{}",
+            REGION_COUNT,
+            uptime_ms,
+            reclaimed as u32,
+            r_len,
+            dram2_free,
+            bss as u32,
+            b_len,
+            dram_bss_free
+        );
         Self {
             regions: regs,
             header,
-            buf: [0; CHUNK],
             phase: Phase::Delete,
             inflight: None,
             region_idx: 0,
@@ -189,29 +222,19 @@ impl DumpSession {
         self.phase == Phase::Done
     }
 
-    fn submit_op(&mut self, sd: &mut SdRemote, op: u32, data: &[u8], kind: InflightKind, chunk_len: usize) -> bool {
-        if sd.submit(op, PATH, data, 0, 0) {
-            self.inflight = Some(Inflight {
-                kind,
-                chunk_len,
-                since_ms: now_ms(),
-            });
-            true
-        } else {
-            // Mailbox slot busy (another op in flight): retry next tick.
-            false
-        }
-    }
-
     fn submit_next(&mut self, sd: &mut SdRemote) {
-        match self.phase {
-            Phase::Delete => {
-                self.submit_op(sd, sd_ops::OP_DELETE, &[], InflightKind::Delete, 0);
-            }
-            Phase::Header => {
-                let header = self.header;
-                self.submit_op(sd, sd_ops::OP_APPEND, &header, InflightKind::Header, 0);
-            }
+        let mut next_fnv = self.fnv;
+        let (kind, chunk_len, submitted) = match self.phase {
+            Phase::Delete => (
+                InflightKind::Delete,
+                0,
+                sd.submit(sd_ops::OP_DELETE, PATH, &[], 0, 0),
+            ),
+            Phase::Header => (
+                InflightKind::Header,
+                0,
+                sd.submit(sd_ops::OP_APPEND, PATH, &self.header, 0, 0),
+            ),
             Phase::RegionData => {
                 let r = self.regions[self.region_idx];
                 if !self.region_logged {
@@ -229,23 +252,34 @@ impl DumpSession {
                     self.phase = Phase::RegionFnv;
                     return;
                 }
-                // SAFETY: region ranges are internal SRAM; the copy
-                // is bounded by the region length computed from the
-                // linker symbols / fixed dram2 window.
-                let src = unsafe {
-                    core::slice::from_raw_parts((r.addr + self.region_off) as *const u8, n)
-                };
-                self.buf[..n].copy_from_slice(src);
-                let ptr = self.buf.as_ptr();
-                let data = unsafe { core::slice::from_raw_parts(ptr, n) };
-                self.submit_op(sd, sd_ops::OP_APPEND, data, InflightKind::Data, n);
+                let addr = r.addr + self.region_off;
+                // SAFETY: `addr..addr+n` lies in a linked DRAM
+                // range or the registered reclaimed arena, `n` is
+                // clamped to the remaining region length, and
+                // `dst` is the disjoint external PSRAM mailbox
+                // buffer claimed by `submit_with`.
+                let submitted = sd.submit_with(sd_ops::OP_APPEND, PATH, n, 0, 0, |dst| {
+                    unsafe { crate::esp::board::sample_sram(addr, dst) };
+                    next_fnv = fnv1a32(self.fnv, dst);
+                });
+                (InflightKind::Data, n, submitted)
             }
-            Phase::RegionFnv => {
-                let tail = self.fnv.to_le_bytes();
-                self.submit_op(sd, sd_ops::OP_APPEND, &tail, InflightKind::Fnv, 0);
-            }
-            Phase::Done => {}
+            Phase::RegionFnv => (
+                InflightKind::Fnv,
+                0,
+                sd.submit(sd_ops::OP_APPEND, PATH, &self.fnv.to_le_bytes(), 0, 0),
+            ),
+            Phase::Done => return,
+        };
+        if submitted {
+            self.inflight = Some(Inflight {
+                kind,
+                chunk_len,
+                next_fnv,
+                since_ms: now_ms(),
+            });
         }
+        // Else mailbox slot busy (another op in flight): retry next tick.
     }
 
     fn on_op_done(&mut self, inf: Inflight, code: i32) {
@@ -275,9 +309,7 @@ impl DumpSession {
             InflightKind::Data => {
                 if code == OK {
                     let r = self.regions[self.region_idx];
-                    // buf still holds the chunk that was submitted.
-                    let chunk: [u8; CHUNK] = self.buf;
-                    self.fnv = fnv1a32(self.fnv, &chunk[..inf.chunk_len]);
+                    self.fnv = inf.next_fnv;
                     self.region_off += inf.chunk_len as u32;
                     self.bytes_written += inf.chunk_len as u32;
                     if self.region_off >= r.len {

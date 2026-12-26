@@ -133,8 +133,8 @@ async fn main(spawner: Spawner) -> ! {
     let mut sd_mib: Option<u32> = None;
 
     let mut app = match App::builder(board_parts.surface)
-        .with_config(AppConfig::mcu_standard().with_motion_policy(MotionPolicy::Reduced))
-        .with_fonts(crate::ui::font_manager())
+        .config(AppConfig::mcu_standard().motion_policy(MotionPolicy::Reduced))
+        .fonts(crate::ui::font_manager())
         .try_build()
     {
         Ok(app) => app,
@@ -146,7 +146,6 @@ async fn main(spawner: Spawner) -> ! {
         }
     };
     app.add_plugin(esp::board::BoardClockPlugin);
-    app.with_default_systems();
 
     let b_mv = battery.read_mv();
     let (b_pct, b_state) = gauge.update(b_mv);
