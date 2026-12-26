@@ -22,7 +22,6 @@ use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use embassy_time::Timer;
 
 use crate::drivers::sd_card::SdInfo;
-use esp_println::println;
 use crate::drivers::sd_write::{Found, SdWriter, WErr};
 use crate::logic::model::MonitorHandle;
 use crate::logic::sd_browser::SdBrowser;
@@ -36,6 +35,7 @@ pub const OP_DELETE: u32 = 6;
 pub const OP_RENAME: u32 = 7;
 pub const OP_MKDIR: u32 = 8;
 pub const OP_ABORT: u32 = 9;
+pub const OP_APPEND: u32 = 10;
 
 /// Executor-visible response codes beyond `WErr` discriminants.
 pub const RESP_OK: u32 = 0;
@@ -60,6 +60,13 @@ static REQ_PATH_LEN: AtomicU32 = AtomicU32::new(0);
 static REQ_PATH2_LEN: AtomicU32 = AtomicU32::new(0);
 static RESP_CODE: AtomicU32 = AtomicU32::new(0);
 static RESP_LEN: AtomicU32 = AtomicU32::new(0);
+/// Mailbox owner tag: 0 = async `execute` (WiFi tasks), 1 =
+/// main-loop `submit` (debug_log). Keeps `poll_result` from
+/// consuming an FM op's DONE before its waiter reads it (and
+/// vice versa: `execute` claiming a DONE left by `submit` drops
+/// that result, which the debug_log state machine times out and
+/// retries).
+static REQ_SRC: AtomicU32 = AtomicU32::new(0);
 
 static BUF_IN: AtomicUsize = AtomicUsize::new(0);
 static BUF_OUT: AtomicUsize = AtomicUsize::new(0);
@@ -141,15 +148,16 @@ pub async fn execute(
     REQ_PATH_LEN.store(path.len() as u32, Ordering::Relaxed);
     REQ_PATH2_LEN.store(path2.len() as u32, Ordering::Relaxed);
     REQ_OFF.store(off, Ordering::Relaxed);
-    REQ_LEN.store(if op == OP_WRITE_CHUNK { data.len() as u32 } else { want }, Ordering::Relaxed);
-    if op == OP_WRITE_CHUNK {
+    REQ_LEN.store(if op == OP_WRITE_CHUNK || op == OP_APPEND { data.len() as u32 } else { want }, Ordering::Relaxed);
+    if op == OP_WRITE_CHUNK || op == OP_APPEND {
         buf_in()[..data.len()].copy_from_slice(data);
     }
+    REQ_SRC.store(0, Ordering::Relaxed);
     REQ_OP.store(op, Ordering::Relaxed);
     REQ_STATE.store(ST_PENDING, Ordering::Relaxed);
     for _ in 0..4000 {
         if REQ_STATE.load(Ordering::Relaxed) == ST_DONE {
-            println!(
+            crate::dlog!(
                 "[SDOP] op={} code={} len={}",
                 op,
                 RESP_CODE.load(Ordering::Relaxed),
@@ -254,6 +262,15 @@ pub struct SdRemote {
     writer: SdWriter,
     writer_open: bool,
     writer_epoch: u32,
+    /// Mount epoch of the most recently executed op (for
+    /// `poll_result` card-swap detection by submit-side callers).
+    last_epoch: u32,
+    /// Browser/handle pointers refreshed by every `service` call;
+    /// used only by `drive_cached` (debug_log `flush_now` drives
+    /// the executor from the main-loop tick, where both are owned
+    /// by the main loop frame for the program's lifetime).
+    tick_browser: *mut SdBrowser,
+    tick_handle: *const MonitorHandle,
 }
 
 impl SdRemote {
@@ -262,6 +279,9 @@ impl SdRemote {
             writer: SdWriter::new(),
             writer_open: false,
             writer_epoch: 0,
+            last_epoch: 0,
+            tick_browser: core::ptr::null_mut(),
+            tick_handle: core::ptr::null(),
         }
     }
 
@@ -273,6 +293,8 @@ impl SdRemote {
         handle: &MonitorHandle,
     ) -> Option<SdInfo> {
         ensure_buffers();
+        self.tick_browser = browser as *mut SdBrowser;
+        self.tick_handle = handle as *const MonitorHandle;
         if REQ_STATE.load(Ordering::Relaxed) != ST_PENDING {
             return None;
         }
@@ -290,6 +312,7 @@ impl SdRemote {
             path2[..path2_len].copy_from_slice(&REQ_PATH2[..path2_len]);
         }
         let epoch = browser.mount_epoch();
+        self.last_epoch = epoch;
         if self.writer_open && epoch != self.writer_epoch {
             // Card swapped/remounted under an open session: drop
             // it; the placeholder entry dies with the old card.
@@ -305,6 +328,79 @@ impl SdRemote {
         } else {
             None
         }
+    }
+
+    /// Non-blocking submit for main-loop callers (debug_log):
+    /// claims the single mailbox slot only from IDLE (an unconsumed
+    /// DONE or an in-flight FM op rejects), copies `data` into the
+    /// in-buffer for chunk/append ops, and publishes PENDING. The
+    /// op executes on a later `service` tick; collect it with
+    /// `poll_result`.
+    pub fn submit(&mut self, op: u32, path: &[u8], data: &[u8], off: u32, want: u32) -> bool {
+        if path.len() > PATH_MAX || data.len() > CHUNK_MAX {
+            return false;
+        }
+        ensure_buffers();
+        if REQ_STATE
+            .compare_exchange(ST_IDLE, ST_FILLING, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            return false;
+        }
+        // SAFETY: we hold the only claim; executor reads only
+        // after observing ST_PENDING (release store below).
+        unsafe {
+            REQ_PATH[..path.len()].copy_from_slice(path);
+        }
+        REQ_PATH_LEN.store(path.len() as u32, Ordering::Relaxed);
+        REQ_PATH2_LEN.store(0, Ordering::Relaxed);
+        REQ_OFF.store(off, Ordering::Relaxed);
+        let is_data_op = op == OP_WRITE_CHUNK || op == OP_APPEND;
+        REQ_LEN.store(if is_data_op { data.len() as u32 } else { want }, Ordering::Relaxed);
+        if is_data_op && !data.is_empty() {
+            buf_in()[..data.len()].copy_from_slice(data);
+        }
+        REQ_SRC.store(1, Ordering::Relaxed);
+        REQ_OP.store(op, Ordering::Relaxed);
+        REQ_STATE.store(ST_PENDING, Ordering::Relaxed);
+        true
+    }
+
+    /// Collect a `submit` result once the executor finished it:
+    /// `(code, len, epoch)` with code 0 = OK else a
+    /// `WErr`/`RESP_*` discriminant, len = response/write bytes,
+    /// epoch = card mount generation the op ran against. Only
+    /// consumes mailbox DONE owned by `submit` (REQ_SRC == 1);
+    /// FM results are left for their `execute` waiter.
+    pub fn poll_result(&mut self) -> Option<(i32, u32, u32)> {
+        if REQ_SRC.load(Ordering::Relaxed) != 1 {
+            return None;
+        }
+        if REQ_STATE.load(Ordering::Relaxed) != ST_DONE {
+            return None;
+        }
+        let code = RESP_CODE.load(Ordering::Relaxed);
+        let len = RESP_LEN.load(Ordering::Relaxed);
+        let _ = REQ_STATE.compare_exchange(ST_DONE, ST_IDLE, Ordering::Relaxed, Ordering::Relaxed);
+        Some((code as i32, len, self.last_epoch))
+    }
+
+    /// Run one pending op using the browser/handle captured by
+    /// the most recent `service` call. For `debug_log::flush_now`,
+    /// which must drive the executor synchronously from the
+    /// main-loop tick (both pointees are main-loop owned; no
+    /// `await` happens between capture and use).
+    pub fn drive_cached(&mut self) -> Option<SdInfo> {
+        if self.tick_browser.is_null() || self.tick_handle.is_null() {
+            return None;
+        }
+        // SAFETY: pointers refreshed at the top of every
+        // `service` call (main loop, same tick, before any
+        // debug_log/debug_ops service runs); the pointees outlive
+        // the program. flush_now calls this synchronously.
+        let browser = unsafe { &mut *self.tick_browser };
+        let handle = unsafe { &*self.tick_handle };
+        self.service(browser, handle)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -335,6 +431,12 @@ impl SdRemote {
         let (date, time) = dos_now(handle.model.uptime_s());
         self.writer.set_now(date, time);
         let w = &mut self.writer;
+        // Single writer: an append must never interleave with an
+        // open upload session; report busy so the caller retries
+        // after the session finishes (FM paths unaffected).
+        if op == OP_APPEND && w.session_active() {
+            return (RESP_BUSY, 0, false);
+        }
         let mut mutated = false;
         let result: Result<u32, WErr> = match op {
             OP_LIST => match w.resolve_dir(probe, path) {
@@ -379,6 +481,13 @@ impl SdRemote {
                 Err(e) => Err(e),
             },
             OP_WRITE_BEGIN => w.begin_write(probe, path).map(|_| 0),
+            OP_APPEND => {
+                let n = len.min(CHUNK_MAX);
+                // mutated stays false: appends are frequent log
+                // writes; skipping the browser refresh (and its
+                // mp3-state reset) keeps them off the FM path.
+                w.append_write(probe, path, &buf_in()[..n])
+            }
             OP_WRITE_CHUNK => {
                 let n = len.min(CHUNK_MAX);
                 w.write_chunk(probe, &buf_in()[..n]).map(|_| 0)

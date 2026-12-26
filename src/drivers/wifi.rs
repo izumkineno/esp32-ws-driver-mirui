@@ -47,7 +47,6 @@ use embedded_io_async::Write;
 use esp_hal::peripherals::WIFI;
 use esp_hal::rng::Rng;
 use static_cell::StaticCell;
-use esp_println::println;
 use esp_radio::wifi::{
     ap::AccessPointConfig, scan::ScanConfig, sta::StationConfig, AuthenticationMethodConfig,
     Config, ConnectionError, ControllerConfig, DisconnectReason, Interface, Password,
@@ -111,6 +110,15 @@ static SCAN_STATE: AtomicU32 = AtomicU32::new(SCAN_IDLE);
 static SCAN_COUNT: AtomicU32 = AtomicU32::new(0);
 static ACCESS_TOKEN: AtomicU32 = AtomicU32::new(0);
 static NET_IP: AtomicU32 = AtomicU32::new(0);
+static DISCONNECT_REASON: AtomicU32 = AtomicU32::new(0);
+static TOKEN_FAIL_COUNT: AtomicU32 = AtomicU32::new(0);
+static TOKEN_LOCK_UNTIL_MS: AtomicU32 = AtomicU32::new(0);
+
+/// Last station disconnect reason code (`DisconnectReason as u32`),
+/// 0 = none recorded yet.
+pub fn disconnect_reason_code() -> u32 {
+    DISCONNECT_REASON.load(Ordering::Relaxed)
+}
 
 static mut MAILBOX_CRED: Credentials = Credentials {
     ssid: [0; 32],
@@ -250,11 +258,11 @@ fn apply_config(
 ) -> bool {
     match controller.set_config(&wifi_config(ap_enabled, cred)) {
         Ok(()) => {
-            println!("[WIFI] mode applied, ap={}", ap_enabled);
+            crate::dlog!("[WIFI] mode applied, ap={}", ap_enabled);
             true
         }
         Err(error) => {
-            println!("[WIFI] mode change failed: {:?}", error);
+            crate::dlog!("[WIFI] mode change failed: {:?}", error);
             set_state(WIFI_ST_FAILED);
             false
         }
@@ -277,7 +285,7 @@ macro_rules! mk_static {
 /// a retry is a no-op in `Interface::station()`'s expect; treat
 /// failure as terminal until reboot).
 pub fn start(spawner: Spawner, wifi: WIFI<'static>) {
-    println!("[WIFI] starting: AP {} @ {}", AP_SSID_STR, AP_IP_STR);
+    crate::dlog!("[WIFI] starting: AP {} @ {}", AP_SSID_STR, AP_IP_STR);
     let ap_interface = Interface::access_point();
     let sta_interface = Interface::station();
     let initial = Config::AccessPointStation(StationConfig::default(), ap_config());
@@ -287,19 +295,21 @@ pub fn start(spawner: Spawner, wifi: WIFI<'static>) {
     ) {
         Ok(c) => c,
         Err(error) => {
-            println!("[WIFI] controller init failed: {:?}", error);
+            crate::dlog!("[WIFI] controller init failed: {:?}", error);
             set_state(WIFI_ST_FAILED);
             return;
         }
     };
     if let Err(error) = controller.set_power_saving(PowerSaveMode::None) {
-        println!("[WIFI] power saving config failed: {:?}", error);
+        crate::dlog!("[WIFI] power saving config failed: {:?}", error);
     }
 
     let rng = Rng::new();
     let seed = ((rng.random() as u64) << 32) | (rng.random() as u64);
     ACCESS_TOKEN.store(100_000 + (seed % 900_000) as u32, Ordering::Relaxed);
-    println!("[WIFI] file-manager token {}", ACCESS_TOKEN.load(Ordering::Relaxed));
+    // Serial-only on purpose: the dlog ring is served over HTTP
+    // (`/api/debug/log`), so the file-manager token must never enter it.
+    esp_println::println!("[WIFI] file-manager token {}", ACCESS_TOKEN.load(Ordering::Relaxed));
     let ap_net = embassy_net::Config::ipv4_static(StaticConfigV4 {
         address: Ipv4Cidr::new(AP_ADDRESS, 24),
         gateway: None,
@@ -325,7 +335,7 @@ pub fn start(spawner: Spawner, wifi: WIFI<'static>) {
                 Ok(token) => {
                     let _ = spawner.spawn(token);
                 }
-                Err(_) => println!("[WIFI] spawn failed"),
+                Err(_) => crate::dlog!("[WIFI] spawn failed"),
             }
         };
     }
@@ -334,7 +344,7 @@ pub fn start(spawner: Spawner, wifi: WIFI<'static>) {
     spawn!(net_task(sta_runner));
     spawn!(run_dhcp(ap_stack));
     spawn!(http_server(ap_stack, sta_stack));
-    println!("[WIFI] controller + network tasks spawned");
+    crate::dlog!("[WIFI] controller + network tasks spawned");
 }
 
 /// Translate a station disconnect reason into an actionable hint.
@@ -447,7 +457,7 @@ async fn save_credentials(cred: &Credentials) {
         }
     }
     ops::release_seq();
-    println!(
+    crate::dlog!(
         "[WIFI] credentials saved to SD WIFI.CFG (begin={} chunk={} finish={})",
         codes.0, codes.1, codes.2
     );
@@ -478,7 +488,7 @@ async fn forget_saved_credentials() {
     let (code, _) = ops_exec_retry(ops::OP_DELETE, CRED_PATH, &[], 0).await;
     ops::release_result();
     ops::release_seq();
-    println!("[WIFI] saved credentials forgotten (delete code={})", code);
+    crate::dlog!("[WIFI] saved credentials forgotten (delete code={})", code);
 }
 
 #[embassy_executor::task]
@@ -493,7 +503,7 @@ async fn wifi_controller(mut controller: WifiController<'static>, sta_stack: Sta
     let mut saved_load_pending = true;
     let mut saved_load_ticks: u32 = 25;
     set_state(WIFI_ST_AP_ON);
-    println!("[WIFI] controller task started (AP on)");
+    crate::dlog!("[WIFI] controller task started (AP on)");
 
     loop {
         // Publish the STA lease (device page shows it as the
@@ -535,7 +545,7 @@ async fn wifi_controller(mut controller: WifiController<'static>, sta_stack: Sta
         }
 
         if FORGET_PENDING.swap(0, Ordering::Relaxed) != 0 {
-            println!("[WIFI] forget requested: clearing saved credentials");
+            crate::dlog!("[WIFI] forget requested: clearing saved credentials");
             forget_saved_credentials().await;
             last_cred = None;
             connected = false;
@@ -551,7 +561,7 @@ async fn wifi_controller(mut controller: WifiController<'static>, sta_stack: Sta
             // SAFETY: http task wrote the mailbox synchronously
             // before raising the flag (module docs).
             let cred = unsafe { MAILBOX_CRED };
-            println!(
+            crate::dlog!(
                 "[WIFI] credentials received, ssid_len={}, password_len={}",
                 cred.ssid_len, cred.password_len
             );
@@ -573,7 +583,7 @@ async fn wifi_controller(mut controller: WifiController<'static>, sta_stack: Sta
                 saved_load_ticks = 25;
                 match load_saved_credentials().await {
                     SavedCreds::Found(cred) => {
-                        println!("[WIFI] saved credentials loaded (ssid_len={})", cred.ssid_len);
+                        crate::dlog!("[WIFI] saved credentials loaded (ssid_len={})", cred.ssid_len);
                         last_cred = Some(cred);
                         failed = false;
                         connected = false;
@@ -599,7 +609,7 @@ async fn wifi_controller(mut controller: WifiController<'static>, sta_stack: Sta
             .await
             {
                 Either::First(Ok(results)) => {
-                    println!("[WIFI] scan finished: {} result(s)", results.len());
+                    crate::dlog!("[WIFI] scan finished: {} result(s)", results.len());
                     let mut count = 0usize;
                     for ap in &results {
                         if count >= MAX_SCAN {
@@ -621,7 +631,7 @@ async fn wifi_controller(mut controller: WifiController<'static>, sta_stack: Sta
                             Some(esp_radio::wifi::AuthenticationMethod::None)
                         );
                         count += 1;
-                        println!(
+                        crate::dlog!(
                             "[WIFI] scan[{}] {:?} {}dBm secured={}",
                             count - 1,
                             ap.ssid.as_str(),
@@ -633,12 +643,12 @@ async fn wifi_controller(mut controller: WifiController<'static>, sta_stack: Sta
                     SCAN_STATE.store(SCAN_DONE, Ordering::Relaxed);
                 }
                 Either::First(Err(error)) => {
-                    println!("[WIFI] scan failed: {:?}", error);
+                    crate::dlog!("[WIFI] scan failed: {:?}", error);
                     SCAN_COUNT.store(0, Ordering::Relaxed);
                     SCAN_STATE.store(SCAN_FAILED, Ordering::Relaxed);
                 }
                 Either::Second(_) => {
-                    println!("[WIFI] scan timed out");
+                    crate::dlog!("[WIFI] scan timed out");
                     SCAN_COUNT.store(0, Ordering::Relaxed);
                     SCAN_STATE.store(SCAN_FAILED, Ordering::Relaxed);
                 }
@@ -650,16 +660,17 @@ async fn wifi_controller(mut controller: WifiController<'static>, sta_stack: Sta
             need_connect = false;
             if last_cred.is_some() {
                 set_state(WIFI_ST_CONNECTING);
-                println!("[WIFI] connecting...");
+                crate::dlog!("[WIFI] connecting...");
                 match controller.connect_async().await {
                     Ok(info) => {
-                        println!("[WIFI] connected to {}", info.ssid.as_str());
+                        crate::dlog!("[WIFI] connected to {}", info.ssid.as_str());
                         set_connected_ssid(info.ssid.as_str());
                         connected = true;
                         failed = false;
                     }
                     Err(ConnectionError::Failed(info)) => {
-                        println!(
+                        DISCONNECT_REASON.store(info.reason as u32, Ordering::Relaxed);
+                        crate::dlog!(
                             "[WIFI] connect failed: reason={:?} rssi={} -> {}",
                             info.reason,
                             info.rssi,
@@ -669,12 +680,12 @@ async fn wifi_controller(mut controller: WifiController<'static>, sta_stack: Sta
                         failed = true;
                     }
                     Err(ConnectionError::WifiError(error)) => {
-                        println!("[WIFI] connect failed: {:?}", error);
+                        crate::dlog!("[WIFI] connect failed: {:?}", error);
                         connected = false;
                         failed = true;
                     }
                     Err(_) => {
-                        println!("[WIFI] connect failed (other)");
+                        crate::dlog!("[WIFI] connect failed (other)");
                         connected = false;
                         failed = true;
                     }
@@ -721,7 +732,7 @@ async fn wifi_controller(mut controller: WifiController<'static>, sta_stack: Sta
 
 #[embassy_executor::task(pool_size = 2)]
 async fn net_task(mut runner: Runner<'static, Interface>) {
-    println!("[WIFI] network runner started");
+    crate::dlog!("[WIFI] network runner started");
     runner.run().await;
 }
 
@@ -745,15 +756,15 @@ async fn run_dhcp(stack: Stack<'static>) {
     );
     let dhcp_endpoint = IpEndpoint::new(IpAddress::v4(0, 0, 0, 0), 67);
 
-    println!("[WIFI] DHCP binding UDP port 67");
+    crate::dlog!("[WIFI] DHCP binding UDP port 67");
     loop {
         match socket.bind(dhcp_endpoint) {
             Ok(()) => {
-                println!("[WIFI] DHCP UDP port 67 ready");
+                crate::dlog!("[WIFI] DHCP UDP port 67 ready");
                 break;
             }
             Err(error) => {
-                println!("[WIFI] DHCP bind failed: {:?}", error);
+                crate::dlog!("[WIFI] DHCP bind failed: {:?}", error);
                 Timer::after_millis(100).await;
             }
         }
@@ -773,7 +784,7 @@ async fn run_dhcp(stack: Stack<'static>) {
         let Ok((length, metadata)) = socket.recv_from(request_buffer).await else {
             continue;
         };
-        println!("[WIFI] DHCP received {} bytes from {:?}", length, metadata);
+        crate::dlog!("[WIFI] DHCP received {} bytes from {:?}", length, metadata);
         let Ok(request) = Packet::decode(&request_buffer[..length]) else {
             continue;
         };
@@ -791,7 +802,7 @@ async fn run_dhcp(stack: Stack<'static>) {
             meta: Default::default(),
         };
         if let Err(error) = socket.send_to(response, dhcp_reply_endpoint).await {
-            println!("[WIFI] DHCP response send failed: {:?}", error);
+            crate::dlog!("[WIFI] DHCP response send failed: {:?}", error);
         }
     }
 }
@@ -824,7 +835,7 @@ async fn http_server(ap_stack: Stack<'static>, sta_stack: Stack<'static>) {
     let mut sta_socket = TcpSocket::new(sta_stack, alloc_psram_slice(4096), alloc_psram_slice(2048));
     ap_socket.set_timeout(Some(Duration::from_secs(30)));
     sta_socket.set_timeout(Some(Duration::from_secs(30)));
-    println!("[WIFI] HTTP portal on port 80 (AP+STA)");
+    crate::dlog!("[WIFI] HTTP portal on port 80 (AP+STA)");
     let request = alloc_psram_slice(4096);
     let endpoint = IpListenEndpoint { addr: None, port: 80 };
 
@@ -862,11 +873,11 @@ async fn http_server(ap_stack: Stack<'static>, sta_stack: Stack<'static>) {
                 }
             }
         }
-        println!("[WIFI] HTTP request, {} bytes", length);
+        crate::dlog!("[WIFI] HTTP request, {} bytes", length);
         let mut release_fs = false;
         let mut is_fs = false;
         let (mut header, body): (String, HttpBody) = if request.starts_with(b"GET /api/wifi/scan ") {
-            println!("[WIFI] HTTP scan requested");
+            crate::dlog!("[WIFI] HTTP scan requested");
             request_scan();
             (
                 String::from(
@@ -888,6 +899,14 @@ async fn http_server(ap_stack: Stack<'static>, sta_stack: Stack<'static>) {
                 ),
                 HttpBody::Dynamic(status_json()),
             )
+        } else if request.starts_with(b"GET /api/debug/status") {
+            handle_debug_status(&request[..length])
+        } else if request.starts_with(b"GET /api/debug/log") {
+            handle_debug_log(&request[..length])
+        } else if request.starts_with(b"POST /api/debug/cmd") {
+            handle_debug_cmd(&request[..length]).await
+        } else if request.starts_with(b"POST /api/debug/reboot") {
+            handle_debug_reboot(&request[..length])
         } else if request.starts_with(b"GET /api/fs/") || request.starts_with(b"POST /api/fs/") {
             crate::logic::sd_ops::acquire_seq().await;
             let (h, b, rel) = handle_fs_request(&request[..length]).await;
@@ -928,7 +947,7 @@ async fn http_server(ap_stack: Stack<'static>, sta_stack: Stack<'static>) {
             crate::logic::sd_ops::release_seq();
         }
         if release_fs {
-            println!("[WIFI] fs response sent");
+            crate::dlog!("[WIFI] fs response sent");
         }
         if release_fs {
             crate::logic::sd_ops::release_result();
@@ -985,26 +1004,51 @@ fn find_bytes_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 fn token_ok(request: &[u8]) -> bool {
-    let tok = ACCESS_TOKEN.load(Ordering::Relaxed);
-    if tok == 0 {
+    // Board uptime in ms (wraps with the u32; lock comparison below
+    // uses a wrapping i32 difference so the wrap stays safe).
+    let now_ms = (crate::esp::board::board_uptime_ns() / 1_000_000) as u32;
+    let lock_until = TOKEN_LOCK_UNTIL_MS.load(Ordering::Relaxed);
+    if lock_until != 0 && (lock_until as i32).wrapping_sub(now_ms as i32) > 0 {
         return false;
     }
+    // Raw x-token value: skip blanks, then take until blank/CR/LF.
     let Some(p) = find_bytes_ci(request, b"x-token:") else {
         return false;
     };
-    let mut v: u32 = 0;
-    let mut seen = false;
-    for &b in &request[p + 8..] {
-        if b.is_ascii_digit() {
-            v = v.saturating_mul(10).saturating_add((b - b'0') as u32);
-            seen = true;
-        } else if (b == b' ' || b == b'\t') && !seen {
-            continue;
-        } else {
-            break;
-        }
+    let rest = &request[p + 8..];
+    let start = rest.iter().position(|b| *b != b' ' && *b != b'\t').unwrap_or(rest.len());
+    let end = rest[start..]
+        .iter()
+        .position(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        .map_or(rest.len(), |o| start + o);
+    let raw = &rest[start..end];
+    if raw.is_empty() {
+        return false;
     }
-    seen && v == tok
+    // Track 1: boot 6-digit token (all-digit values only).
+    let boot = ACCESS_TOKEN.load(Ordering::Relaxed);
+    let mut boot_ok = false;
+    if boot != 0 && raw.iter().all(|b| b.is_ascii_digit()) {
+        let mut v: u32 = 0;
+        for &b in raw {
+            v = v.saturating_mul(10).saturating_add((b - b'0') as u32);
+        }
+        boot_ok = v == boot;
+    }
+    // Track 2: SD DEBUG.CFG token (false while disabled/absent).
+    if boot_ok || crate::logic::debug_log::token_matches(raw) {
+        TOKEN_FAIL_COUNT.store(0, Ordering::Relaxed);
+        TOKEN_LOCK_UNTIL_MS.store(0, Ordering::Relaxed);
+        return true;
+    }
+    let fails = TOKEN_FAIL_COUNT.load(Ordering::Relaxed).saturating_add(1);
+    if fails >= 10 {
+        TOKEN_LOCK_UNTIL_MS.store(now_ms.wrapping_add(60_000), Ordering::Relaxed);
+        TOKEN_FAIL_COUNT.store(0, Ordering::Relaxed);
+    } else {
+        TOKEN_FAIL_COUNT.store(fails, Ordering::Relaxed);
+    }
+    false
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -1212,7 +1256,7 @@ fn process_request(request: &[u8]) -> u8 {
     };
     if request.starts_with(b"POST /config/forget ") {
         FORGET_PENDING.store(1, Ordering::Relaxed);
-        println!("[WIFI] HTTP forget requested");
+        crate::dlog!("[WIFI] HTTP forget requested");
         return 2;
     }
     if !request.starts_with(b"POST /config ") {
@@ -1239,7 +1283,7 @@ fn process_request(request: &[u8]) -> u8 {
     // SAFETY: synchronous mailbox write before the flag raise.
     unsafe { MAILBOX_CRED = cred };
     CRED_PENDING.store(1, Ordering::Relaxed);
-    println!("[WIFI] HTTP config saved, ssid_len={}, password_len={}", cred.ssid_len, cred.password_len);
+    crate::dlog!("[WIFI] HTTP config saved, ssid_len={}, password_len={}", cred.ssid_len, cred.password_len);
     1
 }
 
@@ -1386,6 +1430,203 @@ fn status_json() -> String {
     }
     output.push('}');
     output
+}
+
+// --- /api/debug/* endpoints (token-gated, MCP consumers) ---
+
+fn debug_err(status: &str, name: &str) -> (String, HttpBody) {
+    (fs_json_header(status), fs_err_body_name(name))
+}
+
+fn debug_status_json() -> String {
+    use crate::logic::debug_ops::{mirror, MirrorField as M};
+    let mut ssid = [0u8; 32];
+    let len = copy_sta_ssid(&mut ssid);
+    let mut output = String::from("{\"state\":");
+    let _ = write!(output, "{},\"ssid\":", state());
+    write_json_string(&mut output, &ssid[..len]);
+    let ip = sta_ipv4_packed();
+    if ip != 0 {
+        let _ = write!(
+            output,
+            ",\"ip\":\"{}.{}.{}.{}\"",
+            (ip >> 24) as u8,
+            (ip >> 16) as u8,
+            (ip >> 8) as u8,
+            ip as u8
+        );
+    } else {
+        output.push_str(",\"ip\":\"\"");
+    }
+    let (flushed_seq, sd_log_ok) = crate::logic::debug_log::status();
+    let _ = write!(
+        output,
+        ",\"page\":{},\"heap_kib\":{},\"psram_kib\":{},\"psram_total_kib\":{},\"cpu0\":{},\"cpu1\":{},\"sd_present\":{},\"sd_free_mib\":{},\"sd_total_mib\":{},\"batt_mv\":{},\"batt_pct\":{},\"uptime_s\":{},\"flash_used_kib\":{},\"flash_total_kib\":{},\"sd_fail\":{},\"disc_reason\":{},\"mp3_state\":{},\"mp3_pos_s\":{},\"mp3_total_s\":{},\"log_head_seq\":{},\"log_oldest_seq\":{},\"log_flushed_seq\":{},\"sd_log_ok\":{},\"ring_on\":{}}}",
+        mirror(M::Page),
+        mirror(M::HeapUsed),
+        mirror(M::PsramUsed),
+        mirror(M::PsramTotal),
+        mirror(M::Cpu0),
+        mirror(M::Cpu1),
+        mirror(M::SdPresent),
+        mirror(M::SdFreeMib),
+        mirror(M::SdTotalMib),
+        mirror(M::BattMv),
+        mirror(M::BattPct),
+        mirror(M::UptimeS),
+        mirror(M::FlashUsed),
+        mirror(M::FlashTotal),
+        mirror(M::SdFail),
+        mirror(M::DiscReason),
+        mirror(M::Mp3State),
+        mirror(M::Mp3PosS),
+        mirror(M::Mp3TotalS),
+        crate::esp::dbglog::head_seq(),
+        crate::esp::dbglog::oldest_seq(),
+        flushed_seq,
+        sd_log_ok as u8,
+        crate::esp::dbglog::ring_on() as u8,
+    );
+    output
+}
+
+fn handle_debug_status(request: &[u8]) -> (String, HttpBody) {
+    if !token_ok(request) {
+        return debug_err("401 Unauthorized", "unauthorized");
+    }
+    (
+        fs_json_header("200 OK"),
+        HttpBody::Dynamic(debug_status_json()),
+    )
+}
+
+fn handle_debug_log(request: &[u8]) -> (String, HttpBody) {
+    if !token_ok(request) {
+        return debug_err("401 Unauthorized", "unauthorized");
+    }
+    let since = query_number(request, b"since", 0);
+    let max = query_number(request, b"max", 200).min(1000) as usize;
+    // Collect lines first (8 KiB cap), then prepend the header row
+    // with the actually-written cursor.
+    let mut lines = String::new();
+    let mut last_seq: u32 = since;
+    let mut stopped = false;
+    let (next, gap) = crate::esp::dbglog::for_each_since(since, max, |seq, ts_ms, text| {
+        if stopped {
+            return;
+        }
+        let mut line = alloc::format!("{} {} {}\n", seq, ts_ms, text);
+        if lines.len() + line.len() > 8000 && !lines.is_empty() {
+            stopped = true;
+            return;
+        }
+        if lines.len() + line.len() > 8000 {
+            line.truncate(8000 - lines.len());
+        }
+        lines.push_str(&line);
+        last_seq = seq;
+    });
+    let final_next = if stopped { last_seq + 1 } else { next };
+    let mut body = alloc::format!(
+        "#next={} gap={} head={}\n",
+        final_next,
+        gap as u8,
+        crate::esp::dbglog::head_seq()
+    );
+    body.push_str(&lines);
+    (
+        String::from(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n",
+        ),
+        HttpBody::Dynamic(body),
+    )
+}
+
+fn form_u32(body: &[u8], key: &[u8]) -> u32 {
+    let mut buf = [0u8; 16];
+    let Some(n) = form_value(body, key, &mut buf) else {
+        return 0;
+    };
+    let mut v: u32 = 0;
+    for &b in &buf[..n] {
+        if b.is_ascii_digit() {
+            v = v.saturating_mul(10).saturating_add((b - b'0') as u32);
+        } else {
+            break;
+        }
+    }
+    v
+}
+
+async fn handle_debug_cmd(request: &[u8]) -> (String, HttpBody) {
+    use crate::logic::debug_ops as ops;
+    if !token_ok(request) {
+        return debug_err("401 Unauthorized", "unauthorized");
+    }
+    let Some(header_end) = find_bytes(request, b"\r\n\r\n") else {
+        return debug_err("400 Bad Request", "badrequest");
+    };
+    let body = &request[header_end + 4..];
+    let mut name = [0u8; 16];
+    let nlen = form_value(body, b"cmd", &mut name).unwrap_or(0);
+    let cmd_name = &name[..nlen];
+    let cmd = if cmd_name == b"page" {
+        ops::CMD_PAGE
+    } else if cmd_name == b"mp3" {
+        ops::CMD_MP3
+    } else if cmd_name == b"ap" {
+        ops::CMD_AP
+    } else if cmd_name == b"loglevel" {
+        ops::CMD_LOGLEVEL
+    } else if cmd_name == b"clearlog" {
+        ops::CMD_CLEARLOG
+    } else {
+        return debug_err("400 Bad Request", "unknown_cmd");
+    };
+    let arg = form_u32(body, b"arg");
+    if !ops::submit(cmd, arg) {
+        return debug_err("409 Conflict", "busy");
+    }
+    match ops::await_result(2000).await {
+        Some(0) => (
+            fs_json_header("200 OK"),
+            HttpBody::Static(br#"{"ok":true,"code":0}"#),
+        ),
+        Some(code) => {
+            let mut s = String::from("{\"ok\":false,\"code\":");
+            let _ = write!(s, "{}", code);
+            s.push('}');
+            (fs_json_header("400 Bad Request"), HttpBody::Dynamic(s))
+        }
+        None => debug_err("504 Gateway Timeout", "timeout"),
+    }
+}
+
+fn handle_debug_reboot(request: &[u8]) -> (String, HttpBody) {
+    use crate::logic::debug_ops as ops;
+    if !token_ok(request) {
+        return debug_err("401 Unauthorized", "unauthorized");
+    }
+    let Some(header_end) = find_bytes(request, b"\r\n\r\n") else {
+        return debug_err("400 Bad Request", "badrequest");
+    };
+    let body = &request[header_end + 4..];
+    let mut buf = [0u8; 8];
+    let confirm = form_value(body, b"confirm", &mut buf).map(|n| &buf[..n]) == Some(b"1".as_slice());
+    if !confirm {
+        return debug_err("400 Bad Request", "confirm_required");
+    }
+    let force = form_u32(body, b"force") == 1;
+    // MP3 stopped = model Idle (0) per `logic::mp3` ST_IDLE; any
+    // other state (playing/paused) blocks an unforced reboot.
+    if !force && ops::mp3_state() != ops::MP3_IDLE {
+        return debug_err("409 Conflict", "busy_mp3");
+    }
+    ops::request_reboot(force);
+    (
+        fs_json_header("200 OK"),
+        HttpBody::Static(br#"{"ok":true,"reset_in_ms":500}"#),
+    )
 }
 
 const PORTAL_HTML: &[u8] = r##"<!doctype html>

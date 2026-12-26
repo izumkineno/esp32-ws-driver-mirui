@@ -60,10 +60,14 @@ async fn main(spawner: Spawner) -> ! {
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
     let peripherals = esp_hal::init(config);
     let board_parts = esp::board::init(peripherals);
+    // PSRAM heap is ready now (registered inside board::init):
+    // bring the log ring up at the earliest safe point so boot
+    // logs from here on are captured for the Wave 2 HTTP pull.
+    esp::dbglog::init();
     let flush = board_parts.flush;
     let heap_internal_total = board_parts.heap_internal_total;
     let psram_total = board_parts.psram_total;
-    esp_println::println!(
+    crate::dlog!(
         "[INFO][{}] BOOT heap_total={} psram_total={} bytes",
         module_path!(),
         heap_internal_total,
@@ -118,7 +122,7 @@ async fn main(spawner: Spawner) -> ! {
     {
         Ok(app) => app,
         Err(e) => {
-            esp_println::println!("[ERROR][{}] APP_BUILD_ERR {:?}", module_path!(), e);
+            crate::dlog!("[ERROR][{}] APP_BUILD_ERR {:?}", module_path!(), e);
             loop {
                 Timer::after_secs(1).await;
             }
@@ -197,7 +201,7 @@ async fn main(spawner: Spawner) -> ! {
             }
             Ok(StepOutcome::Quit) => break,
             Err(e) => {
-                esp_println::println!("[WARN][{}] STEP_ERR {:?}", module_path!(), e);
+                crate::dlog!("[WARN][{}] STEP_ERR {:?}", module_path!(), e);
                 Timer::after_millis(50).await;
             }
         }
@@ -223,8 +227,16 @@ async fn main(spawner: Spawner) -> ! {
             sd_mib = Some(info.total_mib);
             sd_free_mib = info.free_mib;
         }
+        // SD log sink + debug command mailbox: both submit into
+        // the same slot sd_remote.service() drains above (their
+        // ops execute on the next tick's service call).
+        logic::debug_log::service(&mut sd_remote);
+        logic::debug_ops::service(&handle, &mut sd_remote);
         // WiFi debug actions queued by the UI, then mirror the
         // driver connection state into the model on change.
+        if logic::debug_log::take_radio_start() {
+            handle.queue_wifi_action(crate::logic::model::WIFI_ACT_START);
+        }
         let wact = handle.take_wifi_action();
         if wact == crate::logic::model::WIFI_ACT_START {
             if !wifi_started {
@@ -280,7 +292,7 @@ async fn main(spawner: Spawner) -> ! {
                     sd_mib = None;
                     sd_free_mib = None;
                     sd_fail = Some(crate::drivers::sd_card::SdFail::BlockRead);
-                    esp_println::println!("[SD] card lost (liveness check failed)");
+                    crate::dlog!("[SD] card lost (liveness check failed)");
                 }
                 last_sd_us = now_us;
             }
@@ -289,7 +301,7 @@ async fn main(spawner: Spawner) -> ! {
                     Ok(info) => {
                         sd_mib = Some(info.total_mib);
                         sd_free_mib = info.free_mib;
-                        esp_println::println!(
+                        crate::dlog!(
                             "[SD] card detected: {} MiB free {:?}",
                             info.total_mib,
                             info.free_mib
@@ -298,7 +310,7 @@ async fn main(spawner: Spawner) -> ! {
                     Err(e) => {
                         if sd_fail != Some(e) {
                             sd_fail = Some(e);
-                            esp_println::println!("[SD] probe failed: {:?}", e);
+                            crate::dlog!("[SD] probe failed: {:?}", e);
                         }
                     }
                 }
@@ -325,6 +337,39 @@ async fn main(spawner: Spawner) -> ! {
                 uptime_s: (now_us / 1_000_000) as u32,
             };
             handle.update(&snap);
+            // Debug HTTP mirror: sd_fail code follows the SdFail
+            // declaration order in drivers::sd_card (0 = none, then
+            // Cmd0Timeout, Cmd8Timeout, Cmd8Bad, Cmd55Timeout,
+            // Acmd41Illegal, Acmd41Timeout, Acmd41NeverReady,
+            // Cmd2Timeout, Cmd3Timeout, BadRca, Cmd9Timeout,
+            // CsdEmpty, BlockRead, BlockWrite, NotReady).
+            let sd_fail_code: u32 = match sd_fail {
+                None => 0,
+                Some(crate::drivers::sd_card::SdFail::Cmd0Timeout) => 1,
+                Some(crate::drivers::sd_card::SdFail::Cmd8Timeout) => 2,
+                Some(crate::drivers::sd_card::SdFail::Cmd8Bad(_)) => 3,
+                Some(crate::drivers::sd_card::SdFail::Cmd55Timeout) => 4,
+                Some(crate::drivers::sd_card::SdFail::Acmd41Illegal) => 5,
+                Some(crate::drivers::sd_card::SdFail::Acmd41Timeout) => 6,
+                Some(crate::drivers::sd_card::SdFail::Acmd41NeverReady) => 7,
+                Some(crate::drivers::sd_card::SdFail::Cmd2Timeout) => 8,
+                Some(crate::drivers::sd_card::SdFail::Cmd3Timeout) => 9,
+                Some(crate::drivers::sd_card::SdFail::BadRca) => 10,
+                Some(crate::drivers::sd_card::SdFail::Cmd9Timeout) => 11,
+                Some(crate::drivers::sd_card::SdFail::CsdEmpty) => 12,
+                Some(crate::drivers::sd_card::SdFail::BlockRead) => 13,
+                Some(crate::drivers::sd_card::SdFail::BlockWrite) => 14,
+                Some(crate::drivers::sd_card::SdFail::NotReady) => 15,
+            };
+            logic::debug_ops::publish_snapshot(
+                &snap,
+                handle.page(),
+                sd_fail_code,
+                drivers::wifi::disconnect_reason_code(),
+                u16::from(handle.mp3_state()),
+                handle.mp3_pos_s(),
+                handle.mp3_total_s(),
+            );
             if now_us.saturating_sub(last_log_us) >= 5_000_000 {
                 last_log_us = now_us;
                 let sd_text = if snap.sd_present {
@@ -338,7 +383,7 @@ async fn main(spawner: Spawner) -> ! {
                         None => alloc::format!("none"),
                     }
                 };
-                esp_println::println!(
+                crate::dlog!(
                     "[MON] cpu0={} cpu1={} heap={}/{} KiB psram={}/{} KiB flash={}/{} KiB sd={} batt={}mV {}% chg={} up={}s",
                     snap.cpu0_pct,
                     snap.cpu1_pct,

@@ -221,6 +221,12 @@ impl SdWriter {
         self.is_exfat
     }
 
+    /// Whether a begin_write session is currently open (single
+    /// writer: appends must not interleave with an upload session).
+    pub fn session_active(&self) -> bool {
+        self.session.is_some()
+    }
+
     pub fn root(&self) -> DirRef {
         DirRef {
             first: self.root_cluster,
@@ -1693,6 +1699,99 @@ impl SdWriter {
             self.mark_deleted(dev, sess.dir.contiguous, sess.loc, sess.loc.group)?;
         }
         self.commit(dev)
+    }
+
+    /// Append `data` at the end of `path` in one open-write-close:
+    /// an existing file keeps its chain (walk `first_cluster` to the
+    /// tail cluster, preload the partial tail sector so whole-sector
+    /// flushes preserve the bytes before EOF), a missing file is
+    /// created with begin_write semantics. Returns bytes written.
+    /// Contiguous (exFAT NoFatChain) non-empty files are rejected:
+    /// extending them needs physically adjacent clusters this
+    /// allocator cannot guarantee (our own files are always chained).
+    pub fn append_write(
+        &mut self,
+        dev: &mut impl BlockDev,
+        path: &[u8],
+        data: &[u8],
+    ) -> WResult<u32> {
+        if self.session.is_some() {
+            return Err(WErr::BadPath);
+        }
+        let found = match self.resolve(dev, path) {
+            Ok(f) => f,
+            Err(WErr::NotFound) => {
+                self.begin_write(dev, path)?;
+                self.write_chunk(dev, data)?;
+                self.finish_write(dev)?;
+                return Ok(data.len() as u32);
+            }
+            Err(e) => return Err(e),
+        };
+        if found.is_dir {
+            return Err(WErr::IsDir);
+        }
+        if found.contiguous && found.size > 0 {
+            return Err(WErr::Unsupported);
+        }
+        let (dir, _, _, _) = self.resolve_parent(dev, path)?;
+        let cb = self.cluster_bytes();
+        let mut tail = found.first_cluster;
+        let mut sector_in_cluster = 0u32;
+        let mut sector_used = 0usize;
+        let mut sector_buf = [0u8; 512];
+        if found.size > 0 {
+            if tail < 2 {
+                return Err(WErr::BadChain);
+            }
+            let hops = ((found.size + cb - 1) / cb - 1) as u32;
+            let mut guard = self.total_clusters + 2;
+            for _ in 0..hops {
+                if guard == 0 {
+                    return Err(WErr::BadChain);
+                }
+                guard -= 1;
+                let v = self.fat_get(dev, tail)?;
+                if self.is_eoc(v) {
+                    return Err(WErr::BadChain);
+                }
+                tail = v;
+            }
+            sector_in_cluster = ((found.size % cb) / 512) as u32;
+            sector_used = (found.size % 512) as usize;
+            if sector_used > 0 {
+                let lba = self.cluster_lba(tail)? + sector_in_cluster;
+                dev.read_sector(lba, &mut sector_buf)?;
+            }
+        }
+        self.session = Some(Session {
+            loc: found.loc,
+            lfn_loc: found.lfn_loc,
+            dir,
+            replace: false,
+            old_first: 0,
+            old_size: 0,
+            old_contiguous: false,
+            name_disp: found.name,
+            name_len: found.name_len,
+            is_exfat_name: self.is_exfat,
+            first_cluster: found.first_cluster,
+            tail_cluster: tail,
+            sector_in_cluster,
+            sector_buf,
+            sector_used,
+            written: found.size,
+        });
+        if let Err(e) = self.write_chunk(dev, data) {
+            // Drop the session WITHOUT abort_write: its first_cluster
+            // is the pre-existing chain, which abort would free. The
+            // directory size is unchanged, so any already-flushed
+            // sectors stay beyond EOF (invisible, not corrupt).
+            self.session.take();
+            return Err(e);
+        }
+        self.finish_write(dev)?;
+        Ok(data.len() as u32)
     }
 }
 
