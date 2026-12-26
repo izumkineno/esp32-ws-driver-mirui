@@ -69,21 +69,37 @@ const CHUNK_BUF_BYTES: usize = 32 * 1024;
 const DMA_TX_BUF_BYTES: usize = CHUNK_BUF_BYTES;
 const DMA_RX_BUF_BYTES: usize = 64;
 
-#[repr(align(4))]
-struct DmaBounce<const N: usize>([u8; N]);
-
 /// `write_window` gather staging (CPU1-only after the flush-core
 /// handover; see the single-accessor note below): consecutive
 /// framebuffer rows are copied into one chunk here, then a single
 /// `half_duplex_write` hands the chunk to `SpiDma`, which copies
 /// it into its internal DMA bounce buffer (esp-hal 1.3
-/// `dma_tx_buffer!`). Plain static `.bss` (internal DRAM) is
-/// enough — this buffer is never DMA-accessed directly.
-static mut CHUNK_BUF: DmaBounce<CHUNK_BUF_BYTES> = DmaBounce([0; CHUNK_BUF_BYTES]);
-/// Single-accessor invariant for `CHUNK_BUF`: written by the
+/// `dma_tx_buffer!`). The staging buffer itself lives in PSRAM
+/// (lazily allocated on first use, after board heap registration):
+/// it is never DMA-accessed directly, only CPU-copied both ways
+/// (fb -> staging -> bounce), so 32 KiB of internal .bss is freed
+/// for the heap/stack-guard budget at the cost of one extra PSRAM
+/// round-trip per gathered chunk (full-width rects stream straight
+/// from fb and never touch it).
+static mut CHUNK_BUF_PTR: *mut u8 = core::ptr::null_mut();
+
+/// Single-accessor invariant for the chunk buffer: written by the
 /// flush worker on CPU1 after [`start_flush_core`]; CPU0 never
-/// touches it from then on. The DMA bounce buffers/descriptors
-/// are owned by the `SpiDma` inside `St77916Display` itself.
+/// touches it from then on (any pre-handover `write_window` call
+/// during init is single-threaded). The DMA bounce
+/// buffers/descriptors are owned by the `SpiDma` inside
+/// `St77916Display` itself.
+fn chunk_buf() -> &'static mut [u8] {
+    // SAFETY: single-accessor invariant above; the pointer is set
+    // once (first call) and never moved or freed.
+    unsafe {
+        let slot = core::ptr::addr_of_mut!(CHUNK_BUF_PTR);
+        if (*slot).is_null() {
+            *slot = crate::esp::board::alloc_psram_slice::<u8>(CHUNK_BUF_BYTES).as_mut_ptr();
+        }
+        core::slice::from_raw_parts_mut(*slot, CHUNK_BUF_BYTES)
+    }
+}
 
 /// Builds the synchronous DMA bus over an already pin-routed
 /// blocking SPI (all runtime + init transfers are sync-waited, so
@@ -348,7 +364,7 @@ impl St77916Display {
         let rows_per_chunk =
             core::cmp::min(CHUNK_BUF_BYTES, DMA_MAX_XFER_BYTES) / row_bytes_len;
         let rows_per_chunk = rows_per_chunk.max(1);
-        let chunk_buf = unsafe { &mut (*core::ptr::addr_of_mut!(CHUNK_BUF)).0 };
+        let chunk_buf = chunk_buf();
         let mut row = 0usize;
         while row < h {
             let chunk_rows = core::cmp::min(rows_per_chunk, h - row);
@@ -419,7 +435,7 @@ pub const FB_LEN: usize = LCD_WIDTH * LCD_HEIGHT * 2;
 /// Maximum rects per flush job (queue slot capacity).
 pub const FLUSH_MAX_RECTS: usize = 8;
 /// CPU1 stack size. The worker's live frames are shallow
-/// (`write_window` stages chunks in the static `CHUNK_BUF`, not on
+/// (`write_window` stages chunks in the PSRAM chunk buffer, not on
 /// the stack), so the esp-hal example's 8 KiB leaves ample headroom.
 const FLUSH_CORE_STACK_BYTES: usize = 8192;
 
