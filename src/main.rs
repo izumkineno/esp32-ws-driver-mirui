@@ -12,6 +12,7 @@
 
 #![no_std]
 #![no_main]
+#![cfg_attr(target_arch = "xtensa", feature(asm_experimental_arch))]
 
 extern crate alloc;
 
@@ -49,23 +50,31 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
 // This creates the application descriptor required by the esp-idf bootloader.
 esp_bootloader_esp_idf::esp_app_desc!();
 
-fn used_kib(total: u32, cap: esp_alloc::MemoryCapability) -> u32 {
-    let free = esp_alloc::HEAP.free_caps(cap.into()) as u32;
-    total.saturating_sub(free) / 1024
+/// Direct allocator counters for one capability class: sums of the
+/// per-region used/free/size fields esp-alloc maintains itself.
+/// Nothing here is derived from a fixed total.
+fn heap_counts(cap: esp_alloc::MemoryCapability) -> (u32, u32, u32) {
+    let stats = esp_alloc::HEAP.stats();
+    let (mut used, mut free, mut cap_bytes) = (0u32, 0u32, 0u32);
+    for region in stats.region_stats.iter().flatten() {
+        if region.capabilities.contains(cap) {
+            used += region.used as u32;
+            free += region.free as u32;
+            cap_bytes += region.size as u32;
+        }
+    }
+    (used, free, cap_bytes)
 }
 
-/// Internal-SRAM gauge for the monitor page: denominator is the
-/// physical on-chip SRAM (512 KiB); numerator is everything not in
-/// the free internal heap pool (linked statics/stacks/reserved
-/// regions + heap allocations), i.e. 512 - free_internal_heap.
-fn sram_kib(heap_used_kib: u32, heap_total_kib: u32) -> (u32, u32) {
-    const SRAM_TOTAL_KIB: u32 = 512;
-    let free_internal_kib = heap_total_kib.saturating_sub(heap_used_kib);
-    (SRAM_TOTAL_KIB - free_internal_kib.min(SRAM_TOTAL_KIB), SRAM_TOTAL_KIB)
+/// Bytes to tenths of KiB, rounded to nearest (0.1 KiB steps keep
+/// the monitor from jumping in whole-KiB truncation steps).
+fn kib10(bytes: u32) -> u32 {
+    ((bytes as u64 * 10 + 512) / 1024) as u32
 }
 
 #[esp_rtos::main]
 async fn main(spawner: Spawner) -> ! {
+    esp::board::paint_cpu0_stack();
     esp_println::logger::init_logger_from_env();
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
     let peripherals = esp_hal::init(config);
@@ -75,13 +84,11 @@ async fn main(spawner: Spawner) -> ! {
     // logs from here on are captured for the Wave 2 HTTP pull.
     esp::dbglog::init();
     let flush = board_parts.flush;
-    let heap_internal_total = board_parts.heap_internal_total;
-    let psram_total = board_parts.psram_total;
     crate::dlog!(
         "[INFO][{}] BOOT heap_total={} psram_total={} bytes",
         module_path!(),
-        heap_internal_total,
-        psram_total
+        heap_counts(esp_alloc::MemoryCapability::Internal).2,
+        heap_counts(esp_alloc::MemoryCapability::External).2
     );
 
     // Data sources (peripherals extracted by board::init): battery
@@ -143,17 +150,32 @@ async fn main(spawner: Spawner) -> ! {
 
     let b_mv = battery.read_mv();
     let (b_pct, b_state) = gauge.update(b_mv);
-    let heap_used_kib = used_kib(heap_internal_total, esp_alloc::MemoryCapability::Internal);
-    let (sram_used_kib, sram_total_kib) = sram_kib(heap_used_kib, heap_internal_total / 1024);
+    let sram_nonheap_bytes = esp::board::sram_nonheap_bytes();
+    let (heap_used_bytes, heap_free_bytes, heap_cap_bytes) =
+        heap_counts(esp_alloc::MemoryCapability::Internal);
+    let (psram_used_bytes, _, psram_cap_bytes) =
+        heap_counts(esp_alloc::MemoryCapability::External);
+    let mut heap_used_bytes = heap_used_bytes;
+    let mut heap_peak_used_bytes = heap_used_bytes;
+    let heap_used_kib = heap_used_bytes / 1024;
+    let mut stack0_used_bytes: u32 = 0;
+    let mut stack1_used_bytes: u32 = 0;
     let initial = MonitorSnapshot {
         cpu0_pct: 0,
         cpu1_pct: 0,
         heap_used_kib,
-        heap_total_kib: heap_internal_total / 1024,
-        sram_used_kib,
-        sram_total_kib,
-        psram_used_kib: used_kib(psram_total, esp_alloc::MemoryCapability::External),
-        psram_total_kib: psram_total / 1024,
+        heap_total_kib: heap_cap_bytes / 1024,
+        sram_used_kib10: kib10(sram_nonheap_bytes + heap_used_bytes),
+        sram_max_kib10: kib10(sram_nonheap_bytes + heap_peak_used_bytes),
+        sram_total_kib10: kib10(sram_nonheap_bytes + heap_cap_bytes),
+        sram_nonheap_kib10: kib10(sram_nonheap_bytes),
+        sram_free_kib10: kib10(heap_free_bytes),
+        stack0_used_kib10: 0,
+        stack0_cap_kib10: kib10(esp::board::stack_cpu0_capacity_bytes()),
+        stack1_used_kib10: 0,
+        stack1_cap_kib10: kib10(drivers::display::FLUSH_CORE_STACK_BYTES as u32),
+        psram_used_kib: psram_used_bytes / 1024,
+        psram_total_kib: psram_cap_bytes / 1024,
         flash_used_kib,
         flash_total_kib,
         sd_present: sd_mib.is_some(),
@@ -245,7 +267,11 @@ async fn main(spawner: Spawner) -> ! {
         // the same slot sd_remote.service() drains above (their
         // ops execute on the next tick's service call).
         logic::debug_log::service(&mut sd_remote);
-        logic::debug_ops::service(&handle, &mut sd_remote);
+        logic::debug_ops::service(&handle, &mut sd_remote, &|| {
+            let mut s = alloc::string::String::new();
+            let _ = app.diagnostics_snapshot().format(&mut s);
+            s
+        });
         esp::surface::service_snapshot();
         // WiFi debug actions queued by the UI, then mirror the
         // driver connection state into the model on change.
@@ -280,6 +306,16 @@ async fn main(spawner: Spawner) -> ! {
                 last_wifi_token = tok;
                 handle.set_wifi_token(tok);
             }
+        }
+        // Sample internal-heap used every iteration, not only at the
+        // 1 s publish, so the peak is the highest value observed at
+        // main-loop sampling points since boot. Persistent stage
+        // peaks (WiFi bring-up, MP3 decode) last many iterations and
+        // are captured; an allocation that exists only inside one
+        // iteration can still be missed.
+        heap_used_bytes = heap_counts(esp_alloc::MemoryCapability::Internal).0;
+        if heap_used_bytes > heap_peak_used_bytes {
+            heap_peak_used_bytes = heap_used_bytes;
         }
         // 1 s snapshot publish.
         let now_us = esp::board::board_uptime_ns() / 1000;
@@ -333,18 +369,33 @@ async fn main(spawner: Spawner) -> ! {
             }
             let mv = battery.read_mv();
             let (pct, state) = gauge.update(mv);
-            let heap_used_kib = used_kib(heap_internal_total, esp_alloc::MemoryCapability::Internal);
-            let (sram_used_kib, sram_total_kib) =
-                sram_kib(heap_used_kib, heap_internal_total / 1024);
+            let (heap_used_now, heap_free_now, heap_cap_now) =
+                heap_counts(esp_alloc::MemoryCapability::Internal);
+            let (psram_used_now, _, psram_cap_now) =
+                heap_counts(esp_alloc::MemoryCapability::External);
+            if handle.page() == crate::logic::model::PAGE_MONITOR {
+                stack0_used_bytes =
+                    stack0_used_bytes.max(esp::board::stack_cpu0_used_bytes());
+                stack1_used_bytes =
+                    stack1_used_bytes.max(drivers::display::flush_stack_used_bytes());
+            }
+            let heap_used_kib = heap_used_now / 1024;
             let snap = MonitorSnapshot {
                 cpu0_pct: cpu0,
                 cpu1_pct: cpu1,
                 heap_used_kib,
-                heap_total_kib: heap_internal_total / 1024,
-                sram_used_kib,
-                sram_total_kib,
-                psram_used_kib: used_kib(psram_total, esp_alloc::MemoryCapability::External),
-                psram_total_kib: psram_total / 1024,
+                heap_total_kib: heap_cap_now / 1024,
+                sram_used_kib10: kib10(sram_nonheap_bytes + heap_used_now),
+                sram_max_kib10: kib10(sram_nonheap_bytes + heap_peak_used_bytes),
+                sram_total_kib10: kib10(sram_nonheap_bytes + heap_cap_now),
+                sram_nonheap_kib10: kib10(sram_nonheap_bytes),
+                sram_free_kib10: kib10(heap_free_now),
+                stack0_used_kib10: kib10(stack0_used_bytes),
+                stack0_cap_kib10: kib10(esp::board::stack_cpu0_capacity_bytes()),
+                stack1_used_kib10: kib10(stack1_used_bytes),
+                stack1_cap_kib10: kib10(drivers::display::FLUSH_CORE_STACK_BYTES as u32),
+                psram_used_kib: psram_used_now / 1024,
+                psram_total_kib: psram_cap_now / 1024,
                 flash_used_kib,
                 flash_total_kib,
                 sd_present: sd_mib.is_some(),

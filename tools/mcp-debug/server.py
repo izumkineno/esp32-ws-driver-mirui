@@ -21,6 +21,7 @@ import json
 import os
 import struct
 import sys
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -45,7 +46,17 @@ FS_CHUNK = 8192  # device /api/fs/read caps len at 8192
 MEMDUMP_NAME = "MEMDUMP.BIN"
 MEMDUMP_CAP = 2 * 1024 * 1024  # internal SRAM total is ~450 KiB; cap download at 2 MiB
 MEMDUMP_POLL_TIMEOUT_S = 90
-MEMDUMP_DONE = "[MEMDUMP] done"
+MEMDUMP_DONE = "[MEMDUMP] done "
+MEMDUMP_START = "[MEMDUMP] start "
+MEMDUMP_ERR = "[MEMDUMP] err "
+MEMDUMP_REGION_NAMES = ("dram_data", "dram_wifi", "dram_bss", "dram_noinit", "cpu0_stack", "dram2")
+MEMDUMP_DRAM_LO = 0x3FC88000
+MEMDUMP_DRAM_HI = 0x3FCF0000
+_MEMDUMP_START_RE = re.compile(
+    r"\[MEMDUMP\] start regions=(\d+) ms=(\d+) "
+    r"dram2=0x([0-9a-fA-F]{8}),(\d+),(\d+) "
+    r"dram_bss=0x([0-9a-fA-F]{8}),(\d+),(\d+)")
+_MEMDUMP_DONE_RE = re.compile(r"\[MEMDUMP\] done bytes=(\d+) errors=(\d+)")
 
 SHOT_W = 360
 SHOT_H = 360
@@ -56,7 +67,7 @@ SERVER_NAME = "mirui-debug"
 SERVER_VERSION = "0.1"
 DEFAULT_PROTOCOL = "2024-11-05"
 
-DEBUG_CMDS = ("page", "mp3", "ap", "loglevel", "clearlog", "memdump")
+DEBUG_CMDS = ("page", "mp3", "ap", "loglevel", "clearlog", "memdump", "diag")
 
 
 def log(*args):
@@ -474,16 +485,26 @@ def _log_head_seq(sess):
                       "(status log_head_seq and /api/debug/log header unavailable)")
 
 
+def _memdump_marker_text(text, marker):
+    """Return text from an actual '<marker>' occurrence, or None."""
+    idx = text.find(marker)
+    return text[idx:].strip() if idx >= 0 else None
+
+
 def _poll_memdump_done(sess, since, timeout_s):
-    """Poll /api/debug/log from `since` until '[MEMDUMP] done'. Returns
-    (done_line_text, cursor). Transient poll failures are retried until
-    the deadline; an abort/error line fails fast."""
+    """Poll /api/debug/log from `since` until '[MEMDUMP] done '. Returns
+    (start_line_text_or_None, done_line_text, cursor), retaining the start
+    line seen across polls for this request. Transient poll failures are
+    retried until the deadline; a '[MEMDUMP] err ' line fails fast.
+    Validation DeviceErrors are raised by the caller after this returns,
+    never inside (and so never retried by) this poll loop."""
     dev = sess.device
     cursor = since
     deadline = time.monotonic() + timeout_s
     recent = []
     last_err = None
     abort_line = None
+    start_line = None
     while abort_line is None:
         try:
             path = "/api/debug/log?since=%d&max=200" % cursor
@@ -502,14 +523,19 @@ def _poll_memdump_done(sess, since, timeout_s):
             sess.last_seq = cursor
             last_err = None
             for _seq, _ts, text in rows:
-                recent.append(text)
-                del recent[:-20]
-                if MEMDUMP_DONE in text:
-                    return text, cursor
-                low = text.lower()
-                if "[memdump]" in low and any(k in low for k in ("abort", "error", "fail")):
-                    abort_line = text
+                if "[MEMDUMP] " in text:
+                    recent.append(text)
+                    del recent[:-20]
+                found = _memdump_marker_text(text, MEMDUMP_START)
+                if found is not None:
+                    start_line = found
+                found = _memdump_marker_text(text, MEMDUMP_ERR)
+                if found is not None:
+                    abort_line = found
                     break
+                found = _memdump_marker_text(text, MEMDUMP_DONE)
+                if found is not None:
+                    return start_line, found, cursor
         except DeviceError as e:
             last_err = str(e)
         except Exception as e:
@@ -523,12 +549,13 @@ def _poll_memdump_done(sess, since, timeout_s):
         raise _structured_error({
             "error": "memdump aborted on device", "stage": "poll",
             "since": since, "cursor": cursor, "line": abort_line,
-            "recent_lines": recent,
+            "start_line": start_line, "recent_lines": recent,
         })
     raise _structured_error({
         "error": "timeout waiting for %r" % MEMDUMP_DONE, "stage": "poll",
         "timeout_s": timeout_s, "since": since, "cursor": cursor,
-        "last_error": last_err, "recent_lines": recent,
+        "last_error": last_err, "start_line": start_line,
+        "recent_lines": recent,
     })
 
 
@@ -596,9 +623,52 @@ def _fnv1a32(data):
     return h
 
 
-def _parse_memdump(data, path):
-    """Parse/validate the MEMDUMP.BIN contract format. Returns a dict with
-    uptime_ms, image_start, image_end and regions[{name,addr,len,fnv_ok}]."""
+def _parse_memdump_start(start_line):
+    """Parse '[MEMDUMP] start regions=6 ms=<u32> dram2=<addr>,<len>,<free>
+    dram_bss=<addr>,<len>,<free>' (fullmatch). Returns
+    (uptime_ms, heaps) with heaps keyed dram2/dram_bss -> int addr/len/free.
+    Missing/malformed metadata is a legacy/incomplete dump: reject it."""
+    if start_line is None:
+        raise _structured_error({
+            "error": "memdump missing [MEMDUMP] start metadata "
+                     "(legacy/incomplete firmware dump)", "stage": "validate"})
+    m = _MEMDUMP_START_RE.fullmatch(start_line.strip())
+    if m is None:
+        raise _structured_error({
+            "error": "malformed [MEMDUMP] start line", "stage": "validate",
+            "start_line": start_line[:200]})
+    regions, ms, d2a, d2l, d2f, ba, bl, bf = m.groups()
+    if int(regions) != len(MEMDUMP_REGION_NAMES):
+        raise _structured_error({
+            "error": "memdump start regions=%s, expected %d" %
+                     (regions, len(MEMDUMP_REGION_NAMES)),
+            "stage": "validate", "start_line": start_line[:200]})
+    heaps = {
+        "dram2": {"addr": int(d2a, 16), "len": int(d2l), "free": int(d2f)},
+        "dram_bss": {"addr": int(ba, 16), "len": int(bl), "free": int(bf)},
+    }
+    return int(ms), heaps
+
+
+def _parse_memdump_done(done_line):
+    """Parse '[MEMDUMP] done bytes=<n> errors=<n>' (fullmatch). Returns
+    (bytes, errors). Malformed completion is rejected by the caller."""
+    m = _MEMDUMP_DONE_RE.fullmatch((done_line or "").strip())
+    if m is None:
+        raise _structured_error({
+            "error": "malformed [MEMDUMP] done line", "stage": "validate",
+            "done_line": (done_line or "")[:200]})
+    return int(m.group(1)), int(m.group(2))
+
+
+def _parse_memdump(data, path, heaps=None, expected_uptime_ms=None):
+    """Parse/validate the MEMDUMP.BIN v1 contract. Returns a dict with
+    uptime_ms, image_start, image_end, heaps and
+    regions[{name,addr,len,fnv_ok}] (fnv_ok is True for every region on
+    success; a bad FNV fails instead of returning success). Validates the
+    live 6-region schema and both logged heap intervals against it.
+    Arena sizes/addresses are never hardcoded here: they come from the
+    start line, and only the ESP32-S3 DRAM physical span is fixed."""
     def fail(msg, **extra):
         payload = {"error": msg, "stage": "parse", "path": path, "size": len(data)}
         payload.update(extra)
@@ -607,33 +677,88 @@ def _parse_memdump(data, path):
         fail("memdump too short for 20B header")
     magic, version, region_count, uptime_ms, image_start, image_end = struct.unpack_from("<4sHHIII", data, 0)
     if magic != b"MDMP":
-        fail("bad memdump magic %r" % (magic,))
+        fail("bad memdump magic")
     if version != 1:
         fail("unsupported memdump version %d" % version)
+    if region_count != len(MEMDUMP_REGION_NAMES):
+        fail("memdump region count %d, expected %d" %
+             (region_count, len(MEMDUMP_REGION_NAMES)), region_count=region_count)
     header_len = 20 + region_count * 20
     if len(data) < header_len:
         fail("memdump truncated in region table", region_count=region_count, header_len=header_len)
-    regions = []
     metas = []
-    for i in range(region_count):
+    for i, name in enumerate(MEMDUMP_REGION_NAMES):
         addr, length, raw_name = struct.unpack_from("<II12s", data, 20 + i * 20)
-        name = raw_name.split(b"\x00", 1)[0].decode("ascii", "replace")
+        if raw_name != name.encode("ascii").ljust(12, b"\x00"):
+            fail("memdump region table entry %d is not %r" % (i, name),
+                 index=i, expected=name)
         metas.append((name, addr, length))
+    for name, addr, length in metas:
+        if name != "dram_noinit" and length == 0:
+            fail("memdump region %r is empty" % name, name=name, addr=addr, len=length)
+        if addr < MEMDUMP_DRAM_LO or addr + length > MEMDUMP_DRAM_HI:
+            fail("memdump region %r [%#x, %#x) outside ESP32-S3 DRAM "
+                 "[%#x, %#x)" % (name, addr, addr + length,
+                                  MEMDUMP_DRAM_LO, MEMDUMP_DRAM_HI),
+                 name=name, addr=addr, len=length)
+    for i in range(1, 5):
+        prev_end = metas[i - 1][1] + metas[i - 1][2]
+        if metas[i][1] != prev_end:
+            fail("memdump first five regions not contiguous at %r: "
+                 "addr %#x != previous end %#x" % (metas[i][0], metas[i][1], prev_end),
+                 name=metas[i][0], addr=metas[i][1], len=metas[i][2])
+    first_five_end = metas[4][1] + metas[4][2]
+    if metas[5][1] < first_five_end:
+        fail("memdump dram2 [%#x, %#x) overlaps first five regions ending %#x" %
+             (metas[5][1], metas[5][1] + metas[5][2], first_five_end),
+             name="dram2", addr=metas[5][1], len=metas[5][2])
+    if heaps is None:
+        fail("memdump missing logged heap metadata (legacy/incomplete dump)")
+    clean_heaps = {}
+    for key in ("dram2", "dram_bss"):
+        h = heaps.get(key) if isinstance(heaps, dict) else None
+        if not isinstance(h, dict):
+            fail("memdump missing logged %s heap triplet" % key, heap=key)
+        try:
+            hv = {"addr": int(h["addr"]), "len": int(h["len"]), "free": int(h["free"])}
+        except (KeyError, TypeError, ValueError):
+            fail("memdump bad logged %s heap triplet" % key, heap=key)
+        if hv["len"] <= 0 or not 0 <= hv["free"] <= hv["len"]:
+            fail("memdump logged %s heap len/free out of range: %r" % (key, hv),
+                 heap=key, **hv)
+        clean_heaps[key] = hv
+    if clean_heaps["dram2"]["addr"] != metas[5][1] or clean_heaps["dram2"]["len"] != metas[5][2]:
+        fail("memdump logged dram2 heap %r does not exactly match dram2 region "
+             "[%#x, +%d)" % (clean_heaps["dram2"], metas[5][1], metas[5][2]),
+             heap="dram2", **clean_heaps["dram2"])
+    bss_addr, bss_len = metas[2][1], metas[2][2]
+    hb = clean_heaps["dram_bss"]
+    if hb["addr"] < bss_addr or hb["addr"] + hb["len"] > bss_addr + bss_len:
+        fail("memdump logged dram_bss heap [%#x, +%d) not contained in "
+             "dram_bss region [%#x, +%d)" % (hb["addr"], hb["len"], bss_addr, bss_len),
+             heap="dram_bss", **hb)
+    if expected_uptime_ms is not None and uptime_ms != expected_uptime_ms:
+        fail("memdump header uptime_ms %d != start ms %d" %
+             (uptime_ms, expected_uptime_ms),
+             uptime_ms=uptime_ms, start_ms=expected_uptime_ms)
+    regions = []
+    view = memoryview(data)
     off = header_len
     for name, addr, length in metas:
         if off + length + 4 > len(data):
             fail("memdump truncated in region %r" % name, name=name, addr=addr, len=length,
                  regions=regions)
-        blob = data[off:off + length]
         (stored,) = struct.unpack_from("<I", data, off + length)
-        regions.append({"name": name, "addr": addr, "len": length,
-                        "fnv_ok": _fnv1a32(blob) == stored})
+        if _fnv1a32(view[off:off + length]) != stored:
+            fail("memdump FNV-1a32 mismatch in region %r" % name,
+                 name=name, addr=addr, len=length, regions=regions)
+        regions.append({"name": name, "addr": addr, "len": length, "fnv_ok": True})
         off += length + 4
     if off != len(data):
         fail("memdump size mismatch: regions end at %d, file has %d bytes" % (off, len(data)),
              regions=regions)
     return {"uptime_ms": uptime_ms, "image_start": image_start,
-            "image_end": image_end, "regions": regions}
+            "image_end": image_end, "heaps": clean_heaps, "regions": regions}
 
 
 def tool_memdump(sess, args):
@@ -658,11 +783,25 @@ def tool_memdump(sess, args):
             "cmd": "memdump", "http_status": status, "since": since,
             "response": text[:500],
         })
-    done_line, _cursor = _poll_memdump_done(sess, since, timeout_s)
+    start_line, done_line, _cursor = _poll_memdump_done(sess, since, timeout_s)
+    # Reject failed runs before reading a possibly stale file from the card.
+    done_bytes, done_errors = _parse_memdump_done(done_line)
+    if done_errors != 0:
+        raise _structured_error({
+            "error": "memdump device reported errors=%d" % done_errors,
+            "stage": "validate", "done_line": done_line[:200],
+            "bytes": done_bytes, "errors": done_errors})
+    start_ms, heaps = _parse_memdump_start(start_line)
     path, size = _download_memdump(sess)
+    if done_bytes != size:
+        raise _structured_error({
+            "error": "memdump done bytes=%d != downloaded size=%d" %
+                     (done_bytes, size),
+            "stage": "validate", "path": path, "size": size,
+            "done_line": done_line[:200], "start_line": (start_line or "")[:200]})
     with open(path, "rb") as f:
         data = f.read()
-    parsed = _parse_memdump(data, path)
+    parsed = _parse_memdump(data, path, heaps=heaps, expected_uptime_ms=start_ms)
     return json.dumps({
         "path": path,
         "size": size,
@@ -670,6 +809,7 @@ def tool_memdump(sess, args):
         "uptime_ms": parsed["uptime_ms"],
         "image_start": parsed["image_start"],
         "image_end": parsed["image_end"],
+        "heaps": parsed["heaps"],
         "regions": parsed["regions"],
         "done_line": done_line,
     }, indent=2, ensure_ascii=False, sort_keys=True)
@@ -941,14 +1081,26 @@ TOOLS = {
     ),
     "debug_memdump": (
         "Trigger an internal-SRAM dump to SD-root MEMDUMP.BIN via the debug "
-        "cmd mailbox (cmd=memdump), poll the log ring for '[MEMDUMP] done' "
-        "(default timeout 90s), download the file via the file API (cap "
+        "cmd mailbox (cmd=memdump), poll the log ring for '[MEMDUMP] done ' "
+        "(default timeout 90s), then download the file via the file API (cap "
         "2 MiB, saved as memdump-<timestamp>.bin in the .cache output dir) "
-        "and validate it (magic/version, per-region FNV-1a32). Dumps internal "
-        "SRAM only (no PSRAM); requires the SD card present. The device main "
-        "loop stays busy writing the dump in chunks, so expect slow replies "
-        "during the dump. Returns JSON with path/size/sha256/uptime_ms/"
-        "image_start/image_end/regions[{name,addr,len,fnv_ok}]/done_line.",
+        "and strictly validate it: '[MEMDUMP] start' metadata (regions=6, ms, "
+        "dram2/dram_bss addr,len,free triplets; legacy firmware without it is "
+        "rejected), '[MEMDUMP] done' bytes/errors (nonzero errors rejected "
+        "before download, bytes must equal file size), header uptime == start "
+        "ms, the exact 6-region schema (dram_data/dram_wifi/dram_bss/"
+        "dram_noinit/cpu0_stack contiguous in ESP32-S3 DRAM, then dram2 "
+        "without overlap; only dram_noinit may be empty), both logged heap "
+        "intervals (dram2 exactly matching its region, dram_bss contained in "
+        "dram_bss), magic/version, exact EOF/truncation and per-region "
+        "FNV-1a32 (a bad checksum fails). Dumps internal SRAM only (no "
+        "PSRAM); requires the SD card present and current firmware (reflash "
+        "legacy builds). The device main loop stays busy writing the dump in "
+        "rolling chunks sampled over time (live state is time-skewed), so "
+        "expect slow replies during the dump. The cached .bin is a private "
+        "full-SRAM snapshot: keep it local, never commit or share it. "
+        "Returns JSON with path/size/sha256/uptime_ms/image_start/image_end/"
+        "heaps{dram2,dram_bss:{addr,len,free}}/regions[{name,addr,len,fnv_ok}]/done_line; any validation failure returns isError.",
         {"type": "object",
          "properties": {
              "timeout_s": {"type": "integer", "default": 90, "minimum": 1, "maximum": 300,
@@ -1063,6 +1215,8 @@ def handle(sess, req):
 
 
 def main():
+    sys.stdin.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding="utf-8")
     hosts, token = load_config()
     log("hosts=%s token=%s" % (hosts, "<set>" if token else "<empty>"))
     sess = Session(Device(hosts, token))

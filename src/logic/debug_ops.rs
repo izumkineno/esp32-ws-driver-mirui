@@ -27,6 +27,7 @@ pub const CMD_LOGLEVEL: u32 = 4;
 pub const CMD_CLEARLOG: u32 = 5;
 pub const CMD_TOUCH: u32 = 6;
 pub const CMD_MEMDUMP: u32 = 7;
+pub const CMD_DIAG: u32 = 8;
 
 /// Response codes: 0 = OK, negative = executor error.
 pub const RESP_OK: i32 = 0;
@@ -406,7 +407,7 @@ fn execute_touch_script(x: i32, y: i32, x2: i32, y2: i32, is_drag: bool, fling_v
     RESP_OK
 }
 
-fn execute(handle: &MonitorHandle, cmd: u32, arg: u32, arg2: u32, arg3: u32) -> i32 {
+fn execute(handle: &MonitorHandle, cmd: u32, arg: u32, arg2: u32, arg3: u32, diag: &dyn Fn() -> alloc::string::String) -> i32 {
     match cmd {
         CMD_PAGE => {
             match arg as u8 {
@@ -473,19 +474,26 @@ fn execute(handle: &MonitorHandle, cmd: u32, arg: u32, arg2: u32, arg3: u32) -> 
             MEMDUMP_ACTIVE.store(1, Ordering::Relaxed);
             RESP_OK
         }
+        CMD_DIAG => {
+            let text = diag();
+            for line in text.split('\n') {
+                crate::dlog!("[DIAG] {}", line);
+            }
+            RESP_OK
+        }
         _ => RESP_ERR,
     }
 }
 
 /// Main-loop service: run one pending command, then service the
 /// reboot countdown (flush the SD log first, then reset).
-pub fn service(handle: &MonitorHandle, sd: &mut SdRemote) {
+pub fn service(handle: &MonitorHandle, sd: &mut SdRemote, diag: &dyn Fn() -> alloc::string::String) {
     if REQ_STATE.load(Ordering::Relaxed) == ST_PENDING {
         let cmd = REQ_CMD.load(Ordering::Relaxed);
         let arg = REQ_ARG.load(Ordering::Relaxed);
         let arg2 = REQ_ARG2.load(Ordering::Relaxed);
         let arg3 = REQ_ARG3.load(Ordering::Relaxed);
-        let code = execute(handle, cmd, arg, arg2, arg3);
+        let code = execute(handle, cmd, arg, arg2, arg3, diag);
         RESP_CODE.store(code, Ordering::Relaxed);
         let done_state = if code == RESP_OK { ST_DONE } else { ST_ERR };
         let _ = REQ_STATE.compare_exchange(ST_PENDING, done_state, Ordering::Relaxed, Ordering::Relaxed);
