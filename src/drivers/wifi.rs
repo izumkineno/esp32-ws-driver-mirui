@@ -1186,6 +1186,20 @@ fn status_json() -> String {
     let mut output = String::new();
     let _ = write!(output, "{{\"state\":{},\"ssid\":", state());
     write_json_string(&mut output, &ssid[..len]);
+    // Own station WiFi address (DHCP lease), "" while unconnected.
+    let ip = sta_ipv4_packed();
+    if ip != 0 {
+        let _ = write!(
+            output,
+            ",\"ip\":\"{}.{}.{}.{}\"",
+            (ip >> 24) as u8,
+            (ip >> 16) as u8,
+            (ip >> 8) as u8,
+            ip as u8
+        );
+    } else {
+        output.push_str(",\"ip\":\"\"");
+    }
     output.push('}');
     output
 }
@@ -1206,7 +1220,7 @@ button:active{background:#4d7c9f}button.secondary{background:#4d7c9f}
 .scan-row{display:block;width:100%;margin:4px 0;padding:11px 12px;text-align:left;background:#eef4fa;color:#25415f}
 .scan-row:hover,.scan-row:active{background:#dbe8f5}
 </style>
-<h1>MIRUI WiFi 配置</h1><p class="muted">热点 MIRUI-WIFI · AP 192.168.4.1 · 连接目标 WiFi 后也可用路由器分配的局域网地址打开本页</p>
+<h1>MIRUI WiFi 配置</h1><p class="muted">热点 MIRUI-WIFI · AP 192.168.4.1 · 连上目标 WiFi 后，设备页与下方状态会显示自己的 WiFi 地址（路由器分配的 IP），用该地址即可打开本页</p>
 <div class="card"><b>连接状态</b><p id="conn-status">正在查询…</p></div>
 <div class="card"><h2>附近 WiFi</h2><button type="button" class="secondary" onclick="scanWifi()">扫描 WiFi</button><span id="wifi-status" class="status">点击开始扫描</span><div id="wifi-list" class="scan-list"></div></div>
 <form class="card" method="post" action="/config"><h2>WiFi 配置</h2>
@@ -1223,7 +1237,7 @@ async function pollConn(){
     const r=await fetch('/api/status',{cache:'no-store'});
     const d=await r.json();
     const names={0:'热点关闭',1:'热点已开，尚未连接目标 WiFi',2:'正在连接 '+(d.ssid||'')+' …',3:'已连接 '+(d.ssid||''),4:'连接失败（ssid='+(d.ssid||'')+'），请核对密码后重试'};
-    document.getElementById('conn-status').textContent=names[d.state]||('状态 '+d.state);
+    document.getElementById('conn-status').textContent=(names[d.state]||('状态 '+d.state))+(d.ip?'，本机 WiFi 地址 '+d.ip:'');
   }catch(_){}
 }
 let scanAttempts=0;

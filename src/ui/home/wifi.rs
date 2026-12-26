@@ -172,9 +172,10 @@ pub(crate) fn home_wifi_render(
         stamp_centered!(228, hint2, 2, subtext);
     }
 
-    // Portal address + file-manager token (shown while the radio
-    // is up so a second device can open the same page on the LAN).
-    let ip_packed = wifi.wifi_ip.to_int() as u32;
+    // Own STA WiFi address (DHCP lease) + file-manager token; the
+    // packed IPv4 rides in Fixed bits (from_bits/to_bits): a plain
+    // from_int<<8 would truncate octets (192.168.x.x -> 255.168.x.x).
+    let ip_packed = wifi.wifi_ip.to_bits() as u32;
     if ip_packed != 0 {
         let octets = [
             (ip_packed >> 24) as u8,
