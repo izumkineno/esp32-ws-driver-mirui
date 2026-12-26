@@ -26,6 +26,7 @@ pub const CMD_AP: u32 = 3;
 pub const CMD_LOGLEVEL: u32 = 4;
 pub const CMD_CLEARLOG: u32 = 5;
 pub const CMD_TOUCH: u32 = 6;
+pub const CMD_MEMDUMP: u32 = 7;
 
 /// Response codes: 0 = OK, negative = executor error.
 pub const RESP_OK: i32 = 0;
@@ -340,6 +341,44 @@ fn service_touch() {
     }
 }
 
+// --- Internal-SRAM dump session ---
+//
+// A memdump runs cooperatively over many service() calls (one
+// 512 B step per call, writing MEMDUMP.BIN through the SdRemote
+// mailbox like debug_log), so unlike the one-shot commands it
+// cannot complete inside execute(): execute() only creates the
+// session, service() then steps it to completion. Main-loop only
+// (single-threaded), hence a plain static like TOUCH_SCRIPT;
+// MEMDUMP_ACTIVE mirrors presence for the wifi task's queue gate.
+static mut MEMDUMP_SESSION: Option<crate::logic::memdump::DumpSession> = None;
+static MEMDUMP_ACTIVE: AtomicU32 = AtomicU32::new(0);
+
+/// # Safety: main-loop only (service/execute never concurrent).
+unsafe fn memdump_session() -> &'static mut Option<crate::logic::memdump::DumpSession> {
+    unsafe { &mut *core::ptr::addr_of_mut!(MEMDUMP_SESSION) }
+}
+
+/// Queue an internal-SRAM dump to MEMDUMP.BIN on the card.
+/// False while a dump session is active (or the mailbox is busy;
+/// the HTTP layer maps both to 409 busy).
+pub fn queue_memdump() -> bool {
+    if MEMDUMP_ACTIVE.load(Ordering::Relaxed) != 0 {
+        return false;
+    }
+    submit(CMD_MEMDUMP, 0)
+}
+
+/// One 512 B step of the active dump session (CPU0 main loop).
+fn service_memdump(sd: &mut SdRemote) {
+    // SAFETY: main-loop only (see above).
+    let s = unsafe { memdump_session() };
+    let Some(session) = s.as_mut() else { return };
+    if session.service(sd) {
+        *s = None;
+        MEMDUMP_ACTIVE.store(0, Ordering::Relaxed);
+    }
+}
+
 /// Load a validated tap/drag script; RESP_BUSY if one is active.
 /// `fling_vy` is only meaningful for drags.
 fn execute_touch_script(x: i32, y: i32, x2: i32, y2: i32, is_drag: bool, fling_vy: i16) -> i32 {
@@ -422,6 +461,18 @@ fn execute(handle: &MonitorHandle, cmd: u32, arg: u32, arg2: u32, arg3: u32) -> 
             }
             execute_touch_script(x, y, x2, y2, is_drag, fling_vy)
         }
+        CMD_MEMDUMP => {
+            // Long-running: only create the session here (RESP_OK
+            // = queued ack); service_memdump() steps it to done.
+            // SAFETY: main-loop only (see MEMDUMP_SESSION).
+            let s = unsafe { memdump_session() };
+            if s.is_some() {
+                return RESP_BUSY;
+            }
+            *s = Some(crate::logic::memdump::DumpSession::new());
+            MEMDUMP_ACTIVE.store(1, Ordering::Relaxed);
+            RESP_OK
+        }
         _ => RESP_ERR,
     }
 }
@@ -440,6 +491,7 @@ pub fn service(handle: &MonitorHandle, sd: &mut SdRemote) {
         let _ = REQ_STATE.compare_exchange(ST_PENDING, done_state, Ordering::Relaxed, Ordering::Relaxed);
         crate::dlog!("[DBG] cmd={} arg={} resp={}", cmd, arg, code);
     }
+    service_memdump(sd);
     service_touch();
     let ticks = REBOOT_TICKS.load(Ordering::Relaxed);
     if ticks > 0 {

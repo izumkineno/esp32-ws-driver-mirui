@@ -16,10 +16,12 @@ Config (first match wins per field):
 
 import base64
 import binascii
+import hashlib
 import json
 import os
 import struct
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -40,6 +42,10 @@ TIMEOUT_S = 6
 LOGFILE_NAME = "DEBUG.LOG"
 LOGFILE_CAP = 1024 * 1024
 FS_CHUNK = 8192  # device /api/fs/read caps len at 8192
+MEMDUMP_NAME = "MEMDUMP.BIN"
+MEMDUMP_CAP = 2 * 1024 * 1024  # internal SRAM total is ~450 KiB; cap download at 2 MiB
+MEMDUMP_POLL_TIMEOUT_S = 90
+MEMDUMP_DONE = "[MEMDUMP] done"
 
 SHOT_W = 360
 SHOT_H = 360
@@ -50,7 +56,7 @@ SERVER_NAME = "mirui-debug"
 SERVER_VERSION = "0.1"
 DEFAULT_PROTOCOL = "2024-11-05"
 
-DEBUG_CMDS = ("page", "mp3", "ap", "loglevel", "clearlog")
+DEBUG_CMDS = ("page", "mp3", "ap", "loglevel", "clearlog", "memdump")
 
 
 def log(*args):
@@ -437,6 +443,238 @@ def tool_logfile_search(sess, args):
     return "\n".join(out)
 
 
+def _structured_error(payload):
+    return DeviceError(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+
+
+def _log_head_seq(sess):
+    """Log seq to poll from for lines emitted after this moment."""
+    dev = sess.device
+    try:
+        st = dev.get_json("/api/debug/status")
+        if isinstance(st, dict):
+            v = st.get("log_head_seq")
+            if isinstance(v, int) and not isinstance(v, bool):
+                return v
+    except Exception:
+        pass
+    # Fallback: the /api/debug/log header carries head=/next=.
+    try:
+        since = sess.last_seq if isinstance(sess.last_seq, int) else 0
+        path = "/api/debug/log?since=%d&max=1" % since
+        status, _h, body = dev.request("GET", path)
+        if status == 200:
+            header, _rows = _parse_log_page(body)
+            for key in ("head", "next"):
+                if key in header:
+                    return int(header[key])
+    except Exception:
+        pass
+    raise DeviceError("cannot determine log head seq before memdump trigger "
+                      "(status log_head_seq and /api/debug/log header unavailable)")
+
+
+def _poll_memdump_done(sess, since, timeout_s):
+    """Poll /api/debug/log from `since` until '[MEMDUMP] done'. Returns
+    (done_line_text, cursor). Transient poll failures are retried until
+    the deadline; an abort/error line fails fast."""
+    dev = sess.device
+    cursor = since
+    deadline = time.monotonic() + timeout_s
+    recent = []
+    last_err = None
+    abort_line = None
+    while abort_line is None:
+        try:
+            path = "/api/debug/log?since=%d&max=200" % cursor
+            status, _h, body = dev.request("GET", path)
+            if status != 200:
+                raise DeviceError("GET %s -> HTTP %d: %s" %
+                                  (path, status, body.decode("utf-8", "replace")[:200]))
+            header, rows = _parse_log_page(body)
+            try:
+                nxt = int(header.get("next", cursor))
+            except (TypeError, ValueError):
+                nxt = cursor
+            if rows:
+                nxt = max(nxt, rows[-1][0] + 1)
+            cursor = nxt
+            sess.last_seq = cursor
+            last_err = None
+            for _seq, _ts, text in rows:
+                recent.append(text)
+                del recent[:-20]
+                if MEMDUMP_DONE in text:
+                    return text, cursor
+                low = text.lower()
+                if "[memdump]" in low and any(k in low for k in ("abort", "error", "fail")):
+                    abort_line = text
+                    break
+        except DeviceError as e:
+            last_err = str(e)
+        except Exception as e:
+            last_err = repr(e)
+        if abort_line is not None:
+            break
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(1.0)
+    if abort_line is not None:
+        raise _structured_error({
+            "error": "memdump aborted on device", "stage": "poll",
+            "since": since, "cursor": cursor, "line": abort_line,
+            "recent_lines": recent,
+        })
+    raise _structured_error({
+        "error": "timeout waiting for %r" % MEMDUMP_DONE, "stage": "poll",
+        "timeout_s": timeout_s, "since": since, "cursor": cursor,
+        "last_error": last_err, "recent_lines": recent,
+    })
+
+
+def _download_memdump(sess):
+    """Download SD-root MEMDUMP.BIN via /api/fs/list + /api/fs/read (same
+    path as DEBUG.LOG) into CACHE_DIR as memdump-<timestamp>.bin.
+    Returns (path, remote_size)."""
+    dev = sess.device
+    lst = dev.get_json("/api/fs/list?path=")
+    if not isinstance(lst, dict) or not lst.get("ok", False):
+        raise DeviceError("/api/fs/list failed: %r" % (lst,)[:200])
+    entry = None
+    for item in lst.get("items", []) or []:
+        if isinstance(item, dict) and str(item.get("name", "")).upper() == MEMDUMP_NAME and not item.get("dir"):
+            entry = item
+            break
+    if entry is None:
+        raise DeviceError("%s not found on SD root" % MEMDUMP_NAME)
+    try:
+        size = int(entry.get("size", 0))
+    except (TypeError, ValueError):
+        raise DeviceError("%s bad size in /api/fs/list entry: %r" % (MEMDUMP_NAME, entry.get("size")))
+    if size <= 0:
+        raise DeviceError("%s has size %d on SD root" % (MEMDUMP_NAME, size))
+    if size > MEMDUMP_CAP:
+        raise _structured_error({
+            "error": "%s size exceeds download cap" % MEMDUMP_NAME, "stage": "download",
+            "size": size, "cap": MEMDUMP_CAP,
+        })
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
+    dest = os.path.join(CACHE_DIR, "memdump-%s.bin" % stamp)
+    suffix = 1
+    while os.path.exists(dest):
+        dest = os.path.join(CACHE_DIR, "memdump-%s-%d.bin" % (stamp, suffix))
+        suffix += 1
+    written = 0
+    with open(dest, "wb") as f:
+        while written < size:
+            n = min(FS_CHUNK, size - written)
+            path = "/api/fs/read?path=%s&off=%d&len=%d" % (
+                urllib.parse.quote(MEMDUMP_NAME), written, n)
+            status, headers, body = dev.request("GET", path)
+            if status != 200:
+                raise DeviceError("GET %s -> HTTP %d: %s" %
+                                  (path, status, body.decode("utf-8", "replace")[:200]))
+            err = _fs_is_json_error(headers, body)
+            if err is not None:
+                raise DeviceError("GET %s -> file error: %s" % (path, err))
+            if not body:
+                raise DeviceError("GET %s -> empty chunk at off=%d of %d bytes (saved %s)" %
+                                  (path, written, size, dest))
+            f.write(body)
+            written += len(body)
+    if written != size:
+        raise DeviceError("downloaded %d of %d bytes of %s (saved %s)" % (written, size, MEMDUMP_NAME, dest))
+    return dest, size
+
+
+def _fnv1a32(data):
+    h = 0x811C9DC5
+    for b in data:
+        h ^= b
+        h = (h * 0x01000193) & 0xFFFFFFFF
+    return h
+
+
+def _parse_memdump(data, path):
+    """Parse/validate the MEMDUMP.BIN contract format. Returns a dict with
+    uptime_ms, image_start, image_end and regions[{name,addr,len,fnv_ok}]."""
+    def fail(msg, **extra):
+        payload = {"error": msg, "stage": "parse", "path": path, "size": len(data)}
+        payload.update(extra)
+        raise _structured_error(payload)
+    if len(data) < 20:
+        fail("memdump too short for 20B header")
+    magic, version, region_count, uptime_ms, image_start, image_end = struct.unpack_from("<4sHHIII", data, 0)
+    if magic != b"MDMP":
+        fail("bad memdump magic %r" % (magic,))
+    if version != 1:
+        fail("unsupported memdump version %d" % version)
+    header_len = 20 + region_count * 20
+    if len(data) < header_len:
+        fail("memdump truncated in region table", region_count=region_count, header_len=header_len)
+    regions = []
+    metas = []
+    for i in range(region_count):
+        addr, length, raw_name = struct.unpack_from("<II12s", data, 20 + i * 20)
+        name = raw_name.split(b"\x00", 1)[0].decode("ascii", "replace")
+        metas.append((name, addr, length))
+    off = header_len
+    for name, addr, length in metas:
+        if off + length + 4 > len(data):
+            fail("memdump truncated in region %r" % name, name=name, addr=addr, len=length,
+                 regions=regions)
+        blob = data[off:off + length]
+        (stored,) = struct.unpack_from("<I", data, off + length)
+        regions.append({"name": name, "addr": addr, "len": length,
+                        "fnv_ok": _fnv1a32(blob) == stored})
+        off += length + 4
+    if off != len(data):
+        fail("memdump size mismatch: regions end at %d, file has %d bytes" % (off, len(data)),
+             regions=regions)
+    return {"uptime_ms": uptime_ms, "image_start": image_start,
+            "image_end": image_end, "regions": regions}
+
+
+def tool_memdump(sess, args):
+    timeout_s = _check_int_arg("timeout_s", args.get("timeout_s", MEMDUMP_POLL_TIMEOUT_S), 1, 300)
+    since = _log_head_seq(sess)
+    # Trigger over the same mailbox channel as debug_cmd.
+    form = {"cmd": "memdump"}
+    status, _h, body = sess.device.request("POST", "/api/debug/cmd", form=form)
+    text = body.decode("utf-8", "replace").strip()
+    body_obj = None
+    if text.startswith("{"):
+        try:
+            body_obj = json.loads(text)
+        except Exception:
+            body_obj = None
+    low = text.lower()
+    refused = (status != 200 or (isinstance(body_obj, dict) and body_obj.get("ok") is False)
+               or low.startswith(("busy", "refused", "error")))
+    if refused:
+        raise _structured_error({
+            "error": "memdump trigger refused by device", "stage": "trigger",
+            "cmd": "memdump", "http_status": status, "since": since,
+            "response": text[:500],
+        })
+    done_line, _cursor = _poll_memdump_done(sess, since, timeout_s)
+    path, size = _download_memdump(sess)
+    with open(path, "rb") as f:
+        data = f.read()
+    parsed = _parse_memdump(data, path)
+    return json.dumps({
+        "path": path,
+        "size": size,
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "uptime_ms": parsed["uptime_ms"],
+        "image_start": parsed["image_start"],
+        "image_end": parsed["image_end"],
+        "regions": parsed["regions"],
+        "done_line": done_line,
+    }, indent=2, ensure_ascii=False, sort_keys=True)
+
+
 # --------------------------------------------------------------------------
 # Remote UI interaction: touch injection + screenshot
 # --------------------------------------------------------------------------
@@ -700,6 +938,23 @@ TOOLS = {
              "max_hits": {"type": "integer", "default": 20, "minimum": 1, "maximum": 200},
          }},
         tool_logfile_search,
+    ),
+    "debug_memdump": (
+        "Trigger an internal-SRAM dump to SD-root MEMDUMP.BIN via the debug "
+        "cmd mailbox (cmd=memdump), poll the log ring for '[MEMDUMP] done' "
+        "(default timeout 90s), download the file via the file API (cap "
+        "2 MiB, saved as memdump-<timestamp>.bin in the .cache output dir) "
+        "and validate it (magic/version, per-region FNV-1a32). Dumps internal "
+        "SRAM only (no PSRAM); requires the SD card present. The device main "
+        "loop stays busy writing the dump in chunks, so expect slow replies "
+        "during the dump. Returns JSON with path/size/sha256/uptime_ms/"
+        "image_start/image_end/regions[{name,addr,len,fnv_ok}]/done_line.",
+        {"type": "object",
+         "properties": {
+             "timeout_s": {"type": "integer", "default": 90, "minimum": 1, "maximum": 300,
+                           "description": "Max seconds to wait for the '[MEMDUMP] done' log line."},
+         }},
+        tool_memdump,
     ),
     "debug_tap": (
         "Inject a tap at panel coordinates (360x360 panel space, x/y 0..359; "

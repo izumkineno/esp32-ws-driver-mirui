@@ -1701,6 +1701,29 @@ async fn handle_debug_cmd(request: &[u8]) -> (String, HttpBody) {
             None => debug_err("504 Gateway Timeout", "timeout"),
         };
     }
+    if cmd_name == b"memdump" {
+        // Long-running dump: queue_memdump only queues it (false =
+        // a dump is active or the mailbox busy -> 409); the await
+        // below collects just the queued ack (execute() creating
+        // the session), not dump completion.
+        if !ops::queue_memdump() {
+            return debug_err("409 Conflict", "busy");
+        }
+        return match ops::await_result(2000).await {
+            Some(0) => (
+                fs_json_header("200 OK"),
+                HttpBody::Static(br#"{"ok":true,"memdump":"queued"}"#),
+            ),
+            Some(code) if code == ops::RESP_BUSY => debug_err("409 Conflict", "busy"),
+            Some(code) => {
+                let mut s = String::from("{\"ok\":false,\"code\":");
+                let _ = write!(s, "{}", code);
+                s.push('}');
+                (fs_json_header("400 Bad Request"), HttpBody::Dynamic(s))
+            }
+            None => debug_err("504 Gateway Timeout", "timeout"),
+        };
+    }
     let cmd = if cmd_name == b"page" {
         ops::CMD_PAGE
     } else if cmd_name == b"mp3" {
