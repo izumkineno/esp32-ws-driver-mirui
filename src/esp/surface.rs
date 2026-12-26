@@ -79,7 +79,7 @@ use mirui::{
 use crate::drivers::{
     backlight::Backlight,
     display::{self, FlushHandle},
-    touch::{touch_queue, TouchEdge},
+    touch::{inject_pop, touch_queue, TouchEdge},
 };
 
 const PHYS_W: u16 = display::LCD_WIDTH as u16;
@@ -179,6 +179,112 @@ fn alloc_shadow_valid() -> &'static mut [u64; SHADOW_VALID_WORDS] {
     unsafe { &mut *(ptr as *mut [u64; SHADOW_VALID_WORDS]) }
 }
 
+/// Length in bytes of one framebuffer snapshot (360x360 RGB565Swapped).
+pub const SNAPSHOT_LEN: usize = FB_LEN;
+
+/// Published framebuffer base pointer (set once in `BoardSurface::new`).
+static FB_PTR: core::sync::atomic::AtomicPtr<u8> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+/// Lazily allocated (once, in `service_snapshot`) snapshot staging
+/// buffer in PSRAM; null until the first serviced snapshot.
+static STAGING_PTR: core::sync::atomic::AtomicPtr<u8> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+/// Requested snapshot generation (bumped by `request_snapshot`).
+static SNAP_REQ: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// Serviced snapshot generation (stored by `service_snapshot`).
+static SNAP_DONE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Request a fresh framebuffer snapshot, coalescing with any
+/// already-pending request: only bumps `SNAP_REQ` (to `SNAP_DONE + 1`)
+/// when no unserviced request is outstanding.
+pub fn request_snapshot() {
+    use core::sync::atomic::Ordering;
+    loop {
+        let done = SNAP_DONE.load(Ordering::Acquire);
+        let req = SNAP_REQ.load(Ordering::Acquire);
+        if req > done {
+            return;
+        }
+        if SNAP_REQ
+            .compare_exchange_weak(
+                req,
+                done.wrapping_add(1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            return;
+        }
+    }
+}
+
+/// Generation of the most recently serviced snapshot (0 = none yet).
+pub fn snapshot_gen() -> u32 {
+    SNAP_DONE.load(core::sync::atomic::Ordering::Acquire)
+}
+
+/// Service a pending snapshot request: copy the live framebuffer
+/// into the staging buffer and publish the serviced generation.
+/// Called between frames from the synchronous CPU0 main loop;
+/// no-ops when no request is pending or no framebuffer exists yet.
+/// The staging buffer is allocated lazily on first service via
+/// `alloc_framebuffer` (same PSRAM placement pattern as the
+/// framebuffer itself — never internal heap) and leaked for the
+/// process lifetime, like the framebuffer.
+pub fn service_snapshot() {
+    use core::sync::atomic::Ordering;
+    let req = SNAP_REQ.load(Ordering::Acquire);
+    if req == SNAP_DONE.load(Ordering::Acquire) {
+        return;
+    }
+    let fb = FB_PTR.load(Ordering::Acquire);
+    if fb.is_null() {
+        return;
+    }
+    let mut staging = STAGING_PTR.load(Ordering::Acquire);
+    if staging.is_null() {
+        // Only the CPU0 main loop calls this, so the lazy alloc is
+        // single-threaded; the returned `&'static mut` is dropped
+        // and the (leaked) allocation is addressed via `STAGING_PTR`.
+        let staging_fb = alloc_framebuffer();
+        staging = staging_fb.0.as_mut_ptr();
+        STAGING_PTR.store(staging, Ordering::Release);
+    }
+    // SAFETY: `fb` is the live `FB_LEN` framebuffer published in
+    // `BoardSurface::new`; `staging` is a leaked `FB_LEN` allocation
+    // (see above) disjoint from `fb`. Both stay valid for the
+    // process lifetime; `copy_nonoverlapping` transfers `FB_LEN`
+    // initialized bytes.
+    unsafe {
+        core::ptr::copy_nonoverlapping(fb, staging, FB_LEN);
+    }
+    SNAP_DONE.store(req, Ordering::Release);
+}
+
+/// Borrow `len` bytes (clamped) of the staging snapshot at `off`.
+/// `None` when no staging buffer exists yet or `off` is past the end.
+///
+/// # Safety note (race)
+/// The returned slice borrows the leaked staging buffer. A later
+/// `service_snapshot` may rewrite that buffer while a previously
+/// returned slice is still being served (theoretical race); clients
+/// are protected by comparing the `X-Shot-Gen` header against a
+/// fresh `snapshot_gen()` and discarding torn reads. The buffer is
+/// never freed and is mutated only by `service_snapshot`.
+pub fn snapshot_slice(off: usize, len: usize) -> Option<&'static [u8]> {
+    let staging = STAGING_PTR.load(core::sync::atomic::Ordering::Acquire);
+    if staging.is_null() || off >= SNAPSHOT_LEN {
+        return None;
+    }
+    let n = len.min(SNAPSHOT_LEN - off);
+    // SAFETY: `staging` points at the leaked `FB_LEN`-byte staging
+    // allocation (usize-valid for the process lifetime, never freed);
+    // `off < SNAPSHOT_LEN` and `n` clamped to `SNAPSHOT_LEN - off`
+    // keep the slice in bounds. See the race note above.
+    Some(unsafe { core::slice::from_raw_parts(staging.add(off), n) })
+}
+
 /// Tier-2 board surface: single PSRAM framebuffer presented through
 /// the CPU1 flush core (see `FlushHandle`), polled CST816S touch in,
 /// LEDC backlight cycled on touch release.
@@ -232,6 +338,12 @@ impl BoardSurface {
             esp_alloc::HEAP.free_caps(esp_alloc::MemoryCapability::External.into());
         let fb = alloc_framebuffer();
         let fb_ptr = &mut fb.0 as *mut u8 as usize;
+        // Publish for the snapshot seam (`service_snapshot` copies
+        // from this pointer; set once, before any frame is drawn).
+        FB_PTR.store(
+            fb_ptr as *mut u8,
+            core::sync::atomic::Ordering::Release,
+        );
         let external_after =
             esp_alloc::HEAP.free_caps(esp_alloc::MemoryCapability::External.into());
         let drop = external_before.saturating_sub(external_after);
@@ -512,14 +624,27 @@ impl Surface for BoardSurface {
         // which returns Err so mirui retries the frame.
     }
 
-    /// Pops one edge from the CPU1 touch queue (the sampler on
-    /// CPU1 polls the CST816S ~every 1 ms and edge-detects there);
-    /// `None` when empty, which ends the host's drain for this
-    /// step. Edges queued mid-drain are picked up by the same drain
-    /// or the next step. Coordinates are identity-mapped (panel
-    /// MADCTL 0x00), matching the former `map_touch_sample`.
+    /// Pops one edge, CPU0-injected queue first, then the CPU1
+    /// touch queue (the sampler on CPU1 polls the CST816S ~every
+    /// 1 ms and edge-detects there); `None` when both are empty,
+    /// which ends the host's drain for this step. Edges queued
+    /// mid-drain are picked up by the same drain or the next step.
+    /// Coordinates are identity-mapped (panel MADCTL 0x00),
+    /// matching the former `map_touch_sample`.
+    ///
+    /// Backlight cycle: the module docs name a PointerUp ->
+    /// backlight-cycle policy here, but `poll_event` currently
+    /// contains no `backlight.cycle()` call (the `Backlight` field
+    /// is stored unused; `cycle()` has no caller in this firmware).
+    /// Injected events therefore have nothing to trigger today;
+    /// if a cycle is reintroduced in this function it MUST be
+    /// gated on `!injected` so remote synthetic taps cannot change
+    /// panel brightness.
     fn poll_event(&mut self) -> Option<InputEvent> {
-        let ev = touch_queue().pop()?;
+        let (ev, _injected) = match inject_pop() {
+            Some(ev) => (ev, true),
+            None => (touch_queue().pop()?, false),
+        };
         let x = Fixed::from_int(ev.x);
         let y = Fixed::from_int(ev.y);
         Some(match ev.edge {

@@ -25,10 +25,14 @@ pub const CMD_MP3: u32 = 2;
 pub const CMD_AP: u32 = 3;
 pub const CMD_LOGLEVEL: u32 = 4;
 pub const CMD_CLEARLOG: u32 = 5;
+pub const CMD_TOUCH: u32 = 6;
 
 /// Response codes: 0 = OK, negative = executor error.
 pub const RESP_OK: i32 = 0;
 pub const RESP_ERR: i32 = -1;
+/// A touch script is already running (no other executor error
+/// distinguished busy before; the HTTP layer maps this to 409).
+pub const RESP_BUSY: i32 = -2;
 
 /// Model MP3 state codes (`logic::mp3`: ST_IDLE=0, ST_PLAYING=1,
 /// ST_PAUSED=2; the player adds local ST_FINISHED=3 / ST_ERROR=4
@@ -129,11 +133,20 @@ const ST_ERR: u32 = 4;
 static REQ_STATE: AtomicU32 = AtomicU32::new(ST_IDLE);
 static REQ_CMD: AtomicU32 = AtomicU32::new(0);
 static REQ_ARG: AtomicU32 = AtomicU32::new(0);
+static REQ_ARG2: AtomicU32 = AtomicU32::new(0);
+static REQ_ARG3: AtomicU32 = AtomicU32::new(0);
 static RESP_CODE: AtomicI32 = AtomicI32::new(0);
 
 /// Submit one command. False when a command is already in flight
 /// (the HTTP layer maps that to 409 busy).
 pub fn submit(cmd: u32, arg: u32) -> bool {
+    submit3(cmd, arg, 0, 0)
+}
+
+/// Submit one command with two extra packed args (touch:
+/// `arg=(y<<16)|x`, `arg2=(y2<<16)|x2`, `arg3` bit16=is_drag +
+/// low16 fling_vy as i16 bits). False when in flight (409 busy).
+pub fn submit3(cmd: u32, arg: u32, arg2: u32, arg3: u32) -> bool {
     if REQ_STATE
         .compare_exchange(ST_IDLE, ST_FILLING, Ordering::Relaxed, Ordering::Relaxed)
         .is_err()
@@ -142,6 +155,8 @@ pub fn submit(cmd: u32, arg: u32) -> bool {
     }
     REQ_CMD.store(cmd, Ordering::Relaxed);
     REQ_ARG.store(arg, Ordering::Relaxed);
+    REQ_ARG2.store(arg2, Ordering::Relaxed);
+    REQ_ARG3.store(arg3, Ordering::Relaxed);
     RESP_CODE.store(RESP_ERR, Ordering::Relaxed);
     REQ_STATE.store(ST_PENDING, Ordering::Relaxed);
     true
@@ -181,8 +196,178 @@ pub fn request_reboot(force: bool) {
     REBOOT_FORCE.store(force as u32, Ordering::Relaxed);
     REBOOT_TICKS.store(30, Ordering::Relaxed);
 }
+// --- Touch injection script ---
+//
+// The mirui recognizer derives fling velocity from the LAST
+// segment (last Move/Down -> Up delta over the recognizer's tick
+// interval), not from the whole-stroke average. So a drag must be
+// paced one interpolated Move per service() call (each segment
+// clears the >12 px cumulative slop), and a non-fling drag must
+// end with a same-coordinate Up (last segment = 0 -> vy=0, no
+// accidental fling). A fling instead extrapolates the Up along y
+// by fling_vy * ~33 ms (one recognizer tick), giving the last
+// segment a matching dy. Executed only from service()/execute()
+// on the CPU0 main loop (single-threaded), hence a plain static.
+#[derive(Clone, Copy, PartialEq)]
+enum TouchPhase {
+    Idle,
+    DownPending,
+    TapHold,
+    DragMove,
+    DragHold,
+    UpPending,
+}
 
-fn execute(handle: &MonitorHandle, cmd: u32, arg: u32) -> i32 {
+#[derive(Clone, Copy)]
+struct TouchScript {
+    phase: TouchPhase,
+    is_drag: bool,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    step: i32,
+    total: i32,
+    hold_left: u8,
+    age: u32,
+    down_sent: bool,
+    last_x: i32,
+    last_y: i32,
+    up_x: i32,
+    up_y: i32,
+}
+
+impl TouchScript {
+    const IDLE: Self = Self {
+        phase: TouchPhase::Idle,
+        is_drag: false,
+        x0: 0, y0: 0, x1: 0, y1: 0,
+        step: 0, total: 0, hold_left: 0, age: 0,
+        down_sent: false, last_x: 0, last_y: 0, up_x: 0, up_y: 0,
+    };
+}
+
+static mut TOUCH_SCRIPT: TouchScript = TouchScript::IDLE;
+
+/// # Safety: main-loop only (service/execute never concurrent).
+unsafe fn touch_script() -> &'static mut TouchScript {
+    unsafe { &mut *core::ptr::addr_of_mut!(TOUCH_SCRIPT) }
+}
+
+fn touch_isqrt(n: i32) -> i32 {
+    let (mut lo, mut hi) = (0i32, 1024i32);
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        if mid * mid <= n { lo = mid; } else { hi = mid - 1; }
+    }
+    lo
+}
+
+fn touch_emit(edge: crate::drivers::touch::TouchEdge, x: i32, y: i32) -> bool {
+    crate::drivers::touch::inject_push(crate::drivers::touch::TouchEvent { edge, x, y })
+}
+
+/// One tick of the active touch script (CPU0 main loop).
+fn service_touch() {
+    use crate::drivers::touch::TouchEdge;
+    // SAFETY: service()/execute() run only on the main loop.
+    let s = unsafe { touch_script() };
+    if s.phase == TouchPhase::Idle {
+        return;
+    }
+    s.age += 1;
+    if s.age > 96 {
+        // Safety valve: never strand a synthetic finger.
+        if s.down_sent {
+            let _ = touch_emit(TouchEdge::Up, s.last_x, s.last_y);
+        }
+        *s = TouchScript::IDLE;
+        return;
+    }
+    match s.phase {
+        TouchPhase::Idle => {}
+        TouchPhase::DownPending => {
+            if touch_emit(TouchEdge::Down, s.x0, s.y0) {
+                s.down_sent = true;
+                s.last_x = s.x0;
+                s.last_y = s.y0;
+                if s.is_drag {
+                    s.step = 0;
+                    s.phase = TouchPhase::DragMove;
+                } else {
+                    s.hold_left = 2;
+                    s.up_x = s.x0;
+                    s.up_y = s.y0;
+                    s.phase = TouchPhase::TapHold;
+                }
+            }
+        }
+        TouchPhase::TapHold | TouchPhase::DragHold => {
+            if s.hold_left > 0 {
+                s.hold_left -= 1;
+            } else {
+                s.phase = TouchPhase::UpPending;
+                if touch_emit(TouchEdge::Up, s.up_x, s.up_y) {
+                    *s = TouchScript::IDLE;
+                }
+            }
+        }
+        TouchPhase::DragMove => {
+            let step = s.step + 1;
+            let (mx, my) = if step >= s.total {
+                (s.x1, s.y1)
+            } else {
+                (
+                    s.x0 + (s.x1 - s.x0) * step / s.total,
+                    s.y0 + (s.y1 - s.y0) * step / s.total,
+                )
+            };
+            if touch_emit(TouchEdge::Move, mx, my) {
+                s.last_x = mx;
+                s.last_y = my;
+                s.step = step;
+                if step >= s.total {
+                    s.hold_left = 2;
+                    s.phase = TouchPhase::DragHold;
+                }
+            }
+        }
+        TouchPhase::UpPending => {
+            if touch_emit(TouchEdge::Up, s.up_x, s.up_y) {
+                *s = TouchScript::IDLE;
+            }
+        }
+    }
+}
+
+/// Load a validated tap/drag script; RESP_BUSY if one is active.
+/// `fling_vy` is only meaningful for drags.
+fn execute_touch_script(x: i32, y: i32, x2: i32, y2: i32, is_drag: bool, fling_vy: i16) -> i32 {
+    // SAFETY: main-loop only (via execute()).
+    let s = unsafe { touch_script() };
+    if s.phase != TouchPhase::Idle {
+        return RESP_BUSY;
+    }
+    let dy = if is_drag && fling_vy != 0 {
+        ((fling_vy as i32) * 33 / 1000).clamp(-150, 150)
+    } else { 0 };
+    let total = if is_drag {
+        let dist = touch_isqrt((x2 - x) * (x2 - x) + (y2 - y) * (y2 - y));
+        (dist / 13).clamp(1, 8)
+    } else { 0 };
+    *s = TouchScript {
+        phase: TouchPhase::DownPending,
+        is_drag,
+        x0: x, y0: y, x1: x2, y1: y2,
+        step: 0, total, hold_left: 0, age: 0,
+        down_sent: false, last_x: x, last_y: y,
+        up_x: if is_drag { x2.clamp(0, 359) } else { x },
+        up_y: if is_drag { (y2 + dy).clamp(0, 359) } else { y },
+    };
+    RESP_OK
+}
+
+fn execute(handle: &MonitorHandle, cmd: u32, arg: u32, arg2: u32, arg3: u32) -> i32 {
     match cmd {
         CMD_PAGE => {
             match arg as u8 {
@@ -218,6 +403,25 @@ fn execute(handle: &MonitorHandle, cmd: u32, arg: u32) -> i32 {
             crate::esp::dbglog::reset();
             RESP_OK
         }
+        CMD_TOUCH => {
+            // arg=(y<<16)|x, arg2=(y2<<16)|x2 (0xFFFF/coord =
+            // absent), arg3 bit16=is_drag, low16=fling_vy i16.
+            let x = (arg & 0xFFFF) as i32;
+            let y = ((arg >> 16) & 0xFFFF) as i32;
+            let x2 = (arg2 & 0xFFFF) as i32;
+            let y2 = ((arg2 >> 16) & 0xFFFF) as i32;
+            let is_drag = arg3 & (1 << 16) != 0;
+            let fling_vy = (arg3 & 0xFFFF) as u16 as i16;
+            // RESP_ERR is this file's invalid-arg code (no
+            // RESP_INVALID exists); 0xFFFF sentinel fails <360.
+            if x >= 360 || y >= 360 {
+                return RESP_ERR;
+            }
+            if is_drag && (x2 >= 360 || y2 >= 360) {
+                return RESP_ERR;
+            }
+            execute_touch_script(x, y, x2, y2, is_drag, fling_vy)
+        }
         _ => RESP_ERR,
     }
 }
@@ -228,12 +432,15 @@ pub fn service(handle: &MonitorHandle, sd: &mut SdRemote) {
     if REQ_STATE.load(Ordering::Relaxed) == ST_PENDING {
         let cmd = REQ_CMD.load(Ordering::Relaxed);
         let arg = REQ_ARG.load(Ordering::Relaxed);
-        let code = execute(handle, cmd, arg);
+        let arg2 = REQ_ARG2.load(Ordering::Relaxed);
+        let arg3 = REQ_ARG3.load(Ordering::Relaxed);
+        let code = execute(handle, cmd, arg, arg2, arg3);
         RESP_CODE.store(code, Ordering::Relaxed);
         let done_state = if code == RESP_OK { ST_DONE } else { ST_ERR };
         let _ = REQ_STATE.compare_exchange(ST_PENDING, done_state, Ordering::Relaxed, Ordering::Relaxed);
         crate::dlog!("[DBG] cmd={} arg={} resp={}", cmd, arg, code);
     }
+    service_touch();
     let ticks = REBOOT_TICKS.load(Ordering::Relaxed);
     if ticks > 0 {
         if ticks == 1 {

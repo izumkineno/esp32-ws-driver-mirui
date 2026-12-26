@@ -212,6 +212,41 @@ pub fn touch_queue() -> &'static TouchQueue {
     unsafe { &*core::ptr::addr_of!(TOUCH_QUEUE) }
 }
 
+/// Second [`TouchQueue`] for CPU0-injected synthetic edges (remote
+/// debug `cmd=touch` tap/drag scripts driven by `logic::debug_ops`).
+/// Producer: CPU0 main loop only (`debug_ops::service`). Consumer:
+/// CPU0 (`surface::poll_event`, drained before the real queue).
+/// The CPU1 sampler keeps using [`TOUCH_QUEUE`] untouched, so the
+/// cross-core SPSC contract of the original queue is preserved.
+static mut INJECT_QUEUE: TouchQueue = TouchQueue {
+    buf: UnsafeCell::new([TouchEvent {
+        edge: TouchEdge::Down,
+        x: 0,
+        y: 0,
+    }; TOUCH_QUEUE_CAP]),
+    head: AtomicU16::new(0),
+    tail: AtomicU16::new(0),
+};
+
+fn inject_queue() -> &'static TouchQueue {
+    // SAFETY: static single instance, same pattern as TOUCH_QUEUE.
+    unsafe { &*core::ptr::addr_of!(INJECT_QUEUE) }
+}
+
+/// Enqueue one CPU0-injected synthetic edge. Producer is the CPU0
+/// main loop only (`debug_ops::service`, tick-paced tap/drag script);
+/// consumer is `poll_event` on the same core. Returns `false` when
+/// full (drop-newest, same [`TouchQueue::push`] semantics).
+pub fn inject_push(ev: TouchEvent) -> bool {
+    inject_queue().push(ev)
+}
+
+/// Dequeue the oldest CPU0-injected synthetic edge, if any.
+/// Consumer is `poll_event` on CPU0 only.
+pub fn inject_pop() -> Option<TouchEvent> {
+    inject_queue().pop()
+}
+
 /// CPU1-side touch sampler: owns the CST816S driver, polls it, and
 /// edge-detects samples into [`TouchQueue`] events. Edge semantics
 /// mirror mirui's porting-doc `map_touch_sample`: first contact ->

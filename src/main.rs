@@ -232,6 +232,7 @@ async fn main(spawner: Spawner) -> ! {
         // ops execute on the next tick's service call).
         logic::debug_log::service(&mut sd_remote);
         logic::debug_ops::service(&handle, &mut sd_remote);
+        esp::surface::service_snapshot();
         // WiFi debug actions queued by the UI, then mirror the
         // driver connection state into the model on change.
         if logic::debug_log::take_radio_start() {

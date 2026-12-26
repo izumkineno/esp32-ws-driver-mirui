@@ -903,6 +903,8 @@ async fn http_server(ap_stack: Stack<'static>, sta_stack: Stack<'static>) {
             handle_debug_status(&request[..length])
         } else if request.starts_with(b"GET /api/debug/log") {
             handle_debug_log(&request[..length])
+        } else if request.starts_with(b"GET /api/debug/shot") {
+            handle_debug_shot(&request[..length]).await
         } else if request.starts_with(b"POST /api/debug/cmd") {
             handle_debug_cmd(&request[..length]).await
         } else if request.starts_with(b"POST /api/debug/reboot") {
@@ -1558,6 +1560,102 @@ fn form_u32(body: &[u8], key: &[u8]) -> u32 {
     v
 }
 
+/// Like [`form_u32`] but `None` when the field is absent (touch
+/// needs to distinguish absent x2/y2 from an explicit 0).
+fn form_u32_opt(body: &[u8], key: &[u8]) -> Option<u32> {
+    let mut buf = [0u8; 16];
+    let n = form_value(body, key, &mut buf)?;
+    let mut v: u32 = 0;
+    for &b in &buf[..n] {
+        if b.is_ascii_digit() {
+            v = v.saturating_mul(10).saturating_add((b - b'0') as u32);
+        } else {
+            break;
+        }
+    }
+    Some(v)
+}
+
+/// Signed form field (optional leading '-'), clamped to i16.
+fn form_i16(body: &[u8], key: &[u8]) -> i16 {
+    let mut buf = [0u8; 16];
+    let Some(n) = form_value(body, key, &mut buf) else {
+        return 0;
+    };
+    let bytes = &buf[..n];
+    let (neg, digits) = match bytes.first() {
+        Some(b'-') => (true, &bytes[1..]),
+        _ => (false, bytes),
+    };
+    let mut v: i32 = 0;
+    for &b in digits {
+        if b.is_ascii_digit() {
+            v = v.saturating_mul(10).saturating_add((b - b'0') as i32);
+        } else {
+            break;
+        }
+    }
+    if neg { (-v).clamp(i16::MIN as i32, i16::MAX as i32) as i16 }
+    else { v.clamp(i16::MIN as i32, i16::MAX as i32) as i16 }
+}
+
+/// GET /api/debug/shot: binary chunk of the PSRAM snapshot staging
+/// buffer (esp::surface), token-gated like the other debug routes.
+async fn handle_debug_shot(request: &[u8]) -> (String, HttpBody) {
+    use crate::esp::surface;
+    if !token_ok(request) {
+        return debug_err("401 Unauthorized", "unauthorized");
+    }
+    let off = query_number(request, b"off", 0) as usize;
+    let len = query_number(request, b"len", 8192).min(8192) as usize;
+    let mut fresh_buf = [0u8; 8];
+    let fresh = match query_value(request, b"fresh", &mut fresh_buf) {
+        Some(n) => &fresh_buf[..n] == b"1" || &fresh_buf[..n] == b"true",
+        None => false,
+    };
+    if fresh {
+        let gen_before = surface::snapshot_gen();
+        surface::request_snapshot();
+        // ~5 ms poll up to 2 s (await_result pattern above).
+        let mut waited = false;
+        for _ in 0..400 {
+            if surface::snapshot_gen() != gen_before {
+                waited = true;
+                break;
+            }
+            Timer::after_millis(5).await;
+        }
+        if !waited && surface::snapshot_gen() == gen_before {
+            return debug_err("503 Service Unavailable", "snapshot timeout");
+        }
+    }
+    let gen = surface::snapshot_gen();
+    if gen == 0 {
+        return debug_err("503 Service Unavailable", "no snapshot");
+    }
+    let slice: &'static [u8] = if off >= surface::SNAPSHOT_LEN {
+        &[]
+    } else {
+        match surface::snapshot_slice(off, len) {
+            Some(s) => s,
+            None => return debug_err("503 Service Unavailable", "no snapshot"),
+        }
+    };
+    let mut h = String::from(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: ",
+    );
+    let _ = core::fmt::Write::write_fmt(
+        &mut h,
+        format_args!(
+            "{}\r\nX-Shot-Gen: {}\r\nX-Shot-Total: {}\r\nX-Shot-W: 360\r\nX-Shot-H: 360\r\nConnection: close\r\n\r\n",
+            slice.len(),
+            gen,
+            surface::SNAPSHOT_LEN
+        ),
+    );
+    (h, HttpBody::Static(slice))
+}
+
 async fn handle_debug_cmd(request: &[u8]) -> (String, HttpBody) {
     use crate::logic::debug_ops as ops;
     if !token_ok(request) {
@@ -1570,6 +1668,39 @@ async fn handle_debug_cmd(request: &[u8]) -> (String, HttpBody) {
     let mut name = [0u8; 16];
     let nlen = form_value(body, b"cmd", &mut name).unwrap_or(0);
     let cmd_name = &name[..nlen];
+    if cmd_name == b"touch" {
+        let (Some(x), Some(y)) = (form_u32_opt(body, b"x"), form_u32_opt(body, b"y")) else {
+            return debug_err("400 Bad Request", "badrequest");
+        };
+        let x2o = form_u32_opt(body, b"x2");
+        let y2o = form_u32_opt(body, b"y2");
+        let is_drag = x2o.is_some() || y2o.is_some();
+        let packed = |v: Option<u32>| v.map(|n| n & 0xFFFF).unwrap_or(0xFFFF);
+        let arg = ((y & 0xFFFF) << 16) | (x & 0xFFFF);
+        let arg2 = (packed(y2o) << 16) | packed(x2o);
+        let fling = form_i16(body, b"fling");
+        let arg3 = ((is_drag as u32) << 16) | (fling as u16 as u32);
+        if !ops::submit3(ops::CMD_TOUCH, arg, arg2, arg3) {
+            return debug_err("409 Conflict", "busy");
+        }
+        let kind = if is_drag { "drag" } else { "tap" };
+        return match ops::await_result(2000).await {
+            Some(0) => {
+                let mut s = String::from("{\"ok\":true,\"code\":0,\"touch\":\"");
+                s.push_str(kind);
+                s.push_str("\"}");
+                (fs_json_header("200 OK"), HttpBody::Dynamic(s))
+            }
+            Some(code) if code == ops::RESP_BUSY => debug_err("409 Conflict", "busy"),
+            Some(code) => {
+                let mut s = String::from("{\"ok\":false,\"code\":");
+                let _ = write!(s, "{}", code);
+                s.push('}');
+                (fs_json_header("400 Bad Request"), HttpBody::Dynamic(s))
+            }
+            None => debug_err("504 Gateway Timeout", "timeout"),
+        };
+    }
     let cmd = if cmd_name == b"page" {
         ops::CMD_PAGE
     } else if cmd_name == b"mp3" {
