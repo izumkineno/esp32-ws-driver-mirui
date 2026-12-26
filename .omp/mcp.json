@@ -5,7 +5,7 @@
       "type": "stdio",
       "command": "python",
       "args": ["tools/mcp-debug/server.py"],
-      "env": {}
+      "env": {"MIRUI_DEBUG_HOSTS": "http://192.168.1.4"}
     }
   }
 }

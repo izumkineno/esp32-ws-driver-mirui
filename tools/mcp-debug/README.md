@@ -13,12 +13,22 @@
 |---|---|---|
 | `debug_status` | — | 设备快照 JSON：state/ssid/ip/page、heap/psram、cpu0/cpu1、SD、battery、mp3、log ring seq（容忍缺字段） |
 | `debug_logs` | `since?` `tag?` `contains?` `max_lines?=200` | 拉日志环。无 `since` 时续拉会话游标 `last_seq`；gap（since 已被覆盖/清除）时结果明示并从最老可用 seq 续拉。`tag`/`contains` 为客户端过滤，游标仍推进 |
-| `debug_cmd` | `cmd∈page\|mp3\|ap\|loglevel\|clearlog`，`arg?` | 白名单校验在 PC 侧先行，不合规不发请求；`POST /api/debug/cmd` 表单 |
+| `debug_cmd` | `cmd∈page\|mp3\|ap\|loglevel\|clearlog\|memdump`，`arg?` | 白名单校验在 PC 侧先行，不合规不发请求；`POST /api/debug/cmd` 表单（`memdump` 一般应使用专用工具 `debug_memdump`） |
 | `debug_restart` | `confirm:true`（必填），`force?` | `confirm!=true` 直接报错不发请求；`POST /api/debug/reboot`，409 busy_mp3 转为错误文本 |
 | `debug_logfile_search` | `keyword`，`context?=2`，`max_hits?=20` | 经文件接口分块（8KiB）下载 SD 根 `DEBUG.LOG` 到 `.cache/DEBUG.LOG`（上限 1MiB），按 list 的 size 判断缓存新鲜度，本地 grep 带上下文返回 |
 | `debug_tap` | `x` `y`（0..359，必填） | 在面板坐标（360×360）注入一次点击：`POST /api/debug/cmd` 表单 `cmd=touch&x&y` |
 | `debug_drag` | `x0` `y0` `x1` `y1`（0..359，必填），`fling_vy?`（-2600..2600） | 注入拖拽：`cmd=touch&x&y&x2&y2`；`fling_vy` 提供时才带 `fling=` 字段（px/s，有符号） |
+| `debug_memdump` | `timeout_s?`（90，1..300） | 触发内部 SRAM 转储到 SD 根 `MEMDUMP.BIN`（`cmd=memdump`），轮询日志环等 `[MEMDUMP] done`，经文件接口下载到 `.cache/memdump-<时间戳>.bin`（上限 2MiB）并严格校验后返回 JSON（新增 `heaps{dram2,dram_bss:{addr,len,free}}`，保留 `path/size/sha256/uptime_ms/image_start/image_end/regions/done_line`） |
+
 | `debug_screenshot` | `max_w?`（90..360，默认 360） | 截取新帧 360×360 面板画面：经 `/api/debug/shot` 分块（32×8KiB）组装，校验快照代次 `gen` 一致（不一致自动重抓，最多 2 次），返回 PNG 图片块 + 文本摘要（`page=N 360x360 gen=G png=NB coords=panel-360-space`）；`max_w<360` 时对像素值做最近邻降采样，坐标仍为 360 空间 |
+
+`debug_memdump` 校验要点（任一失败以 `isError` 结构化错误返回、不静默成功）：
+
+- 先保留本次请求的 `[MEMDUMP] start regions=6 ms=<u32> dram2=<addr>,<len>,<free> dram_bss=<addr>,<len>,<free>` 行，`[MEMDUMP] done bytes=<n> errors=<n>` 需格式完整、`errors=0`（非零在下载前拒绝）、`bytes` 与下载文件大小一致，文件头 `uptime_ms` 须等于 start 行 `ms`；缺 start 行或格式错误按旧固件/不完整转储拒绝——需用当前固件重新烧录后再转储。
+- 文件须为 MDMP v1：恰好 6 区且名称/顺序为 `dram_data,dram_wifi,dram_bss,dram_noinit,cpu0_stack,dram2`，除 `dram_noinit` 可空外均非空，前五区连续、全部落在 ESP32-S3 DRAM 物理区间 `0x3FC88000..0x3FCF0000` 内，`dram2` 在其后且不重叠；日志中的 `dram2` 堆区间须与 `dram2` 区完全一致，`dram_bss` 堆须完全包含于 `dram_bss` 区（两者的 `len>0`、`0<=free<=len`）。校验不硬编码固件的堆地址/大小，只用 start 行三元组与上述物理区间。
+- 每区尾随 LE u32 FNV-1a32 必须正确，文件须恰好在最后一区结束处 EOF（截断、多余尾字节均失败）；分块滚动写入意味着各区是转储过程中滚动采样到的实时状态，区与区之间天然存在时间偏差，不能当作同一瞬间的快照。
+- 下载的 `.cache/memdump-*.bin` 是整块内部 SRAM 的私有快照（含堆与栈内容）：仅本机保存，不得提交仓库或外发分享。无 PSRAM 内容，需 SD 卡在位。
+
 
 所有工具错误都以 `isError=true` 的文本返回，服务器进程不退出。
 
@@ -88,4 +98,4 @@ python3 tools/mcp-debug/selftest.py
 过滤、cmd 白名单与转发、restart 未 confirm 被拒、logfile_search 命中与缓存复用，
 断言后打印 PASS/FAIL 并自退（无后台进程残留）。另覆盖 tap/drag 参数校验与表单转发、
 `/api/debug/shot` 分块组装与 PNG 解码（首行红/绿/蓝/白/黑）、`max_w` 降采样、
-代次中途变化时的自动重抓（工具总数 8）。
+代次中途变化时的自动重抓（工具总数 9，含 `debug_memdump`）。

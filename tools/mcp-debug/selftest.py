@@ -9,18 +9,18 @@ everything down. Exit code 0 iff all checks pass. Stdlib only.
 
 import base64
 import json
+import hashlib
 import os
 import struct
 import subprocess
 import sys
 import threading
+import tempfile
 import urllib.parse
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-SERVER_PY = os.path.join(SCRIPT_DIR, "server.py")
-CACHE_FILE = os.path.join(SCRIPT_DIR, ".cache", "DEBUG.LOG")
 PORT = 18099
 TOKEN = "123456"
 
@@ -39,7 +39,9 @@ for i in range(450):
     else:
         text = "[BOOT] routine line seq=%d" % seq
     LOG_LINES.append((seq, 1000 + i * 10, text))
-LOG_HEAD = LOG_OLDEST + len(LOG_LINES)
+
+def _current_log_head():
+    return LOG_LINES[-1][0] + 1 if LOG_LINES else LOG_OLDEST
 
 DEBUG_LOG_BYTES = ("\n".join(
     ["2025-01-01 sd boot ok"] +
@@ -52,7 +54,7 @@ DEBUG_LOG_BYTES = ("\n".join(
     [""]
 )).encode("utf-8")
 
-received = {"cmd": [], "reboot": 0, "fs_read": 0, "shot": 0}
+received = {"cmd": [], "reboot": 0, "fs_read": 0, "shot": 0, "memdump_reads": 0}
 
 # Deterministic RGB565Swapped framebuffer: byte0 = high byte (big-endian
 # u16, see server.py _png_from_rgb565 comment). First row is the canonical
@@ -68,6 +70,77 @@ for _y in range(SHOT_H):
             _pixels.append(((_x & 0x1F) << 11) | ((_y & 0x3F) << 5) | (_x & 0x1F))
 SHOT_FRAME = struct.pack(">%dH" % len(_pixels), *_pixels)
 shot_state = {"mode": "normal", "grab": 0, "chunk_in_grab": 0}
+
+# --- synthetic MEMDUMP.BIN fixture (independent of server.py) --------------
+MEMDUMP_BASE = 0x3FC90000
+MEMDUMP_UPTIME_MS = 123456
+memdump_state = {"data": None, "start": "", "done": ""}
+
+def _fixture_fnv1a32(data):
+    h = 0x811C9DC5
+    for b in data:
+        h = ((h ^ b) * 0x01000193) & 0xFFFFFFFF
+    return h
+
+def _fixture_payload(tag, length):
+    return bytes(((tag * 41 + j * 13 + 7) & 0xFF) for j in range(length))
+
+def _default_memdump_regions():
+    lengths = [16, 8, 64, 0, 32, 48]
+    names = ["dram_data", "dram_wifi", "dram_bss", "dram_noinit", "cpu0_stack", "dram2"]
+    regions = []
+    addr = MEMDUMP_BASE
+    for name, length in zip(names, lengths):
+        regions.append((name, addr, length))
+        addr += length
+    return regions
+
+def _build_memdump(regions, uptime_ms=MEMDUMP_UPTIME_MS, bad_fnv_index=None):
+    out = [struct.pack("<4sHHIII", b"MDMP", 1, len(regions), uptime_ms, 0, 0)]
+    out.extend(struct.pack("<II12s", addr, length, name.encode("ascii"))
+               for name, addr, length in regions)
+    metas = []
+    for i, (name, addr, length) in enumerate(regions):
+        payload = _fixture_payload(i + 1, length)
+        fnv = _fixture_fnv1a32(payload)
+        if i == bad_fnv_index:
+            fnv ^= 1
+        out.append(payload + struct.pack("<I", fnv))
+        metas.append({"name": name, "addr": addr, "len": length, "fnv_ok": True})
+    return b"".join(out), metas
+
+def _memdump_case(label, regions=None, bad_fnv_index=None, truncate=0, trailing=b"",
+                  done_bytes_delta=0, done_errors=0, done_bytes=None,
+                  start_ms=None, uptime_ms=MEMDUMP_UPTIME_MS,
+                  bss_heap=None, dram2_heap=None):
+    regions = list(regions) if regions is not None else _default_memdump_regions()
+    data, metas = _build_memdump(regions, uptime_ms, bad_fnv_index)
+    if truncate:
+        data = data[:-truncate]
+    data += trailing
+    by_name = {m["name"]: m for m in metas}
+    if bss_heap is None:
+        bss_heap = (by_name["dram_bss"]["addr"] + 8, 32, 12)
+    if dram2_heap is None:
+        d2 = by_name["dram2"]
+        dram2_heap = (d2["addr"], d2["len"], 20)
+    if start_ms is None:
+        start_ms = uptime_ms
+    if done_bytes is None:
+        done_bytes = len(data) + done_bytes_delta
+    start = ("[MEMDUMP] start regions=6 ms=%d dram2=0x%08x,%d,%d dram_bss=0x%08x,%d,%d"
+             % (start_ms, dram2_heap[0], dram2_heap[1], dram2_heap[2],
+                bss_heap[0], bss_heap[1], bss_heap[2]))
+    done = "[MEMDUMP] done bytes=%d errors=%d" % (done_bytes, done_errors)
+    return {"label": label, "data": data, "metas": metas, "start": start,
+            "done": done, "uptime_ms": uptime_ms,
+            "heaps": {"dram2": {"addr": dram2_heap[0], "len": dram2_heap[1], "free": dram2_heap[2]},
+                      "dram_bss": {"addr": bss_heap[0], "len": bss_heap[1], "free": bss_heap[2]}}}
+
+def _set_memdump_case(case):
+    memdump_state["data"] = case["data"]
+    memdump_state["start"] = case["start"]
+    memdump_state["done"] = case["done"]
 
 
 class StubHandler(BaseHTTPRequestHandler):
@@ -111,7 +184,7 @@ class StubHandler(BaseHTTPRequestHandler):
                 "batt_mv": 4021, "batt_pct": 78, "uptime_s": 3600,
                 "flash_used_kib": 1234, "flash_total_kib": 4096,
                 "sd_fail": "", "mp3_state": 0, "mp3_pos_s": 0, "mp3_total_s": 0,
-                "log_head_seq": LOG_HEAD, "log_oldest_seq": LOG_OLDEST,
+                "log_head_seq": _current_log_head(), "log_oldest_seq": LOG_OLDEST,
                 "log_flushed_seq": 900, "sd_log_ok": True, "ring_on": True,
             }))
         if path == "/api/debug/log":
@@ -121,26 +194,31 @@ class StubHandler(BaseHTTPRequestHandler):
             start = LOG_OLDEST if gap else since
             rows = [r for r in LOG_LINES if r[0] >= start][:maximum]
             nxt = rows[-1][0] + 1 if rows else start
-            body = "#next=%d gap=%d head=%d\n" % (nxt, gap, LOG_HEAD)
+            body = "#next=%d gap=%d head=%d\n" % (nxt, gap, _current_log_head())
             body += "".join("%d %d %s\n" % r for r in rows)
             return self._send(200, body, "text/plain")
         if path == "/api/fs/list":
-            return self._send(200, json.dumps({
-                "ok": True, "exfat": 0,
-                "items": [
-                    {"name": "DEBUG.LOG", "dir": 0, "size": len(DEBUG_LOG_BYTES)},
-                    {"name": "WIFI.CFG", "dir": 0, "size": 42},
-                    {"name": "MUSIC", "dir": 1, "size": 0},
-                ],
-            }))
+            items = [
+                {"name": "DEBUG.LOG", "dir": 0, "size": len(DEBUG_LOG_BYTES)},
+                {"name": "WIFI.CFG", "dir": 0, "size": 42},
+                {"name": "MUSIC", "dir": 1, "size": 0},
+            ]
+            if memdump_state["data"] is not None:
+                items.append({"name": "MEMDUMP.BIN", "dir": 0, "size": len(memdump_state["data"])})
+            return self._send(200, json.dumps({"ok": True, "exfat": 0, "items": items}))
         if path == "/api/fs/read":
-            received["fs_read"] += 1
-            if q.get("path") != "DEBUG.LOG":
-                # mirrors the device: fs errors are HTTP 200 + JSON body
+            req_path = q.get("path")
+            if req_path == "MEMDUMP.BIN" and memdump_state["data"] is not None:
+                received["memdump_reads"] += 1
+                blob = memdump_state["data"]
+            elif req_path == "DEBUG.LOG":
+                received["fs_read"] += 1
+                blob = DEBUG_LOG_BYTES
+            else:
                 return self._send(200, '{"ok":false,"error":"notfound"}')
             off = int(q.get("off", "0"))
             length = min(int(q.get("len", "8192")), 8192)
-            chunk = DEBUG_LOG_BYTES[off:off + length]
+            chunk = blob[off:off + length]
             return self._send(200, chunk, "application/octet-stream")
         if path == "/api/debug/shot":
             received["shot"] += 1
@@ -169,6 +247,11 @@ class StubHandler(BaseHTTPRequestHandler):
         if path == "/api/debug/cmd":
             form = self._form()
             received["cmd"].append(form)
+            if form.get("cmd") == "memdump" and memdump_state["data"] is not None:
+                seq = _current_log_head()
+                ts = LOG_LINES[-1][1] + 10 if LOG_LINES else 1000
+                LOG_LINES.append((seq, ts, memdump_state["start"]))
+                LOG_LINES.append((seq + 1, ts + 10, memdump_state["done"]))
             return self._send(200, json.dumps({"ok": True, "cmd": form.get("cmd")}))
         if path == "/api/debug/reboot":
             form = self._form()
@@ -182,11 +265,13 @@ class StubHandler(BaseHTTPRequestHandler):
 # --- MCP stdio client ------------------------------------------------------
 
 class McpClient:
-    def __init__(self, env):
+    def __init__(self, env, cache_dir):
         self.proc = subprocess.Popen(
-            [sys.executable, SERVER_PY],
+            [sys.executable, "-c",
+             "import sys, server; server.CACHE_DIR = sys.argv[1]; server.main()",
+             cache_dir],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, text=True, env=env, bufsize=1,
+            stderr=subprocess.DEVNULL, text=True, encoding="utf-8", env=env, bufsize=1,
             cwd=SCRIPT_DIR)
         self._id = 0
 
@@ -280,6 +365,7 @@ def main():
     thread = threading.Thread(target=stub.serve_forever, daemon=True)
     thread.start()
     client = None
+    cache_tmp = None
     try:
         env = dict(os.environ)
         # dead host first: exercises failover to the stub host
@@ -288,9 +374,10 @@ def main():
         env.pop("http_proxy", None)
         env.pop("https_proxy", None)
         env["http_proxy"] = "http://127.0.0.1:9"  # server must clear this itself
-        if os.path.isfile(CACHE_FILE):
-            os.remove(CACHE_FILE)
-        client = McpClient(env)
+        cache_tmp = tempfile.TemporaryDirectory(prefix="mirui-debug-selftest-")
+        cache_dir = cache_tmp.name
+        cache_file = os.path.join(cache_dir, "DEBUG.LOG")
+        client = McpClient(env, cache_dir)
 
         resp = client.request("initialize", {
             "protocolVersion": "2025-03-26", "capabilities": {},
@@ -311,9 +398,9 @@ def main():
 
         resp = client.request("tools/list")
         names = [t.get("name") for t in (resp.get("result") or {}).get("tools", [])]
-        check("tools/list has the 8 debug tools",
+        check("tools/list has the 9 debug tools",
               names == ["debug_status", "debug_logs", "debug_cmd",
-                        "debug_restart", "debug_logfile_search",
+                        "debug_restart", "debug_logfile_search", "debug_memdump",
                         "debug_tap", "debug_drag", "debug_screenshot"], names)
 
         is_err, text, _ = client.call("debug_status")
@@ -367,7 +454,7 @@ def main():
               "ERROR NEEDLE second hit" in text and "L61:" in text and
               "after first 0" in text, text[:400])
         check("debug_logfile_search downloaded via /api/fs/read chunks",
-              received["fs_read"] >= 1 and os.path.isfile(CACHE_FILE),
+              received["fs_read"] >= 1 and os.path.isfile(cache_file),
               received["fs_read"])
 
         reads_before = received["fs_read"]
@@ -462,8 +549,73 @@ def main():
         except Exception as e:
             check("debug_screenshot gen-flip restart succeeds", False, repr(e))
 
-        is_err, text, _ = client.call("no_such_tool")
-        check("unknown tool -> isError text (server alive)", is_err and "no_such_tool" in text, text[:200])
+        # --- memdump (synthetic fixture, isolated cache) --------------------
+        ok_case = _memdump_case("valid")
+        _set_memdump_case(ok_case)
+        is_err, text, _ = client.call("debug_memdump", {})
+        try:
+            dump = json.loads(text)
+        except Exception:
+            dump = {}
+        dump_path = dump.get("path") or ""
+        try:
+            with open(dump_path, "rb") as fh:
+                dumped = fh.read()
+        except OSError:
+            dumped = b""
+        check("debug_memdump valid fixture succeeds with exact regions/heaps/uptime/file",
+              not is_err and dump.get("regions") == ok_case["metas"] and
+              dump.get("heaps") == ok_case["heaps"] and
+              dump.get("uptime_ms") == ok_case["uptime_ms"] and
+              dump.get("size") == len(ok_case["data"]) and
+              dump.get("sha256") == hashlib.sha256(ok_case["data"]).hexdigest() and
+              dumped == ok_case["data"],
+              (text[:300], dump.get("heaps"), dump.get("uptime_ms")))
+        check("debug_memdump writes only inside isolated temp cache",
+              bool(dump_path) and
+              os.path.dirname(os.path.abspath(dump_path)) == os.path.abspath(cache_dir),
+              dump_path)
+
+        _base_regions = _default_memdump_regions()
+        _bss_addr = _base_regions[2][1]
+        _dram2_addr = _base_regions[5][1]
+        _old_regions = _base_regions[:5] + [("dram2", 0x3FF80000, 48)]
+        _overlap_regions = list(_base_regions)
+        _overlap_regions[1] = ("dram_wifi", _base_regions[1][1] - 4, _base_regions[1][2])
+        _missing_regions = _base_regions[:4] + _base_regions[5:]
+        _swapped_regions = list(_base_regions)
+        _swapped_regions[0] = ("dram_wifi", _base_regions[0][1], _base_regions[0][2])
+        _swapped_regions[1] = ("dram_data", _base_regions[1][1], _base_regions[1][2])
+
+        error_cases = [
+            _memdump_case("old address 0x3FF80000 with valid FNV", regions=_old_regions),
+            _memdump_case("overlap", regions=_overlap_regions),
+            _memdump_case("missing region", regions=_missing_regions),
+            _memdump_case("wrong heap interval", bss_heap=(_bss_addr + 48, 32, 12)),
+            _memdump_case("wrong dram2 heap triplet", dram2_heap=(_dram2_addr + 4, 48, 20)),
+            _memdump_case("swapped region names", regions=_swapped_regions),
+            _memdump_case("heap free exceeds len", dram2_heap=(_dram2_addr, 48, 49)),
+            _memdump_case("bad FNV", bad_fnv_index=2),
+            _memdump_case("truncation", truncate=3),
+            _memdump_case("trailing byte", trailing=b"\x00"),
+            _memdump_case("done errors>0", done_errors=1),
+            _memdump_case("done byte mismatch", done_bytes_delta=16),
+            _memdump_case("stale timestamp", start_ms=MEMDUMP_UPTIME_MS + 5000),
+        ]
+        for case in error_cases:
+            _set_memdump_case(case)
+            reads_before = received["memdump_reads"]
+            is_err, text, _ = client.call("debug_memdump", {})
+            check("debug_memdump rejects %s via isError (server alive)" % case["label"],
+                  is_err and client.proc.poll() is None, text[:300])
+            if case["label"] == "done errors>0":
+                check("debug_memdump done errors>0 does not download stale data",
+                      received["memdump_reads"] == reads_before,
+                      (received["memdump_reads"], reads_before))
+
+        unknown_name = "no_such_tool_é"
+        is_err, text, _ = client.call(unknown_name)
+        check("unknown tool -> isError text (server alive)", is_err and unknown_name in text, text[:200])
 
         resp = client.request("bogus/method")
         check("unknown method -> JSON-RPC error -32601 (server alive)",
@@ -477,8 +629,8 @@ def main():
             client.close()
         stub.shutdown()
         stub.server_close()
-        if os.path.isfile(CACHE_FILE):
-            os.remove(CACHE_FILE)
+        if cache_tmp is not None:
+            cache_tmp.cleanup()
 
     print("=" * 60)
     if FAILURES:
