@@ -147,12 +147,18 @@ async fn main(spawner: Spawner) -> ! {
         uptime_s: 0,
     };
     let handle = crate::ui::install(&mut app, initial);
+    // WiFi peripheral is parked here and consumed on first entry
+    // to the WiFi debug page (lazy radio bring-up, see
+    // `drivers::wifi` module docs).
+    let mut wifi_periph = Some(board_parts.wifi);
 
     let mut window_busy_us: u64 = 0;
     let boot_us = esp::board::board_uptime_ns() / 1000;
     let mut last_snap_us = boot_us;
     let mut last_cpu1_busy_us: u64 = flush.busy_us();
     let mut last_sd_us: u64 = 0;
+    let mut wifi_started = false;
+    let mut last_wifi_state: u32 = 0;
     let mut last_log_us = boot_us;
     let mut last_tick_us = boot_us;
     loop {
@@ -209,6 +215,27 @@ async fn main(spawner: Spawner) -> ! {
             }
         }
         crate::logic::mp3::tick(&mut browser, &handle);
+        // WiFi debug actions queued by the UI, then mirror the
+        // driver connection state into the model on change.
+        let wact = handle.take_wifi_action();
+        if wact == crate::logic::model::WIFI_ACT_START {
+            if !wifi_started {
+                wifi_started = true;
+                if let Some(w) = wifi_periph.take() {
+                    drivers::wifi::start(spawner, w);
+                }
+            }
+            drivers::wifi::set_ap(true);
+        } else if wact == crate::logic::model::WIFI_ACT_STOP && wifi_started {
+            drivers::wifi::set_ap(false);
+        }
+        if wifi_started {
+            let st = drivers::wifi::state();
+            if st != last_wifi_state {
+                last_wifi_state = st;
+                handle.set_wifi_state(st as u8);
+            }
+        }
         // 1 s snapshot publish.
         let now_us = esp::board::board_uptime_ns() / 1000;
         let elapsed_us = now_us.saturating_sub(last_snap_us);

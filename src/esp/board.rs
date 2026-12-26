@@ -50,7 +50,7 @@
 use esp_hal::{
     delay::Delay,
     i2c::master::{Config as I2cConfig, I2c},
-    peripherals::{Peripherals, ADC1, DMA_CH2, FLASH, GPIO38, GPIO47, GPIO48, GPIO8, I2S0},
+    peripherals::{Peripherals, ADC1, DMA_CH2, FLASH, GPIO38, GPIO47, GPIO48, GPIO8, I2S0, WIFI},
     ram,
     spi::{
         master::{Config as SpiConfig, Spi},
@@ -111,6 +111,10 @@ pub struct BoardPeripherals {
     pub i2s_ws: GPIO38<'static>,
     /// FLASH token for `power::flash_used_kib` (partition table read).
     pub flash: FLASH<'static>,
+    /// WiFi radio token for `drivers::wifi` (lazy init on first
+    /// entry to the WiFi debug page; the radio heap is not spent
+    /// at boot).
+    pub wifi: WIFI<'static>,
 }
 
 /// Monotonic uptime in nanoseconds for mirui's clock hook
@@ -226,9 +230,14 @@ pub fn init(peripherals: Peripherals) -> BoardPeripherals {
     tca9554::configure(&mut i2c);
 
     // (1) Internal heaps FIRST (plan §4.6a deviation from esp_slint's
-    // PSRAM-first order; see module docs).
+    // PSRAM-first order; see module docs). The main region is sized
+    // 64 KiB (128 KiB internal total) so the lazy WiFi bring-up fits:
+    // esp-radio needs ~50-60 KiB beyond the ~60 KiB UI baseline.
+    // (72/80 KiB were tried first: with the WiFi driver's BSS the
+    // main stack fell under esp-hal's 8 KiB assert / boot-guard
+    // write; HTTP+DHCP buffers live in PSRAM for the same reason.)
     esp_alloc::heap_allocator!(#[ram(reclaimed)] size: 64 * 1024);
-    esp_alloc::heap_allocator!(size: 36 * 1024);
+    esp_alloc::heap_allocator!(size: 64 * 1024);
 
     // (2) PSRAM heap (octal mode), mirroring esp_slint board/mod.rs:35-42.
     esp_alloc::psram_allocator!(
@@ -363,6 +372,7 @@ pub fn init(peripherals: Peripherals) -> BoardPeripherals {
         i2s_bclk: peripherals.GPIO48,
         i2s_ws: peripherals.GPIO38,
         flash: peripherals.FLASH,
+        wifi: peripherals.WIFI,
     }
 }
 

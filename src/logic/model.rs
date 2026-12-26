@@ -37,6 +37,7 @@ pub const PAGE_TEXT: u8 = 3;
 pub const PAGE_MP3: u8 = 4;
 pub const PAGE_AUDIO: u8 = 5;
 pub const PAGE_FX: u8 = 6;
+pub const PAGE_WIFI: u8 = 7;
 
 /// FX slider track span (surface px; narrower than the gain
 /// slider so rows stay inside the top-row chord).
@@ -106,6 +107,12 @@ pub const SD_ACT_MP3_TOGGLE: u32 = 6;
 pub const SD_ACT_MP3_STOP: u32 = 7;
 pub const SD_ACT_LEAVE: u32 = 8;
 pub const SD_ACT_AUDIO: u32 = 9;
+
+/// WiFi debug actions queued by the UI (`queue_wifi_action`) and
+/// consumed by the main loop (`take_wifi_action`).
+pub const WIFI_ACT_NONE: u32 = 0;
+pub const WIFI_ACT_START: u32 = 1;
+pub const WIFI_ACT_STOP: u32 = 2;
 
 /// SD list geometry: row pitch and viewport height (px).
 pub const SD_ROW_H: i32 = 44;
@@ -227,6 +234,12 @@ pub struct MonitorModel {
     pub chan_mode: u8,
     #[observe]
     pub muted: bool,
+    /// WiFi connection state (`drivers::wifi::WIFI_ST_*`), mirrored
+    /// from the driver by the main loop; inert while off-page.
+    #[observe]
+    pub wifi_state: u8,
+    #[observe]
+    pub wifi_action: u32,
     /// Last absolute finger y of the SD-list drag (surface px);
     /// set by `begin_sd_drag`, consumed by `sd_drag_to`. Also
     /// reused as the text-page swipe baseline (DragStart/DragEnd).
@@ -299,6 +312,8 @@ impl MonitorModel {
             sd_pressed: -1,
             sd_press_target: PAGE_SD,
             sd_press_ms_left: 0,
+            wifi_state: 0,
+            wifi_action: 0,
         }
     }
 }
@@ -374,6 +389,21 @@ impl MonitorModel {
     /// Open the AUDIO FX page.
     pub fn goto_fx(&mut self) {
         self.page = PAGE_FX;
+    }
+
+    /// Open the WiFi debug page (list row 6 tap).
+    pub fn goto_wifi(&mut self) {
+        self.page = PAGE_WIFI;
+    }
+
+    /// Queue one WiFi debug action (`WIFI_ACT_*`) for the main loop.
+    pub fn queue_wifi_action(&mut self, act: u32) {
+        self.wifi_action = act;
+    }
+
+    /// Mirror the driver connection state (main loop, on change).
+    pub fn set_wifi_state(&mut self, state: u8) {
+        self.wifi_state = state;
     }
 
     /// Set bass shelf from a slider x (-12..+12 dB, 0.5 steps).
@@ -755,6 +785,10 @@ impl MonitorHandle {
     pub fn gain_db_x10(&self) -> i32 { self.model.gain_db_x10() }
     pub fn queue_sd_action(&self, act: u32, idx: u32) { self.model.queue_sd_action(act, idx); }
     pub fn take_sd_action(&self) -> (u32, u32) { let a = self.model.sd_action(); let i = self.model.sd_action_idx(); if a != SD_ACT_NONE { self.model.queue_sd_action(SD_ACT_NONE, 0); } (a, i) }
+    pub fn queue_wifi_action(&self, act: u32) { self.model.queue_wifi_action(act); }
+    pub fn take_wifi_action(&self) -> u32 { let a = self.model.wifi_action(); if a != WIFI_ACT_NONE { self.model.queue_wifi_action(WIFI_ACT_NONE); } a }
+    pub fn set_wifi_state(&self, v: u8) { self.model.set_wifi_state(v); }
+    pub fn wifi_state(&self) -> u8 { self.model.wifi_state() }
     pub fn sd_scroll_by(&self, dy: i32) { self.model.sd_scroll_by(dy); }
     pub fn set_sd_scroll(&self, v: i32) { self.model.set_sd_scroll(v); }
     pub fn set_sd_count(&self, v: u32) { self.model.set_sd_count(v); }

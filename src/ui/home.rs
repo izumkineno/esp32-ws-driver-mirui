@@ -23,7 +23,7 @@ use crate::logic::model::{
 };
 use crate::logic::model::{
     gain_q15_of, AUDIO_TRACK_X0, AUDIO_TRACK_X1, FX_TRACK_X0, FX_TRACK_X1, GAIN_DB_X10_MAX,
-    GAIN_DB_X10_MIN, PAGE_AUDIO, PAGE_FX,
+    GAIN_DB_X10_MIN, PAGE_AUDIO, PAGE_FX, PAGE_WIFI, WIFI_ACT_START, WIFI_ACT_STOP,
 };
 use crate::logic::sd_browser::{
     dir_depth, entry_count, entry_kind, entry_name, text_name, text_window, ENTRY_KIND_DIR,
@@ -44,6 +44,7 @@ mod monitor;
 mod mp3;
 mod sd;
 mod text_reader;
+mod wifi;
 
 use audio::HomeAudio;
 use footer::HomeFooter;
@@ -54,6 +55,7 @@ use monitor::HomeMonitor;
 use mp3::HomeMp3;
 use sd::HomeSd;
 use text_reader::HomeText;
+use wifi::HomeWifi;
 
 pub(crate) use audio::home_audio_render;
 pub(crate) use footer::home_footer_render;
@@ -64,6 +66,7 @@ pub(crate) use monitor::home_monitor_render;
 pub(crate) use mp3::home_mp3_render;
 pub(crate) use sd::home_sd_render;
 pub(crate) use text_reader::home_text_render;
+pub(crate) use wifi::home_wifi_render;
 
 /// List row pitch (px) and viewport height re-typed for paint math.
 const LIST_ROW_H_PX: i32 = LIST_ROW_H as i32;
@@ -153,6 +156,9 @@ pub(crate) fn build_home(model: model!(MonitorModel)) {
                                     model.queue_sd_action(SD_ACT_MOUNT, 0);
                                 } else if row == 5 {
                                     model.goto_fx();
+                                } else if row == 6 {
+                                    model.goto_wifi();
+                                    model.queue_wifi_action(WIFI_ACT_START);
                                 } else if row == 7 {
                                     model.queue_sd_action(SD_ACT_AUDIO, 0);
                                 }
@@ -370,6 +376,14 @@ pub(crate) fn build_home(model: model!(MonitorModel)) {
                 } on DragMove {
                     if model.page() == PAGE_AUDIO {
                         model.set_gain_from_x(event.x.to_int());
+                    }
+                }
+                HomeWifi (visible: ${ model.page() == PAGE_WIFI }, left: 0, top: 0, width: 360, height: 336,
+                    wifi_state: ${ if model.page() == PAGE_WIFI { Fixed::from_int(i32::from(model.wifi_state())) } else { Fixed::ZERO } }
+                ) on Tap {
+                    if model.page() == PAGE_WIFI {
+                        model.queue_wifi_action(WIFI_ACT_STOP);
+                        model.goto_list();
                     }
                 }
             }

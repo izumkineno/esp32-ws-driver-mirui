@@ -10,7 +10,7 @@ const LIST_ITEMS: [(&[u8], &[u8], bool); 8] = [
     (b"POWER", b"--", false),
     (b"SYSTEM INFO", b"--", false),
     (b"AUDIO FX", b">", true),
-    (b"TOUCH", b"--", false),
+    (b"WIFI DEBUG", b">", true),
     (b"SOUND", b">", true),
 ];
 
