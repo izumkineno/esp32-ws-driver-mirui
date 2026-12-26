@@ -134,7 +134,44 @@ pub(crate) fn home_wifi_render(
     fill_rect!(cx - hw_div, 52, 2 * hw_div, 2, outline, 0);
 
     stamp_centered!(72, b"HOTSPOT MIRUI-WIFI", 2, text_c);
-    stamp_centered!(98, b"OPEN 192.168.4.1", 2, subtext);
+    // Own STA WiFi address (DHCP lease) as dotted text; the packed
+    // IPv4 rides in Fixed bits (from_bits/to_bits): a plain
+    // from_int<<8 would truncate octets (192.168.x.x -> 255.168.x.x).
+    let ip_packed = wifi.wifi_ip.to_bits() as u32;
+    let mut ip_text = [0u8; 15];
+    let mut ip_text_len = 0usize;
+    if ip_packed != 0 {
+        let octets = [
+            (ip_packed >> 24) as u8,
+            (ip_packed >> 16) as u8,
+            (ip_packed >> 8) as u8,
+            ip_packed as u8,
+        ];
+        for (i, &o) in octets.iter().enumerate() {
+            if i > 0 {
+                ip_text[ip_text_len] = b'.';
+                ip_text_len += 1;
+            }
+            if o >= 100 {
+                ip_text[ip_text_len] = b'0' + o / 100;
+                ip_text_len += 1;
+            }
+            if o >= 10 {
+                ip_text[ip_text_len] = b'0' + (o / 10) % 10;
+                ip_text_len += 1;
+            }
+            ip_text[ip_text_len] = b'0' + o % 10;
+            ip_text_len += 1;
+        }
+    }
+    if ip_packed != 0 {
+        let mut open_buf = [0u8; 20];
+        open_buf[..5].copy_from_slice(b"OPEN ");
+        open_buf[5..5 + ip_text_len].copy_from_slice(&ip_text[..ip_text_len]);
+        stamp_centered!(98, &open_buf[..5 + ip_text_len], 2, subtext);
+    } else {
+        stamp_centered!(98, b"OPEN 192.168.4.1", 2, subtext);
+    }
 
     let st = wifi.wifi_state.to_int();
     let (label, hint1, hint2): (&[u8], &[u8], &[u8]) = match st {
@@ -172,44 +209,12 @@ pub(crate) fn home_wifi_render(
         stamp_centered!(228, hint2, 2, subtext);
     }
 
-    // Own STA WiFi address (DHCP lease) + file-manager token; the
-    // packed IPv4 rides in Fixed bits (from_bits/to_bits): a plain
-    // from_int<<8 would truncate octets (192.168.x.x -> 255.168.x.x).
-    let ip_packed = wifi.wifi_ip.to_bits() as u32;
     if ip_packed != 0 {
-        let octets = [
-            (ip_packed >> 24) as u8,
-            (ip_packed >> 16) as u8,
-            (ip_packed >> 8) as u8,
-            ip_packed as u8,
-        ];
-        let mut buf = [0u8; 28];
-        let mut n = 0usize;
-        for &b in b"ADDR " {
-            buf[n] = b;
-            n += 1;
-        }
-        for (i, &o) in octets.iter().enumerate() {
-            if i > 0 {
-                buf[n] = b'.';
-                n += 1;
-            }
-            if o >= 100 {
-                buf[n] = b'0' + o / 100;
-                n += 1;
-            }
-            if o >= 10 {
-                buf[n] = b'0' + (o / 10) % 10;
-                n += 1;
-            }
-            buf[n] = b'0' + o % 10;
-            n += 1;
-        }
-        for &b in b":80" {
-            buf[n] = b;
-            n += 1;
-        }
-        stamp_centered!(248, &buf[..n], 2, text_c);
+        let mut buf = [0u8; 24];
+        buf[..5].copy_from_slice(b"ADDR ");
+        buf[5..5 + ip_text_len].copy_from_slice(&ip_text[..ip_text_len]);
+        buf[5 + ip_text_len..8 + ip_text_len].copy_from_slice(b":80");
+        stamp_centered!(248, &buf[..8 + ip_text_len], 2, text_c);
     }
     let token = wifi.wifi_token.to_int();
     if token > 0 {
