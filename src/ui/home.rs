@@ -379,7 +379,9 @@ pub(crate) fn build_home(model: model!(MonitorModel)) {
                     }
                 }
                 HomeWifi (visible: ${ model.page() == PAGE_WIFI }, left: 0, top: 0, width: 360, height: 336,
-                    wifi_state: ${ if model.page() == PAGE_WIFI { Fixed::from_int(i32::from(model.wifi_state())) } else { Fixed::ZERO } }
+                    wifi_state: ${ if model.page() == PAGE_WIFI { Fixed::from_int(i32::from(model.wifi_state())) } else { Fixed::ZERO } },
+                    wifi_ip: ${ if model.page() == PAGE_WIFI { Fixed::from_int(model.wifi_ip() as i32) } else { Fixed::ZERO } },
+                    wifi_token: ${ if model.page() == PAGE_WIFI { Fixed::from_int(model.wifi_token() as i32) } else { Fixed::ZERO } }
                 ) on Tap {
                     if model.page() == PAGE_WIFI {
                         model.queue_wifi_action(WIFI_ACT_STOP);

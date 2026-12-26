@@ -52,6 +52,7 @@ pub enum SdFail {
     Cmd9Timeout,
     CsdEmpty,
     BlockRead,
+    BlockWrite,
     /// Block access attempted before a successful probe.
     NotReady,
 }
@@ -198,6 +199,16 @@ impl SdProbe {
         buf.copy_from_slice(&blocks[0].contents);
         Ok(())
     }
+    /// Write one 512-byte sector by LBA on the probed session.
+    pub fn write_sector(&mut self, lba: u32, buf: &[u8; 512]) -> Result<(), SdFail> {
+        if !self.present {
+            return Err(SdFail::NotReady);
+        }
+        let card = self.card.as_ref().ok_or(SdFail::NotReady)?;
+        let blocks = [Block { contents: *buf }];
+        BlockDevice::write(card, &blocks, BlockIdx(lba)).map_err(|_| SdFail::BlockWrite)?;
+        Ok(())
+    }
 
     /// No card clock runs in SPI mode between transactions; the
     /// bus idles on its own. Kept for caller compatibility.
@@ -230,11 +241,20 @@ impl SdProbe {
         self.read_sector(vol_lba + fsinfo_sector, &mut fsinfo).ok()?;
         fat32_free_mib(&vol, &fsinfo)
     }
+    /// Free MiB from the filesystem headers on the live session.
+    pub fn free_mib(&mut self) -> Option<u32> {
+        self.read_free_mib()
+    }
 }
+
 
 impl crate::drivers::sd_fs::BlockDev for SdProbe {
     fn read_sector(&mut self, lba: u32, buf: &mut [u8; 512]) -> Result<(), crate::drivers::sd_fs::FsErr> {
         self.read_sector(lba, buf)
+            .map_err(|_| crate::drivers::sd_fs::FsErr::Io)
+    }
+    fn write_sector(&mut self, lba: u32, buf: &[u8; 512]) -> Result<(), crate::drivers::sd_fs::FsErr> {
+        self.write_sector(lba, buf)
             .map_err(|_| crate::drivers::sd_fs::FsErr::Io)
     }
 }

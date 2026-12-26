@@ -104,6 +104,8 @@ static SCAN_REQ: AtomicU32 = AtomicU32::new(0);
 static CONN_STATE: AtomicU32 = AtomicU32::new(WIFI_ST_OFF);
 static SCAN_STATE: AtomicU32 = AtomicU32::new(SCAN_IDLE);
 static SCAN_COUNT: AtomicU32 = AtomicU32::new(0);
+static ACCESS_TOKEN: AtomicU32 = AtomicU32::new(0);
+static NET_IP: AtomicU32 = AtomicU32::new(0);
 
 static mut MAILBOX_CRED: Credentials = Credentials {
     ssid: [0; 32],
@@ -123,6 +125,32 @@ pub fn set_ap(on: bool) {
 /// Current connection state (`WIFI_ST_*`).
 pub fn state() -> u32 {
     CONN_STATE.load(Ordering::Relaxed)
+}
+
+/// File-manager access token (6 digits, generated at start,
+/// shown on the device WiFi page; 0 = WiFi not started).
+pub fn access_token() -> u32 {
+    ACCESS_TOKEN.load(Ordering::Relaxed)
+}
+
+/// Station IPv4 packed as (a<<24)|(b<<16)|(c<<8)|d, 0 = no lease.
+pub fn sta_ipv4_packed() -> u32 {
+    NET_IP.load(Ordering::Relaxed)
+}
+
+/// AP IPv4 packed (192.168.4.1).
+pub fn ap_ipv4_packed() -> u32 {
+    (192 << 24) | (168 << 16) | (4 << 8) | 1
+}
+
+/// Address to show on the device page: the STA lease once the
+/// station is connected, 0 while it has none.
+pub fn primary_ipv4_packed() -> u32 {
+    // The broadcast address shown on the device page is the LAN
+    // address the router assigned once the station connects; no
+    // lease (not connected yet) means nothing to show — the AP
+    // address is already printed as static page text.
+    NET_IP.load(Ordering::Relaxed)
 }
 
 /// Ask the controller task to run a WiFi scan (results land in
@@ -265,6 +293,8 @@ pub fn start(spawner: Spawner, wifi: WIFI<'static>) {
 
     let rng = Rng::new();
     let seed = ((rng.random() as u64) << 32) | (rng.random() as u64);
+    ACCESS_TOKEN.store(100_000 + (seed % 900_000) as u32, Ordering::Relaxed);
+    println!("[WIFI] file-manager token {}", ACCESS_TOKEN.load(Ordering::Relaxed));
     let ap_net = embassy_net::Config::ipv4_static(StaticConfigV4 {
         address: Ipv4Cidr::new(AP_ADDRESS, 24),
         gateway: None,
@@ -283,7 +313,6 @@ pub fn start(spawner: Spawner, wifi: WIFI<'static>) {
         mk_static!(StackResources<4>, StackResources::<4>::new()),
         seed,
     );
-    let _ = sta_stack;
     set_state(WIFI_ST_AP_ON);
     macro_rules! spawn {
         ($t:expr) => {
@@ -295,11 +324,11 @@ pub fn start(spawner: Spawner, wifi: WIFI<'static>) {
             }
         };
     }
-    spawn!(wifi_controller(controller));
+    spawn!(wifi_controller(controller, sta_stack));
     spawn!(net_task(ap_runner));
     spawn!(net_task(sta_runner));
     spawn!(run_dhcp(ap_stack));
-    spawn!(http_server(ap_stack));
+    spawn!(http_server(ap_stack, sta_stack));
     println!("[WIFI] controller + network tasks spawned");
 }
 
@@ -334,7 +363,7 @@ fn note_connected_ssid(controller: &WifiController<'static>) {
 }
 
 #[embassy_executor::task]
-async fn wifi_controller(mut controller: WifiController<'static>) {
+async fn wifi_controller(mut controller: WifiController<'static>, sta_stack: Stack<'static>) {
     // `start` applied AP+STA already; mirror that here.
     let mut ap_enabled = true;
     let mut last_cred: Option<Credentials> = None;
@@ -346,6 +375,18 @@ async fn wifi_controller(mut controller: WifiController<'static>) {
     println!("[WIFI] controller task started (AP on)");
 
     loop {
+        // Publish the STA lease (device page shows it as the
+        // file-manager address alongside the AP address).
+        match sta_stack.config_v4() {
+            Some(cfg) => {
+                let o = cfg.address.address().octets();
+                NET_IP.store(
+                    ((o[0] as u32) << 24) | ((o[1] as u32) << 16) | ((o[2] as u32) << 8) | o[3] as u32,
+                    Ordering::Relaxed,
+                );
+            }
+            None => NET_IP.store(0, Ordering::Relaxed),
+        }
         match AP_CMD.swap(AP_CMD_NONE, Ordering::Relaxed) {
             AP_CMD_ON if !ap_enabled => {
                 ap_enabled = true;
@@ -597,23 +638,42 @@ impl HttpBody {
 }
 
 #[embassy_executor::task]
-async fn http_server(stack: Stack<'static>) {
-    let rx_buffer = alloc_psram_slice(4096);
-    let tx_buffer = alloc_psram_slice(2048);
-    let mut socket = TcpSocket::new(stack, rx_buffer, tx_buffer);
-    socket.set_timeout(Some(Duration::from_secs(10)));
-    println!("[WIFI] HTTP portal on port 80");
+async fn http_server(ap_stack: Stack<'static>, sta_stack: Stack<'static>) {
+    // One task serves both stacks (the executor task pool is
+    // full with separate portal tasks): accept on either socket.
+    // Sockets persist across connections; after each serve the
+    // closing socket is aborted (after close()+flush) so its
+    // TIME_WAIT cannot stall the next accept for seconds — the
+    // pattern the pre-existing portal used. FS responses carry
+    // Content-Length so the abort RST cannot strand a body the
+    // client has yet to frame-read.
+    let mut ap_socket = TcpSocket::new(ap_stack, alloc_psram_slice(4096), alloc_psram_slice(2048));
+    let mut sta_socket = TcpSocket::new(sta_stack, alloc_psram_slice(4096), alloc_psram_slice(2048));
+    ap_socket.set_timeout(Some(Duration::from_secs(30)));
+    sta_socket.set_timeout(Some(Duration::from_secs(30)));
+    println!("[WIFI] HTTP portal on port 80 (AP+STA)");
     let request = alloc_psram_slice(4096);
+    let endpoint = IpListenEndpoint { addr: None, port: 80 };
 
     loop {
-        if socket
-            .accept(IpListenEndpoint { addr: None, port: 80 })
-            .await
-            .is_err()
+        let sta_won = match select(
+            ap_socket.accept(endpoint),
+            sta_socket.accept(endpoint),
+        )
+        .await
         {
-            socket.abort();
-            continue;
-        }
+            Either::First(Ok(())) => false,
+            Either::First(Err(_)) => {
+                ap_socket.abort();
+                continue;
+            }
+            Either::Second(Ok(())) => true,
+            Either::Second(Err(_)) => {
+                sta_socket.abort();
+                continue;
+            }
+        };
+        let socket = if sta_won { &mut sta_socket } else { &mut ap_socket };
         let mut length = 0usize;
         loop {
             if length == request.len() {
@@ -630,37 +690,328 @@ async fn http_server(stack: Stack<'static>) {
             }
         }
         println!("[WIFI] HTTP request, {} bytes", length);
-        let (header, body): (&[u8], HttpBody) = if request.starts_with(b"GET /api/wifi/scan ") {
+        let mut release_fs = false;
+        let mut is_fs = false;
+        let (mut header, body): (String, HttpBody) = if request.starts_with(b"GET /api/wifi/scan ") {
             println!("[WIFI] HTTP scan requested");
             request_scan();
             (
-                b"HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
+                String::from(
+                    "HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
+                ),
                 HttpBody::Static(br#"{"ok":true}"#),
             )
         } else if request.starts_with(b"GET /api/wifi/results ") {
             (
-                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
+                String::from(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
+                ),
                 HttpBody::Dynamic(wifi_results_json()),
             )
         } else if request.starts_with(b"GET /api/status ") {
             (
-                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
+                String::from(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
+                ),
                 HttpBody::Dynamic(status_json()),
             )
+        } else if request.starts_with(b"GET /api/fs/") || request.starts_with(b"POST /api/fs/") {
+            let (h, b, rel) = handle_fs_request(&request[..length]).await;
+            release_fs = rel;
+            is_fs = true;
+            (h, b)
         } else {
             let stored = process_request(&request[..length]);
             (
-                b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n",
-                HttpBody::Static(if stored { CONFIG_SAVED_HTML } else { PORTAL_HTML }),
+                String::from(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n",
+                ),
+                HttpBody::Static(if stored {
+                    CONFIG_SAVED_HTML
+                } else if request.starts_with(b"GET /files") {
+                    FILES_HTML
+                } else {
+                    PORTAL_HTML
+                }),
             )
         };
-        let _ = socket.write_all(header).await;
+        // FS responses carry an explicit length so clients never
+        // wait on connection close (the abort after close() can
+        // RST away an unlength-prefixed body still inbound).
+        if is_fs && find_bytes(header.as_bytes(), b"Content-Length").is_none() {
+            let blen = body.as_bytes().len();
+            let mut h = String::with_capacity(header.len() + 24);
+            h.push_str(&header[..header.len() - 2]);
+            h.push_str(&alloc::format!("Content-Length: {}\r\n\r\n", blen));
+            header = h;
+        }
+        let _ = socket.write_all(header.as_bytes()).await;
         let _ = socket.write_all(body.as_bytes()).await;
         let _ = socket.flush().await;
+        if release_fs {
+            println!("[WIFI] fs response sent");
+        }
+        if release_fs {
+            crate::logic::sd_ops::release_result();
+        }
         socket.close();
         Timer::after_millis(20).await;
         socket.abort();
     }
+}
+
+fn fs_error_name(code: u32) -> &'static str {
+    match code {
+        0 => "ok",
+        1 => "io",
+        2 => "notfs",
+        3 => "unsupported",
+        4 => "notfound",
+        5 => "exists",
+        6 => "badpath",
+        7 => "badname",
+        8 => "isdir",
+        9 => "notdir",
+        10 => "nospace",
+        11 => "badchain",
+        12 => "nomount",
+        13 => "notempty",
+        240 => "busy",
+        241 => "timeout",
+        _ => "error",
+    }
+}
+
+fn fs_err_body_name(name: &str) -> HttpBody {
+    let mut s = String::from("{\"ok\":false,\"error\":\"");
+    s.push_str(name);
+    s.push_str("\"}");
+    HttpBody::Dynamic(s)
+}
+
+fn fs_json_header(status: &str) -> String {
+    let mut h = String::from("HTTP/1.1 ");
+    h.push_str(status);
+    h.push_str("\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n");
+    h
+}
+
+fn find_bytes_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .position(|w| w.eq_ignore_ascii_case(needle))
+}
+
+fn token_ok(request: &[u8]) -> bool {
+    let tok = ACCESS_TOKEN.load(Ordering::Relaxed);
+    if tok == 0 {
+        return false;
+    }
+    let Some(p) = find_bytes_ci(request, b"x-token:") else {
+        return false;
+    };
+    let mut v: u32 = 0;
+    let mut seen = false;
+    for &b in &request[p + 8..] {
+        if b.is_ascii_digit() {
+            v = v.saturating_mul(10).saturating_add((b - b'0') as u32);
+            seen = true;
+        } else if (b == b' ' || b == b'\t') && !seen {
+            continue;
+        } else {
+            break;
+        }
+    }
+    seen && v == tok
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_into(src: &[u8], out: &mut [u8]) -> usize {
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < src.len() && n < out.len() {
+        match src[i] {
+            b'%' if i + 2 < src.len() => match (hex_val(src[i + 1]), hex_val(src[i + 2])) {
+                (Some(h), Some(l)) => {
+                    out[n] = (h << 4) | l;
+                    n += 1;
+                    i += 3;
+                }
+                _ => {
+                    out[n] = src[i];
+                    n += 1;
+                    i += 1;
+                }
+            },
+            b'+' => {
+                out[n] = b' ';
+                n += 1;
+                i += 1;
+            }
+            b => {
+                out[n] = b;
+                n += 1;
+                i += 1;
+            }
+        }
+    }
+    n
+}
+
+fn query_value(request: &[u8], key: &[u8], out: &mut [u8]) -> Option<usize> {
+    let line_end = find_bytes(request, b"\r\n").unwrap_or(request.len());
+    let line = &request[..line_end];
+    let mut needle = [0u8; 24];
+    if key.len() + 1 > needle.len() {
+        return None;
+    }
+    needle[..key.len()].copy_from_slice(key);
+    needle[key.len()] = b'=';
+    let start = find_bytes(line, &needle[..key.len() + 1])? + key.len() + 1;
+    let rest = &line[start..];
+    let end = rest
+        .iter()
+        .position(|&b| b == b'&' || b == b' ')
+        .unwrap_or(rest.len());
+    Some(percent_decode_into(&rest[..end], out))
+}
+
+fn query_number(request: &[u8], key: &[u8], default: u32) -> u32 {
+    let mut buf = [0u8; 16];
+    let Some(n) = query_value(request, key, &mut buf) else {
+        return default;
+    };
+    let mut v: u32 = 0;
+    let mut seen = false;
+    for &b in &buf[..n] {
+        if b.is_ascii_digit() {
+            v = v.saturating_mul(10).saturating_add((b - b'0') as u32);
+            seen = true;
+        } else {
+            break;
+        }
+    }
+    if seen { v } else { default }
+}
+
+fn fs_releasable(code: u32) -> bool {
+    code != crate::logic::sd_ops::RESP_BUSY && code != crate::logic::sd_ops::RESP_TIMEOUT
+}
+
+/// `/api/fs/*` handler (token-gated). Returns (header, body,
+/// release-result-slot-after-write).
+async fn handle_fs_request(request: &[u8]) -> (String, HttpBody, bool) {
+    use crate::logic::sd_ops as ops;
+    if !token_ok(request) {
+        return (
+            fs_json_header("401 Unauthorized"),
+            fs_err_body_name("unauthorized"),
+            false,
+        );
+    }
+    let ok_json = || -> HttpBody { HttpBody::Static(br#"{"ok":true}"#) };
+    let mut path = [0u8; 160];
+    let plen = query_value(request, b"path", &mut path).unwrap_or(0);
+    let qpath = &path[..plen];
+    if request.starts_with(b"GET /api/fs/list") {
+        let (code, len) = ops::execute(ops::OP_LIST, qpath, b"", 0, &[], 0).await;
+        if code == 0 {
+            return (
+                fs_json_header("200 OK"),
+                HttpBody::Static(ops::response_list(len)),
+                true,
+            );
+        }
+        return (
+            fs_json_header("200 OK"),
+            fs_err_body_name(fs_error_name(code)),
+            fs_releasable(code),
+        );
+    }
+    if request.starts_with(b"GET /api/fs/read") {
+        let off = query_number(request, b"off", 0);
+        let want = query_number(request, b"len", 8192).min(8192);
+        let (code, len) = ops::execute(ops::OP_READ, qpath, b"", off, &[], want).await;
+        if code == 0 {
+            let mut h = String::from(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: ",
+            );
+            let _ = core::fmt::Write::write_fmt(&mut h, format_args!("{}\r\nConnection: close\r\n\r\n", len));
+            return (h, HttpBody::Static(ops::response_bytes(len)), true);
+        }
+        return (
+            fs_json_header("200 OK"),
+            fs_err_body_name(fs_error_name(code)),
+            fs_releasable(code),
+        );
+    }
+    if request.starts_with(b"POST /api/fs/") {
+        let header_end = match find_bytes(request, b"\r\n\r\n") {
+            Some(v) => v,
+            None => {
+                return (
+                    fs_json_header("400 Bad Request"),
+                    fs_err_body_name("badpath"),
+                    false,
+                );
+            }
+        };
+        let body = &request[header_end + 4..];
+        let mut fpath = [0u8; 160];
+        let (code, _len) = if request.starts_with(b"POST /api/fs/write/begin") {
+            let n = form_value(body, b"path", &mut fpath).unwrap_or(0);
+            ops::execute(ops::OP_WRITE_BEGIN, &fpath[..n], b"", 0, &[], 0).await
+        } else if request.starts_with(b"POST /api/fs/write/chunk") {
+            ops::execute(ops::OP_WRITE_CHUNK, b"", b"", 0, body, 0).await
+        } else if request.starts_with(b"POST /api/fs/write/finish") {
+            ops::execute(ops::OP_WRITE_FINISH, b"", b"", 0, &[], 0).await
+        } else if request.starts_with(b"POST /api/fs/write/abort") {
+            ops::execute(ops::OP_ABORT, b"", b"", 0, &[], 0).await
+        } else if request.starts_with(b"POST /api/fs/delete") {
+            let n = form_value(body, b"path", &mut fpath).unwrap_or(0);
+            ops::execute(ops::OP_DELETE, &fpath[..n], b"", 0, &[], 0).await
+        } else if request.starts_with(b"POST /api/fs/rename") {
+            let mut to = [0u8; 64];
+            let from_n = form_value(body, b"from", &mut fpath).unwrap_or(0);
+            let to_n = form_value(body, b"to", &mut to).unwrap_or(0);
+            let from = fpath[..from_n].to_vec();
+            let to = to[..to_n].to_vec();
+            ops::execute(ops::OP_RENAME, &from, &to, 0, &[], 0).await
+        } else if request.starts_with(b"POST /api/fs/mkdir") {
+            let n = form_value(body, b"path", &mut fpath).unwrap_or(0);
+            ops::execute(ops::OP_MKDIR, &fpath[..n], b"", 0, &[], 0).await
+        } else {
+            return (
+                fs_json_header("404 Not Found"),
+                fs_err_body_name("notfound"),
+                false,
+            );
+        };
+        if code == 0 {
+            return (fs_json_header("200 OK"), ok_json(), true);
+        }
+        return (
+            fs_json_header("200 OK"),
+            fs_err_body_name(fs_error_name(code)),
+            fs_releasable(code),
+        );
+    }
+    (
+        fs_json_header("404 Not Found"),
+        fs_err_body_name("notfound"),
+        false,
+    )
 }
 
 fn request_complete(request: &[u8]) -> bool {
@@ -758,11 +1109,15 @@ fn header_value_number(headers: &[u8], key: &[u8]) -> usize {
         return 0;
     };
     let mut value = 0usize;
+    let mut seen_digit = false;
     for byte in headers[start + key.len()..].iter().copied() {
-        if byte.is_ascii_digit() {
-            value = value.saturating_mul(10).saturating_add((byte - b'0') as usize);
-        } else if value != 0 {
-            break;
+        match byte {
+            b' ' | b'\t' if !seen_digit => {}
+            b'0'..=b'9' => {
+                seen_digit = true;
+                value = value.saturating_mul(10).saturating_add((byte - b'0') as usize);
+            }
+            _ => break,
         }
     }
     value
@@ -851,7 +1206,7 @@ button:active{background:#4d7c9f}button.secondary{background:#4d7c9f}
 .scan-row{display:block;width:100%;margin:4px 0;padding:11px 12px;text-align:left;background:#eef4fa;color:#25415f}
 .scan-row:hover,.scan-row:active{background:#dbe8f5}
 </style>
-<h1>MIRUI WiFi 配置</h1><p class="muted">热点 MIRUI-WIFI · 设备地址 192.168.4.1</p>
+<h1>MIRUI WiFi 配置</h1><p class="muted">热点 MIRUI-WIFI · AP 192.168.4.1 · 连接目标 WiFi 后也可用路由器分配的局域网地址打开本页</p>
 <div class="card"><b>连接状态</b><p id="conn-status">正在查询…</p></div>
 <div class="card"><h2>附近 WiFi</h2><button type="button" class="secondary" onclick="scanWifi()">扫描 WiFi</button><span id="wifi-status" class="status">点击开始扫描</span><div id="wifi-list" class="scan-list"></div></div>
 <form class="card" method="post" action="/config"><h2>WiFi 配置</h2>
@@ -859,6 +1214,7 @@ button:active{background:#4d7c9f}button.secondary{background:#4d7c9f}
 <label>WiFi 密码（开放网络可留空）</label><input name="wifi_password" type="password" maxlength="64" autocomplete="off">
 <button type="submit">保存并连接</button></form>
 <div class="card"><b>使用说明</b><p>点击扫描列表中的网络可自动填入名称。提交后设备会尝试连接该网络，状态见上方。</p></div>
+<div class="card"><h2>SD 文件管理</h2><p>远程浏览、上传、编辑 SD 卡里的文件（需要设备 WiFi 页上的令牌）。</p><p><a href="/files">打开文件管理页</a></p></div>
 <script>
 const statusEl=document.getElementById('wifi-status');
 const listEl=document.getElementById('wifi-list');
@@ -904,6 +1260,41 @@ function renderResults(data){
   });
 }
 pollConn();setInterval(pollConn,2000);
+</script>
+</html>
+"##.as_bytes();
+
+const FILES_HTML: &[u8] = r##"<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MIRUI SD 文件管理</title>
+<style>body{font-family:system-ui,sans-serif;max-width:600px;margin:24px auto;padding:16px;background:#f4f7fb;color:#14253a}.card{background:white;border-radius:18px;padding:20px;margin:16px 0}button{background:#25415f;color:white;border:0;border-radius:10px;padding:8px 14px}button.secondary{background:#dbe8f5;color:#14253a}input{padding:8px;border-radius:8px;border:1px solid #b6c4d6}.status{color:#58708d}a{color:#25415f}</style>
+<h1>SD 文件管理</h1><p><a href="/">返回 WiFi 配置页</a></p>
+<div class="card"><h2>SD 文件管理</h2>
+<p>令牌 <input id="fmToken" size="8" inputmode="numeric" placeholder="看设备WiFi页"> <button type="button" class="secondary" onclick="fmList('')">刷新</button> <button type="button" class="secondary" onclick="fmMkdir()">新建文件夹</button></p>
+<p>当前目录 <b id="fmPath">/</b></p>
+<div id="fmList"></div>
+<p><input type="file" id="fmFile"> <button type="button" onclick="fmUpload()">上传到当前目录</button></p>
+<textarea id="fmText" rows="12" style="width:100%" hidden></textarea>
+<p id="fmTextBtns" hidden><button type="button" onclick="fmSaveText()">保存文本</button> <button type="button" class="secondary" onclick="fmCloseText()">关闭编辑</button></p>
+<p id="fmMsg" class="status"></p></div>
+<script>
+let fmCur='',fmEditPath='';
+const fmMsgEl=document.getElementById('fmMsg');
+function fmShow(m){fmMsgEl.textContent=m||'';}
+window.addEventListener('unhandledrejection',e=>{fmShow('错误: '+(e.reason&&e.reason.message?e.reason.message:e.reason));});
+async function fmApi(url,opts){opts=opts||{};opts.headers=Object.assign({'X-Token':document.getElementById('fmToken').value},opts.headers||{});const r=await fetch(url,opts);if(!r.ok)throw new Error('HTTP '+r.status);return r;}
+async function fmJson(url,opts){return (await fmApi(url,opts)).json();}
+function fmErr(d){if(!d.ok)throw new Error(d.error||'error');return d;}
+async function fmList(path){fmCur=path;document.getElementById('fmPath').textContent='/'+path;const d=fmErr(await fmJson('/api/fs/list?path='+encodeURIComponent(path)));const el=document.getElementById('fmList');el.replaceChildren();if(path){el.appendChild(fmRow('..',true,0,path.split('/').slice(0,-1).join('/')));}for(const it of d.items){el.appendChild(fmRow(it.name,!!it.dir,it.size,path?path+'/'+it.name:it.name));}}
+function fmRow(name,dir,size,path){const row=document.createElement('div');const sp=document.createElement('span');sp.textContent=(dir?'[目录] ':'')+name+' ('+size+') ';row.appendChild(sp);const mk=(label,fn)=>{const b=document.createElement('button');b.type='button';b.className='secondary';b.textContent=label;b.onclick=fn;row.appendChild(b);row.appendChild(document.createTextNode(' '));};if(dir){mk('打开',()=>fmList(path));}else{mk('下载',()=>fmDownload(path));mk('编辑',()=>fmEdit(path));}mk('重命名',async()=>{const n=prompt('新名称',name);if(!n)return;fmErr(await fmJson('/api/fs/rename',{method:'POST',body:new URLSearchParams({from:path,to:n})}));fmList(fmCur);});mk('删除',async()=>{if(!confirm('删除 '+name+' ?'))return;fmErr(await fmJson('/api/fs/delete',{method:'POST',body:new URLSearchParams({path:path})}));fmList(fmCur);});return row;}
+async function fmReadAll(path){let off=0;const parts=[];for(;;){const r=await fmApi('/api/fs/read?path='+encodeURIComponent(path)+'&off='+off+'&len=8192');const buf=await r.arrayBuffer();if(buf.byteLength===0)break;parts.push(buf);off+=buf.byteLength;if(buf.byteLength<8192)break;}return new Blob(parts);}
+async function fmDownload(path){const blob=await fmReadAll(path);const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=path.split('/').pop();a.click();}
+async function fmEdit(path){const blob=await fmReadAll(path);fmEditPath=path;const t=document.getElementById('fmText');t.value=await blob.text();t.hidden=false;document.getElementById('fmTextBtns').hidden=false;}
+async function fmWriteAll(path,data){fmErr(await fmJson('/api/fs/write/begin',{method:'POST',body:new URLSearchParams({path:path})}));try{const CH=3000;for(let i=0;i<data.size;i+=CH){fmErr(await fmJson('/api/fs/write/chunk',{method:'POST',body:data.slice(i,i+CH)}));}fmErr(await fmJson('/api/fs/write/finish',{method:'POST'}));}catch(e){await fmJson('/api/fs/write/abort',{method:'POST'}).catch(()=>{});throw e;}}
+async function fmUpload(){const f=document.getElementById('fmFile').files[0];if(!f)return;fmShow('上传中 '+f.name+' ...');try{await fmWriteAll(fmCur?fmCur+'/'+f.name:f.name,f);fmShow('上传完成');fmList(fmCur);}catch(e){fmShow('上传失败: '+e.message);}}
+async function fmSaveText(){try{await fmWriteAll(fmEditPath,new Blob([document.getElementById('fmText').value]));fmCloseText();fmShow('已保存');fmList(fmCur);}catch(e){fmShow('保存失败: '+e.message);}}
+function fmCloseText(){document.getElementById('fmText').hidden=true;document.getElementById('fmTextBtns').hidden=true;}
+async function fmMkdir(){const n=prompt('文件夹名称');if(!n)return;try{fmErr(await fmJson('/api/fs/mkdir',{method:'POST',body:new URLSearchParams({path:fmCur?fmCur+'/'+n:n})}));fmList(fmCur);}catch(e){fmShow('建目录失败: '+e.message);}}
 </script>
 </html>
 "##.as_bytes();

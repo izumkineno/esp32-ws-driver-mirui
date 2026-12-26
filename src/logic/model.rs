@@ -238,6 +238,12 @@ pub struct MonitorModel {
     /// from the driver by the main loop; inert while off-page.
     #[observe]
     pub wifi_state: u8,
+    /// Primary portal IPv4 packed (a<<24|b<<16|c<<8|d), 0 = none.
+    #[observe]
+    pub wifi_ip: u32,
+    /// File-manager access token (6 digits), 0 = WiFi not started.
+    #[observe]
+    pub wifi_token: u32,
     #[observe]
     pub wifi_action: u32,
     /// Last absolute finger y of the SD-list drag (surface px);
@@ -313,6 +319,8 @@ impl MonitorModel {
             sd_press_target: PAGE_SD,
             sd_press_ms_left: 0,
             wifi_state: 0,
+            wifi_ip: 0,
+            wifi_token: 0,
             wifi_action: 0,
         }
     }
@@ -404,6 +412,15 @@ impl MonitorModel {
     /// Mirror the driver connection state (main loop, on change).
     pub fn set_wifi_state(&mut self, state: u8) {
         self.wifi_state = state;
+    }
+
+    /// Mirror the portal address/token (main loop, on change).
+    pub fn set_wifi_ip(&mut self, ip: u32) {
+        self.wifi_ip = ip;
+    }
+
+    pub fn set_wifi_token(&mut self, token: u32) {
+        self.wifi_token = token;
     }
 
     /// Set bass shelf from a slider x (-12..+12 dB, 0.5 steps).
@@ -789,6 +806,8 @@ impl MonitorHandle {
     pub fn take_wifi_action(&self) -> u32 { let a = self.model.wifi_action(); if a != WIFI_ACT_NONE { self.model.queue_wifi_action(WIFI_ACT_NONE); } a }
     pub fn set_wifi_state(&self, v: u8) { self.model.set_wifi_state(v); }
     pub fn wifi_state(&self) -> u8 { self.model.wifi_state() }
+    pub fn set_wifi_ip(&self, v: u32) { self.model.set_wifi_ip(v); }
+    pub fn set_wifi_token(&self, v: u32) { self.model.set_wifi_token(v); }
     pub fn sd_scroll_by(&self, dy: i32) { self.model.sd_scroll_by(dy); }
     pub fn set_sd_scroll(&self, v: i32) { self.model.set_sd_scroll(v); }
     pub fn set_sd_count(&self, v: u32) { self.model.set_sd_count(v); }

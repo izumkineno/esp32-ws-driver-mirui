@@ -78,6 +78,7 @@ async fn main(spawner: Spawner) -> ! {
     let mut browser = crate::logic::sd_browser::SdBrowser::new(
         drivers::sd_card::SdProbe::new(board_parts.sd_spi),
     );
+    let mut sd_remote = crate::logic::sd_ops::SdRemote::new();
     // Dedicated audio output task (xiaozhi `audio_output`
     // equivalent): owns the I2S/DMA ring, fed by the decode
     // tick through the PSRAM frame queue.
@@ -159,6 +160,8 @@ async fn main(spawner: Spawner) -> ! {
     let mut last_sd_us: u64 = 0;
     let mut wifi_started = false;
     let mut last_wifi_state: u32 = 0;
+    let mut last_wifi_ip: u32 = 0;
+    let mut last_wifi_token: u32 = 0;
     let mut last_log_us = boot_us;
     let mut last_tick_us = boot_us;
     loop {
@@ -215,6 +218,11 @@ async fn main(spawner: Spawner) -> ! {
             }
         }
         crate::logic::mp3::tick(&mut browser, &handle);
+        // Remote (WiFi portal) SD ops queued by HTTP tasks.
+        if let Some(info) = sd_remote.service(&mut browser, &handle) {
+            sd_mib = Some(info.total_mib);
+            sd_free_mib = info.free_mib;
+        }
         // WiFi debug actions queued by the UI, then mirror the
         // driver connection state into the model on change.
         let wact = handle.take_wifi_action();
@@ -234,6 +242,16 @@ async fn main(spawner: Spawner) -> ! {
             if st != last_wifi_state {
                 last_wifi_state = st;
                 handle.set_wifi_state(st as u8);
+            }
+            let ip = drivers::wifi::primary_ipv4_packed();
+            if ip != last_wifi_ip {
+                last_wifi_ip = ip;
+                handle.set_wifi_ip(ip);
+            }
+            let tok = drivers::wifi::access_token();
+            if tok != last_wifi_token {
+                last_wifi_token = tok;
+                handle.set_wifi_token(tok);
             }
         }
         // 1 s snapshot publish.

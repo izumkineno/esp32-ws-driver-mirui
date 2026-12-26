@@ -8,3 +8,4 @@ pub mod model;
 pub mod monitor;
 pub mod mp3;
 pub mod sd_browser;
+pub mod sd_ops;

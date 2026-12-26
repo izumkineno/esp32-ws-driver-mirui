@@ -9,5 +9,6 @@ pub mod audio_out;
 pub mod display;
 pub mod sd_card;
 pub mod sd_fs;
+pub mod sd_write;
 pub mod wifi;
 pub mod touch;

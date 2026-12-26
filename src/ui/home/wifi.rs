@@ -12,6 +12,10 @@ use super::*;
 pub(super) struct HomeWifi {
     #[property]
     pub wifi_state: Fixed,
+    #[property]
+    pub wifi_ip: Fixed,
+    #[property]
+    pub wifi_token: Fixed,
 }
 
 #[view(component = HomeWifi, name = "HomeWifi", priority = 60)]
@@ -166,6 +170,61 @@ pub(crate) fn home_wifi_render(
     }
     if !hint2.is_empty() {
         stamp_centered!(228, hint2, 2, subtext);
+    }
+
+    // Portal address + file-manager token (shown while the radio
+    // is up so a second device can open the same page on the LAN).
+    let ip_packed = wifi.wifi_ip.to_int() as u32;
+    if ip_packed != 0 {
+        let octets = [
+            (ip_packed >> 24) as u8,
+            (ip_packed >> 16) as u8,
+            (ip_packed >> 8) as u8,
+            ip_packed as u8,
+        ];
+        let mut buf = [0u8; 28];
+        let mut n = 0usize;
+        for &b in b"ADDR " {
+            buf[n] = b;
+            n += 1;
+        }
+        for (i, &o) in octets.iter().enumerate() {
+            if i > 0 {
+                buf[n] = b'.';
+                n += 1;
+            }
+            if o >= 100 {
+                buf[n] = b'0' + o / 100;
+                n += 1;
+            }
+            if o >= 10 {
+                buf[n] = b'0' + (o / 10) % 10;
+                n += 1;
+            }
+            buf[n] = b'0' + o % 10;
+            n += 1;
+        }
+        for &b in b":80" {
+            buf[n] = b;
+            n += 1;
+        }
+        stamp_centered!(248, &buf[..n], 2, text_c);
+    }
+    let token = wifi.wifi_token.to_int();
+    if token > 0 {
+        let mut buf = [0u8; 16];
+        let mut n = 0usize;
+        for &b in b"TOKEN " {
+            buf[n] = b;
+            n += 1;
+        }
+        let mut div = 100_000i32;
+        while div > 0 {
+            buf[n] = b'0' + ((token / div) % 10) as u8;
+            n += 1;
+            div /= 10;
+        }
+        stamp_centered!(268, &buf[..n], 2, text_c);
     }
 
     let hw_div2 = chord_hw(cy, 286, 2);

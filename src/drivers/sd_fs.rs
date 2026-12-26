@@ -33,6 +33,11 @@ pub enum FsErr {
 
 pub trait BlockDev {
     fn read_sector(&mut self, lba: u32, buf: &mut [u8; 512]) -> Result<(), FsErr>;
+    /// Write one 512-byte sector (write layer; read-only devices
+    /// keep the default error).
+    fn write_sector(&mut self, _lba: u32, _buf: &[u8; 512]) -> Result<(), FsErr> {
+        Err(FsErr::Io)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

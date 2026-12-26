@@ -154,6 +154,9 @@ pub struct SdBrowser {
     probe: SdProbe,
     fs: Option<Fs>,
     mounted: bool,
+    /// Bumped on every (re)probe attempt; remote-op executor uses
+    /// it to drop write sessions tied to a previous card/mount.
+    mount_epoch: u32,
     last_info: Option<SdInfo>,
     entries: [Option<FileRef>; MAX_ENTRIES],
     dir_stack: [Option<DirCursor>; DIR_STACK_DEPTH],
@@ -172,6 +175,7 @@ impl SdBrowser {
             probe,
             fs: None,
             mounted: false,
+            mount_epoch: 0,
             last_info: None,
             entries: [None; MAX_ENTRIES],
             dir_stack: [None, None, None, None],
@@ -189,6 +193,7 @@ impl SdBrowser {
     /// directory into the static mirror. Mount failure keeps the
     /// capacity info but leaves the browser unmounted (0 entries).
     pub fn boot_probe(&mut self) -> Result<SdInfo, SdFail> {
+        self.mount_epoch = self.mount_epoch.wrapping_add(1);
         let info = match self.probe.probe() {
             Ok(info) => info,
             Err(e) => {
@@ -577,5 +582,45 @@ impl SdBrowser {
 
     pub fn file_ref(&self, idx: u32) -> Option<FileRef> {
         self.entries.get(idx as usize).copied().flatten()
+    }
+
+    /// Current mount generation (see `mount_epoch`).
+    pub fn mount_epoch(&self) -> u32 {
+        self.mount_epoch
+    }
+
+    /// Re-probe + remount + relist root after a remote write so
+    /// every cursor/mirror reflects the mutated volume. Live text
+    /// and pending MP3 state are dropped (their FileRefs may point
+    /// at recycled clusters now).
+    pub fn refresh_after_write(&mut self) -> Option<SdInfo> {
+        self.text_cur = None;
+        self.mp3_pending = None;
+        self.win_pos = 0;
+        self.loaded_pos = u64::MAX;
+        self.mount_epoch = self.mount_epoch.wrapping_add(1);
+        // Fast path: the card session is still valid (we just used
+        // it) — remount + relist without re-acquiring the card,
+        // which takes seconds at the 400 kHz probe clock and would
+        // outlast the HTTP client's patience.
+        if self.fs.is_some() {
+            let ok = {
+                let fs = self.fs.as_mut().expect("fs checked above");
+                fs.mount(&mut self.probe).is_ok()
+            };
+            if ok {
+                self.mounted = true;
+                self.depth = 0;
+                self.dir_stack = [None, None, None, None];
+                let root = self.fs.as_ref().expect("fs present").root_cursor();
+                self.cur_dir = Some(root);
+                self.list_current(None);
+                if let Some(info) = &mut self.last_info {
+                    info.free_mib = self.probe.free_mib();
+                }
+                return self.last_info;
+            }
+        }
+        self.boot_probe().ok()
     }
 }
