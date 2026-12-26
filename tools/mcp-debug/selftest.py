@@ -1,0 +1,345 @@
+#!/usr/bin/env python3
+"""Self-test for tools/mcp-debug/server.py against an in-memory stub device.
+
+Starts a stub HTTP server (contract endpoints + the real /api/fs/* shapes
+from src/drivers/wifi.rs) on 127.0.0.1:18099, spawns server.py as a
+subprocess, drives it over stdio JSON-RPC, asserts behaviour, then tears
+everything down. Exit code 0 iff all checks pass. Stdlib only.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import threading
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+SERVER_PY = os.path.join(SCRIPT_DIR, "server.py")
+CACHE_FILE = os.path.join(SCRIPT_DIR, ".cache", "DEBUG.LOG")
+PORT = 18099
+TOKEN = "123456"
+
+# --- stub device state -----------------------------------------------------
+
+LOG_OLDEST = 1000
+LOG_LINES = []
+for i in range(450):
+    seq = LOG_OLDEST + i
+    if i == 120:
+        text = "[WIFI] ERROR NEEDLE link down seq=%d" % seq
+    elif i == 300:
+        text = "[MP3] ERROR NEEDLE decoder stall seq=%d" % seq
+    elif i % 97 == 0:
+        text = "[MON] heap=62KiB seq=%d" % seq
+    else:
+        text = "[BOOT] routine line seq=%d" % seq
+    LOG_LINES.append((seq, 1000 + i * 10, text))
+LOG_HEAD = LOG_OLDEST + len(LOG_LINES)
+
+DEBUG_LOG_BYTES = ("\n".join(
+    ["2025-01-01 sd boot ok"] +
+    ["log line %03d routine" % i for i in range(1, 60)] +
+    ["ERROR NEEDLE first hit here"] +
+    ["after first %d" % i for i in range(5)] +
+    ["log line %03d routine" % i for i in range(60, 140)] +
+    ["ERROR NEEDLE second hit here"] +
+    ["tail line %d" % i for i in range(10)] +
+    [""]
+)).encode("utf-8")
+
+received = {"cmd": [], "reboot": 0, "fs_read": 0}
+
+
+class StubHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):  # keep test output clean
+        pass
+
+    def _send(self, code, body, ctype="application/json"):
+        if isinstance(body, str):
+            body = body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _token_ok(self):
+        return self.headers.get("X-Token") == TOKEN
+
+    def _form(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(n).decode("utf-8") if n else ""
+        return {k: v[0] for k, v in urllib.parse.parse_qs(raw).items()}
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        q = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query).items()}
+        path = parsed.path
+        if path.startswith("/api/") and not self._token_ok():
+            return self._send(401, '{"ok":false,"error":"unauthorized"}')
+        if path == "/api/debug/status":
+            return self._send(200, json.dumps({
+                "state": 3, "ssid": "HomeNet", "ip": "192.168.1.50", "page": 2,
+                "heap_kib": 62, "psram_kib": 7040, "psram_total_kib": 8192,
+                "cpu0": 41, "cpu1": 12, "sd_present": True,
+                "sd_free_mib": 15000, "sd_total_mib": 29141,
+                "batt_mv": 4021, "batt_pct": 78, "uptime_s": 3600,
+                "flash_used_kib": 1234, "flash_total_kib": 4096,
+                "sd_fail": "", "mp3_state": 0, "mp3_pos_s": 0, "mp3_total_s": 0,
+                "log_head_seq": LOG_HEAD, "log_oldest_seq": LOG_OLDEST,
+                "log_flushed_seq": 900, "sd_log_ok": True, "ring_on": True,
+            }))
+        if path == "/api/debug/log":
+            since = int(q.get("since", "0"))
+            maximum = int(q.get("max", "200"))
+            gap = 1 if since < LOG_OLDEST else 0
+            start = LOG_OLDEST if gap else since
+            rows = [r for r in LOG_LINES if r[0] >= start][:maximum]
+            nxt = rows[-1][0] + 1 if rows else start
+            body = "#next=%d gap=%d head=%d\n" % (nxt, gap, LOG_HEAD)
+            body += "".join("%d %d %s\n" % r for r in rows)
+            return self._send(200, body, "text/plain")
+        if path == "/api/fs/list":
+            return self._send(200, json.dumps({
+                "ok": True, "exfat": 0,
+                "items": [
+                    {"name": "DEBUG.LOG", "dir": 0, "size": len(DEBUG_LOG_BYTES)},
+                    {"name": "WIFI.CFG", "dir": 0, "size": 42},
+                    {"name": "MUSIC", "dir": 1, "size": 0},
+                ],
+            }))
+        if path == "/api/fs/read":
+            received["fs_read"] += 1
+            if q.get("path") != "DEBUG.LOG":
+                # mirrors the device: fs errors are HTTP 200 + JSON body
+                return self._send(200, '{"ok":false,"error":"notfound"}')
+            off = int(q.get("off", "0"))
+            length = min(int(q.get("len", "8192")), 8192)
+            chunk = DEBUG_LOG_BYTES[off:off + length]
+            return self._send(200, chunk, "application/octet-stream")
+        return self._send(404, '{"ok":false,"error":"notfound"}')
+
+    def do_POST(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        if path.startswith("/api/") and not self._token_ok():
+            return self._send(401, '{"ok":false,"error":"unauthorized"}')
+        if path == "/api/debug/cmd":
+            form = self._form()
+            received["cmd"].append(form)
+            return self._send(200, json.dumps({"ok": True, "cmd": form.get("cmd")}))
+        if path == "/api/debug/reboot":
+            form = self._form()
+            if form.get("confirm") != "1":
+                return self._send(400, '{"ok":false,"error":"confirm_required"}')
+            received["reboot"] += 1
+            return self._send(200, json.dumps({"ok": True, "rebooting": True}))
+        return self._send(404, '{"ok":false,"error":"notfound"}')
+
+
+# --- MCP stdio client ------------------------------------------------------
+
+class McpClient:
+    def __init__(self, env):
+        self.proc = subprocess.Popen(
+            [sys.executable, SERVER_PY],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, text=True, env=env, bufsize=1,
+            cwd=SCRIPT_DIR)
+        self._id = 0
+
+    def request(self, method, params=None):
+        self._id += 1
+        rid = self._id
+        frame = {"jsonrpc": "2.0", "id": rid, "method": method}
+        if params is not None:
+            frame["params"] = params
+        self.proc.stdin.write(json.dumps(frame) + "\n")
+        self.proc.stdin.flush()
+        line = self.proc.stdout.readline()
+        if not line:
+            raise RuntimeError("server closed stdout (exit=%s)" % self.proc.poll())
+        resp = json.loads(line)
+        assert resp.get("id") == rid, "id mismatch: req=%s resp=%s" % (rid, resp)
+        return resp
+
+    def notify(self, method):
+        self.proc.stdin.write(json.dumps(
+            {"jsonrpc": "2.0", "method": method, "params": {}}) + "\n")
+        self.proc.stdin.flush()
+
+    def call(self, name, arguments=None):
+        resp = self.request("tools/call", {"name": name, "arguments": arguments or {}})
+        result = resp.get("result") or {}
+        text = ""
+        for part in result.get("content", []):
+            text += part.get("text", "")
+        return bool(result.get("isError")), text, resp
+
+    def close(self):
+        try:
+            if self.proc.stdin:
+                self.proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            self.proc.wait(timeout=5)
+        except Exception:
+            self.proc.kill()
+            self.proc.wait(timeout=5)
+
+
+# --- assertions ------------------------------------------------------------
+
+FAILURES = []
+
+
+def check(label, cond, detail=""):
+    status = "PASS" if cond else "FAIL"
+    print("[%s] %s%s" % (status, label, (" -- " + str(detail)[:200]) if detail and not cond else ""))
+    if not cond:
+        FAILURES.append(label)
+
+
+def seqs_in(text):
+    out = []
+    for line in text.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
+            out.append(int(parts[0]))
+    return out
+
+
+def main():
+    stub = ThreadingHTTPServer(("127.0.0.1", PORT), StubHandler)
+    thread = threading.Thread(target=stub.serve_forever, daemon=True)
+    thread.start()
+    client = None
+    try:
+        env = dict(os.environ)
+        # dead host first: exercises failover to the stub host
+        env["MIRUI_DEBUG_HOSTS"] = "127.0.0.1:1,127.0.0.1:%d" % PORT
+        env["MIRUI_DEBUG_TOKEN"] = TOKEN
+        env.pop("http_proxy", None)
+        env.pop("https_proxy", None)
+        env["http_proxy"] = "http://127.0.0.1:9"  # server must clear this itself
+        if os.path.isfile(CACHE_FILE):
+            os.remove(CACHE_FILE)
+        client = McpClient(env)
+
+        resp = client.request("initialize", {
+            "protocolVersion": "2025-03-26", "capabilities": {},
+            "clientInfo": {"name": "selftest", "version": "0"}})
+        res = resp.get("result") or {}
+        check("initialize echoes requested protocolVersion",
+              res.get("protocolVersion") == "2025-03-26", res)
+        check("initialize serverInfo mirui-debug/0.1",
+              (res.get("serverInfo") or {}).get("name") == "mirui-debug" and
+              (res.get("serverInfo") or {}).get("version") == "0.1", res)
+        check("initialize capabilities.tools present",
+              isinstance((res.get("capabilities") or {}).get("tools"), dict), res)
+
+        client.notify("notifications/initialized")
+        # next response must be the ping reply: proves notification got none
+        resp = client.request("ping")
+        check("ping -> {} (notification was ignored)", resp.get("result") == {}, resp)
+
+        resp = client.request("tools/list")
+        names = [t.get("name") for t in (resp.get("result") or {}).get("tools", [])]
+        check("tools/list has the 5 debug tools",
+              names == ["debug_status", "debug_logs", "debug_cmd",
+                        "debug_restart", "debug_logfile_search"], names)
+
+        is_err, text, _ = client.call("debug_status")
+        check("debug_status ok via 2nd host (failover) + X-Token sent",
+              not is_err and "192.168.1.50" in text and "log_head_seq" in text and
+              "sd_log_ok" in text, text[:300])
+
+        is_err, text, _ = client.call("debug_logs", {"max_lines": 200})
+        s1 = seqs_in(text)
+        check("debug_logs page1: gap from since=0 reported explicitly",
+              not is_err and "gap=1" in text and "oldest" in text and
+              s1 and s1[0] == LOG_OLDEST, text[:300])
+        check("debug_logs page1: 200 lines from oldest", len(s1) == 200, len(s1))
+
+        is_err, text, _ = client.call("debug_logs", {"max_lines": 200})
+        s2 = seqs_in(text)
+        check("debug_logs page2: session continuation, no dup/gap",
+              not is_err and "gap=0" in text and s2 and
+              s1 and s2[0] == s1[-1] + 1, (s1[-1:] , s2[:1], text[:200]))
+
+        is_err, text, _ = client.call("debug_logs",
+                                      {"since": LOG_OLDEST, "contains": "NEEDLE", "max_lines": 10})
+        s3 = seqs_in(text)
+        check("debug_logs explicit since + contains filter finds NEEDLE seqs",
+              not is_err and s3 == [LOG_OLDEST + 120, LOG_OLDEST + 300], s3)
+
+        cmds_before = len(received["cmd"])
+        is_err, text, _ = client.call("debug_cmd", {"cmd": "shell", "arg": 1})
+        check("debug_cmd rejects non-whitelisted cmd without sending",
+              is_err and len(received["cmd"]) == cmds_before, text[:200])
+
+        is_err, text, _ = client.call("debug_cmd", {"cmd": "page", "arg": 2})
+        check("debug_cmd page arg=2 reaches device",
+              not is_err and received["cmd"][-1].get("cmd") == "page" and
+              received["cmd"][-1].get("arg") == "2", (text[:200], received["cmd"]))
+
+        is_err, text, _ = client.call("debug_restart", {})
+        check("debug_restart without confirm refused, no request sent",
+              is_err and received["reboot"] == 0, text[:200])
+        is_err, text, _ = client.call("debug_restart", {"confirm": False})
+        check("debug_restart confirm=false refused, no request sent",
+              is_err and received["reboot"] == 0, text[:200])
+        is_err, text, _ = client.call("debug_restart", {"confirm": True})
+        check("debug_restart confirm=true reaches device",
+              not is_err and received["reboot"] == 1, (text[:200], received["reboot"]))
+
+        is_err, text, _ = client.call("debug_logfile_search",
+                                      {"keyword": "NEEDLE", "context": 1, "max_hits": 20})
+        check("debug_logfile_search finds both hits with context",
+              not is_err and "ERROR NEEDLE first hit" in text and
+              "ERROR NEEDLE second hit" in text and "L61:" in text and
+              "after first 0" in text, text[:400])
+        check("debug_logfile_search downloaded via /api/fs/read chunks",
+              received["fs_read"] >= 1 and os.path.isfile(CACHE_FILE),
+              received["fs_read"])
+
+        reads_before = received["fs_read"]
+        is_err, text, _ = client.call("debug_logfile_search", {"keyword": "NEEDLE"})
+        check("debug_logfile_search reuses cache on size match",
+              not is_err and "reused" in text and received["fs_read"] == reads_before,
+              (text[:200], received["fs_read"], reads_before))
+
+        is_err, text, _ = client.call("no_such_tool")
+        check("unknown tool -> isError text (server alive)", is_err and "no_such_tool" in text, text[:200])
+
+        resp = client.request("bogus/method")
+        check("unknown method -> JSON-RPC error -32601 (server alive)",
+              (resp.get("error") or {}).get("code") == -32601, resp)
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        FAILURES.append("exception: %r" % e)
+    finally:
+        if client is not None:
+            client.close()
+        stub.shutdown()
+        stub.server_close()
+        if os.path.isfile(CACHE_FILE):
+            os.remove(CACHE_FILE)
+
+    print("=" * 60)
+    if FAILURES:
+        print("FAIL (%d): %s" % (len(FAILURES), "; ".join(FAILURES)))
+        return 1
+    print("PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

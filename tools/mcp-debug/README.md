@@ -1,0 +1,78 @@
+# mirui-debug MCP 服务器（PC 侧）
+
+`server.py`：纯 Python stdlib 的 stdio MCP 服务器（换行分隔 JSON-RPC 2.0），
+把 LLM 工具调用桥接到真机已有的 HTTP 接口上。轮询式，无长连接、无 SSE。
+
+设备端契约：`/api/debug/status`、`/api/debug/log?since=&max=`、
+`POST /api/debug/cmd`、`POST /api/debug/reboot`（Wave2）；
+文件接口为已上线的 `/api/fs/list|read`（`src/drivers/wifi.rs`）。
+
+## 工具
+
+| 工具 | 参数 | 说明 |
+|---|---|---|
+| `debug_status` | — | 设备快照 JSON：state/ssid/ip/page、heap/psram、cpu0/cpu1、SD、battery、mp3、log ring seq（容忍缺字段） |
+| `debug_logs` | `since?` `tag?` `contains?` `max_lines?=200` | 拉日志环。无 `since` 时续拉会话游标 `last_seq`；gap（since 已被覆盖/清除）时结果明示并从最老可用 seq 续拉。`tag`/`contains` 为客户端过滤，游标仍推进 |
+| `debug_cmd` | `cmd∈page\|mp3\|ap\|loglevel\|clearlog`，`arg?` | 白名单校验在 PC 侧先行，不合规不发请求；`POST /api/debug/cmd` 表单 |
+| `debug_restart` | `confirm:true`（必填），`force?` | `confirm!=true` 直接报错不发请求；`POST /api/debug/reboot`，409 busy_mp3 转为错误文本 |
+| `debug_logfile_search` | `keyword`，`context?=2`，`max_hits?=20` | 经文件接口分块（8KiB）下载 SD 根 `DEBUG.LOG` 到 `.cache/DEBUG.LOG`（上限 1MiB），按 list 的 size 判断缓存新鲜度，本地 grep 带上下文返回 |
+
+所有工具错误都以 `isError=true` 的文本返回，服务器进程不退出。
+
+## 配置
+
+读取顺序（逐字段）：
+
+1. 环境变量 `MIRUI_DEBUG_HOSTS`（逗号分隔，如 `192.168.4.1,192.168.1.50`）/ `MIRUI_DEBUG_TOKEN`
+2. `tools/mcp-debug/mcp.local.json`：`{"hosts": [...], "token": "..."}`（模板见 `mcp.example.json`，该文件已 gitignore）
+3. 默认：`hosts=["192.168.4.1"]`，`token=""`
+
+hosts 会按顺序尝试，记住上次成功的并优先；每请求超时 6 秒；带 `X-Token` 头
+（设备端 `token_ok` 在 `wifi.rs:987`，头名大小写不敏感，值须与设备页 6 位 token 一致）。
+启动时清除 `http_proxy/https_proxy/all_proxy` 并设 `no_proxy=*`（Windows 代理会劫持
+192.168.* 局域网地址），且 urllib 使用空 `ProxyHandler` 双保险。
+
+## 挂载到 omp（项目级）
+
+omp 会自动发现项目根的 `.omp/mcp.json`（已实测：项目内探针服务器被实际拉起连接）。
+本仓库已提交 `.omp/mcp.json`，其中只注册命令 `python tools/mcp-debug/server.py`，
+**不写任何明文 token**；token/hosts 通过下面任一方式进入服务器进程：
+
+- 在启动 omp 的环境里设 `MIRUI_DEBUG_HOSTS` / `MIRUI_DEBUG_TOKEN`（stdio 子进程继承父环境，`env:{}` 只做覆盖层）；或
+- 写本地 `tools/mcp-debug/mcp.local.json`（gitignore，不入库）。
+
+等价的临时挂载（不动任何配置文件）：
+
+```
+o2ctl mcp mount mirui-debug --cwd E:/Code/ESP32/esp32-ws-driver-mirui --env MIRUI_DEBUG_TOKEN=123456 -- python tools/mcp-debug/server.py
+```
+
+> 注意：
+> - `.omp/mcp.json` 的 `command` 是 `python`，`args` 以项目根为 cwd 解析相对路径；本机 `python3` 亦可，换机器时改 `command`。
+> - 类似地任何支持 stdio MCP 的客户端（Claude Code / Cursor 等）用同一命令 + cwd=项目根即可。
+
+## 与真机联调
+
+1. 设备进 WiFi 页拉起 AP（`MIRUI-WIFI`，或 STA 连上路由器拿 DHCP 地址），记下页面上的 IP 与 6 位 token；Wave2 的 `/api/debug/*` 端点就绪后才有 status/log/cmd/reboot。
+2. 设 `MIRUI_DEBUG_HOSTS=<设备IP>` 与 `MIRUI_DEBUG_TOKEN=<6位token>`（或写 `mcp.local.json`，可照抄 `mcp.example.json`）。
+3. 用上面任一方式挂载，或先手动冒烟：
+   `printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' | python tools/mcp-debug/server.py`
+4. 依次调 `debug_status`（连通+鉴权）、`debug_logs`（连拉两页看续拉无重无缺）、`debug_cmd page`（页面应切换）、`debug_restart`（先不带 confirm 应被 PC 侧拒绝，再带 confirm=true 确认真机重启回连）。
+5. `debug_logfile_search` 依赖 SD 根的 `DEBUG.LOG` 与已上线的 `/api/fs/*`，现在即可用（不需要等 Wave2）。
+
+文件接口实测格式（以 `wifi.rs handle_fs_request` + `sd_ops.rs run_op` 为准）：
+
+- `GET /api/fs/list?path=` → JSON `{"ok":true,"exfat":0|1,"items":[{"name","dir":0|1,"size"}]}`；注意错误也是 HTTP 200 + `{"ok":false,"error":"..."}`，401 为 `{"ok":false,"error":"unauthorized"}`。
+- `GET /api/fs/read?path=&off=&len=`（`len` 默认 8192、上限 8192）→ 成功为**原始二进制**（`application/octet-stream`，Content-Length 为实际返回字节，EOF 短读）；错误同样是 200 + JSON。客户端靠 Content-Type / `{"ok":false` 前缀区分。
+- 两个接口均需 `X-Token` 头。
+
+## 自测
+
+```
+python3 tools/mcp-debug/selftest.py
+```
+
+本地起内存假设备（stub 实现全部契约端点 + 文件接口，端口 18099），子进程拉起
+`server.py`，覆盖 initialize/ping/tools-list/status、logs 两页续拉与 gap、
+过滤、cmd 白名单与转发、restart 未 confirm 被拒、logfile_search 命中与缓存复用，
+断言后打印 PASS/FAIL 并自退（无后台进程残留）。

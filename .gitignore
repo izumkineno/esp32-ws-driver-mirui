@@ -1,2 +1,4 @@
 target
 .omc
+tools/mcp-debug/mcp.local.json
+tools/mcp-debug/.cache/
