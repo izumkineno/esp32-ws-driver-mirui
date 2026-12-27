@@ -43,6 +43,22 @@ ACMD41, CMD2/3/9) cached on success and retried every 5 s while
 absent — `none` means no card answered. Flash used is the booted
 firmware partition size from the ESP partition table.
 
+Storage routing (`logic::storage::Storage` + `partitions.csv`):
+all file access goes through one facade that prefers the SD card
+when mounted and transparently falls back to the internal `storage`
+data partition (`InternalFs`, 0x410000..0xC10000, 8 MiB append-only
+log) when no card is present. This covers remote file management,
+WiFi/BLE credentials, `DEBUG.CFG`/`DEBUG.LOG`, `THEME.CFG`,
+`DORO/DORO.BIN`, `MIC.WAV`, memory dumps, the on-device browser,
+text viewer, and MP3 playback. Flashing must include
+`--partition-table partitions.csv` (the cargo runner already passes
+it); after a card insert/removal, THEME/DORO reload from the newly
+preferred backend. The WiFi file manager page (`/files`) has a
+`存储位置` selector: `自动` follows the SD-first/fallback route, while
+`SD 卡` and `内部 Flash` explicitly target either backend (so flash
+contents stay browsable and editable even while an SD card is
+mounted).
+
 Clock/theme notes: WiFi starts automatically at boot so NTP can
 sync (UTC+8; servers are tried in order, refresh failures keep
 the last anchor). The PCF85063A RTC is the live clock source:
@@ -52,10 +68,11 @@ every NTP sync writes UTC back to the chip; if RTC polling
 fails, the clock falls back to monotonic extrapolation from the
 last anchor. The Doro animation
 pack and the theme
-file live on the SD card as `/DORO/DORO.BIN` and `/THEME.CFG`;
-missing or invalid assets fall back to a procedural placeholder
-and the built-in palette (`tools/doro/THEME.CFG.example` lists
-all keys and defaults). Both files can be uploaded and
+file live at `/DORO/DORO.BIN` and `/THEME.CFG` on the active storage
+backend (SD card when mounted, otherwise the internal fallback
+partition); missing or invalid assets fall back to a procedural
+placeholder and the built-in palette (`tools/doro/THEME.CFG.example`
+lists all keys and defaults). Both files can be uploaded and
 hot-reloaded from the host via the debug MCP tools
 (`debug_doro_upload`, `debug_theme_upload`, and `debug_cmd` with
 `doro_reload`/`theme_reload`); see `docs/doro-clock.md` for the
@@ -66,8 +83,8 @@ WS=GPIO2, DIN=GPIO39) is initialized lazily on the first capture request;
 each capture runs one request-scoped DMA transfer and stops RX when its
 samples are collected, with a 16 kHz mono s16 capture buffered in PSRAM
 (no I2S or allocation at boot). The list row `MIC TEST` opens the loop-test
-page (`src/ui/pages/mic/`): `REC` records 3 s to `/MIC.WAV` on the SD card
-through the SD mailbox, `PLAY` streams and resamples it to the PCM5101
+page (`src/ui/pages/mic/`): `REC` records 3 s to `/MIC.WAV` on the
+active storage backend through the storage mailbox, `PLAY` streams and resamples it to the PCM5101
 speaker path (`audio_out`), and `STOP`/leaving the page halts playback.
 From the host, the `debug_mic` MCP tool triggers a 250..5000 ms capture,
 downloads the raw PCM over the token-gated debug HTTP API, checks the
@@ -79,5 +96,5 @@ Build (PowerShell, from this directory):
 
 ```powershell
 cargo build --release
-espflash flash -p COM3 --flash-size 16mb --flash-mode dio --flash-freq 80mhz target/xtensa-esp32s3-none-elf/release/esp32-ws-driver-mirui
+espflash flash -p COM3 --flash-size 16mb --flash-mode dio --flash-freq 80mhz --partition-table partitions.csv target/xtensa-esp32s3-none-elf/release/esp32-ws-driver-mirui
 ```

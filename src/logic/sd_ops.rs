@@ -1,17 +1,13 @@
-//! Remote SD operations bridge between the WiFi HTTP tasks and
+//! Remote storage operations bridge between the WiFi HTTP tasks and
 //! the main loop.
 //!
-//! The SD card (probe + `Fs`) is owned by `SdBrowser` and only
-//! ever touched from the main loop, so HTTP tasks never touch the
-//! card directly: they claim the single request slot (CAS
-//! IDLE->FILLING), copy parameters in, publish PENDING, and poll
-//! for DONE. [`SdRemote::service`] runs one op per main-loop tick
-//! between frames; after a successful mutation the browser mirror
-//! is refreshed (`refresh_after_write`) so the on-device UI shows
-//! the new volume state. Uploads stream over multiple chunk ops
-//! (begin/chunk*/finish, one ≤4 KiB `POST` each — portal JS
-//! slices files accordingly); downloads use bounded `OP_READ`
-//! windows so no whole-file buffering exists anywhere.
+//! HTTP tasks never touch storage directly: they claim the single
+//! request slot (CAS IDLE->FILLING), copy parameters in, publish
+//! PENDING, and poll for DONE. [`SdRemote::service`] executes one op per
+//! main-loop tick through the unified [`Storage`] facade, which prefers
+//! the mounted SD card and falls back to internal flash when the card
+//! is absent. Uploads stream through bounded chunk ops; downloads use
+//! bounded `OP_READ` windows so no whole-file buffering exists.
 
 extern crate alloc;
 
@@ -21,10 +17,9 @@ use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use embassy_time::Timer;
 
-use crate::drivers::sd_card::SdInfo;
-use crate::drivers::sd_write::{Found, SdWriter, WErr};
+use crate::drivers::sd_write::WErr;
 use crate::logic::model::MonitorHandle;
-use crate::logic::sd_browser::SdBrowser;
+use crate::logic::storage::{Route, Storage};
 
 pub const OP_LIST: u32 = 1;
 pub const OP_READ: u32 = 2;
@@ -47,6 +42,11 @@ const ST_FILLING: u32 = 1;
 const ST_PENDING: u32 = 2;
 const ST_DONE: u32 = 3;
 
+/// Web file-manager backend selector (`src=` query parameter).
+pub const BACKEND_AUTO: u32 = 0;
+pub const BACKEND_SD: u32 = 1;
+pub const BACKEND_INTERNAL: u32 = 2;
+
 const CHUNK_MAX: usize = 4096;
 const READ_MAX: usize = 8192;
 const LIST_MAX: usize = 16384;
@@ -56,6 +56,9 @@ static REQ_STATE: AtomicU32 = AtomicU32::new(ST_IDLE);
 static REQ_OP: AtomicU32 = AtomicU32::new(0);
 static REQ_OFF: AtomicU32 = AtomicU32::new(0);
 static REQ_LEN: AtomicU32 = AtomicU32::new(0);
+/// Requested storage backend: 0 auto (SD preferred, internal fallback),
+/// 1 force SD, 2 force internal flash. Reset for every op.
+static REQ_BACKEND: AtomicU32 = AtomicU32::new(BACKEND_AUTO);
 static REQ_PATH_LEN: AtomicU32 = AtomicU32::new(0);
 static REQ_PATH2_LEN: AtomicU32 = AtomicU32::new(0);
 static RESP_CODE: AtomicU32 = AtomicU32::new(0);
@@ -106,10 +109,27 @@ fn buf_list() -> &'static mut [u8] {
     unsafe { core::slice::from_raw_parts_mut(p as *mut u8, LIST_MAX) }
 }
 
-/// Submit one op and wait for the main loop to run it. Returns
+/// Submit one op on the default route (SD preferred, internal fallback)
+/// and wait for the main loop to run it. Returns
 /// `(response_code, response_len)`; the response bytes stay valid
-/// in the buffers until [`release_result`].
+/// until [`release_result`].
 pub async fn execute(
+    op: u32,
+    path: &[u8],
+    path2: &[u8],
+    off: u32,
+    data: &[u8],
+    want: u32,
+) -> (u32, u32) {
+    execute_on(BACKEND_AUTO, op, path, path2, off, data, want).await
+}
+
+/// Like [`execute`], but with an explicit web file-manager backend:
+/// [`BACKEND_AUTO`], [`BACKEND_SD`], or [`BACKEND_INTERNAL`]. An
+/// explicit backend only applies to this single op; absent backends
+/// return `WErr::NotMount`.
+pub async fn execute_on(
+    backend: u32,
     op: u32,
     path: &[u8],
     path2: &[u8],
@@ -175,11 +195,25 @@ pub async fn execute(
     REQ_PATH_LEN.store(path.len() as u32, Ordering::Relaxed);
     REQ_PATH2_LEN.store(path2.len() as u32, Ordering::Relaxed);
     REQ_OFF.store(off, Ordering::Relaxed);
-    REQ_LEN.store(if op == OP_WRITE_CHUNK || op == OP_APPEND { data.len() as u32 } else { want }, Ordering::Relaxed);
+    REQ_LEN.store(
+        if op == OP_WRITE_CHUNK || op == OP_APPEND {
+            data.len() as u32
+        } else {
+            want
+        },
+        Ordering::Relaxed,
+    );
     if op == OP_WRITE_CHUNK || op == OP_APPEND {
         buf_in()[..data.len()].copy_from_slice(data);
     }
     REQ_SRC.store(0, Ordering::Relaxed);
+    REQ_BACKEND.store(
+        match backend {
+            BACKEND_SD | BACKEND_INTERNAL => backend,
+            _ => BACKEND_AUTO,
+        },
+        Ordering::Relaxed,
+    );
     REQ_OP.store(op, Ordering::Relaxed);
     REQ_STATE.store(ST_PENDING, Ordering::Relaxed);
     for _ in 0..4000 {
@@ -237,11 +271,12 @@ pub fn response_list(len: u32) -> &'static [u8] {
 }
 
 fn dos_now(uptime_s: u32) -> (u16, u16) {
-    // Base epoch 2025-01-01 00:00:00 (no RTC on this board; uptime
-    // ticks from boot, so timestamps stay plausible ordering-wise).
+    // Base epoch 2025-01-01 00:00:00 (fallback for FAT timestamps).
     let mut days = (uptime_s / 86_400) as i64;
     let sod = uptime_s % 86_400;
-    let time = ((sod % 60) / 2) as u16 | (((sod / 60) % 60) as u16) << 5 | ((sod / 3600) as u16) << 11;
+    let time = ((sod % 60) / 2) as u16
+        | (((sod / 60) % 60) as u16) << 5
+        | ((sod / 3600) as u16) << 11;
     let mut year: i64 = 2025;
     loop {
         let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
@@ -284,82 +319,45 @@ fn json_escape(out: &mut String, bytes: &[u8]) {
     }
 }
 
-/// Executor state owned by the main loop.
+/// Executor state owned by the main loop. All backend selection and
+/// fallback lives behind [`Storage`]; this type only owns the mailbox
+/// protocol and the cached main-loop pointers for `drive_cached`.
 pub struct SdRemote {
-    writer: SdWriter,
-    writer_open: bool,
-    writer_epoch: u32,
-    /// Mount epoch of the most recently executed op (for
-    /// `poll_result` card-swap detection by submit-side callers).
+    /// Route epoch of the most recently executed op (returned by
+    /// `poll_result` for card-swap/backend-switch detection).
     last_epoch: u32,
-    /// Browser/handle pointers refreshed by every `service` call;
-    /// used only by `drive_cached` (debug_log `flush_now` drives
-    /// the executor from the main-loop tick, where both are owned
-    /// by the main loop frame for the program's lifetime).
-    tick_browser: *mut SdBrowser,
+    /// Storage/handle pointers refreshed by every `service` call; used
+    /// only by `drive_cached` (`debug_log::flush_now` drives the
+    /// executor synchronously from the main-loop tick).
+    tick_storage: *mut Storage,
     tick_handle: *const MonitorHandle,
 }
 
 impl SdRemote {
     pub fn new() -> Self {
         Self {
-            writer: SdWriter::new(),
-            writer_open: false,
-            writer_epoch: 0,
             last_epoch: 0,
-            tick_browser: core::ptr::null_mut(),
+            tick_storage: core::ptr::null_mut(),
             tick_handle: core::ptr::null(),
         }
     }
 
-    /// Resolve an arbitrary file path (not limited to the browser's
-    /// reportable TXT/MP3 filter) through the mounted writer.
-    /// Main-loop only; leaves the mailbox slot untouched.
-    pub fn find_file(&mut self, browser: &mut SdBrowser, path: &[u8]) -> Option<Found> {
-        let epoch = browser.mount_epoch();
-        let (_, probe) = browser.fs_probe()?;
-        if !self.writer_open || self.writer_epoch != epoch {
-            if self.writer.open(probe).is_err() {
-                self.writer_open = false;
-                return None;
-            }
-            self.writer_open = true;
-            self.writer_epoch = epoch;
-        }
-        self.writer.resolve(probe, path).ok()
+    /// Monotonic generation of the active storage backend (updated on
+    /// every main-loop `service` tick even when the mailbox is idle).
+    pub fn storage_epoch(&self) -> u32 {
+        self.last_epoch
     }
 
-    /// Read bytes from a file resolved by [`Self::find_file`].
-    /// Main-loop only; returns the SD error discriminant on failure.
-    pub fn read_file_at(
-        &mut self,
-        browser: &mut SdBrowser,
-        f: &Found,
-        offset: u32,
-        out: &mut [u8],
-    ) -> Result<usize, u32> {
-        let epoch = browser.mount_epoch();
-        let (_, probe) = browser.fs_probe().ok_or(WErr::NotMount as u32)?;
-        if !self.writer_open || self.writer_epoch != epoch {
-            return Err(WErr::NotMount as u32);
-        }
-        self.writer
-            .read_range(probe, f, u64::from(offset), out)
-            .map_err(|e| e as u32)
-    }
-
-    /// Run at most one queued op. Returns fresh card info when a
-    /// mutation forced a browser refresh.
-    pub fn service(
-        &mut self,
-        browser: &mut SdBrowser,
-        handle: &MonitorHandle,
-    ) -> Option<SdInfo> {
+    /// Run at most one queued op. Returns true when a mutation completed
+    /// (the caller refreshes the browser view and cached card info).
+    pub fn service(&mut self, storage: &mut Storage, handle: &MonitorHandle) -> bool {
         ensure_buffers();
-        self.tick_browser = browser as *mut SdBrowser;
+        self.tick_storage = storage as *mut Storage;
         self.tick_handle = handle as *const MonitorHandle;
+        storage.tick();
+        self.last_epoch = storage.route_epoch();
         if REQ_STATE.load(Ordering::Relaxed) != ST_PENDING {
-            return None;
+            return false;
         }
         let op = REQ_OP.load(Ordering::Relaxed);
         let off = REQ_OFF.load(Ordering::Relaxed);
@@ -374,36 +372,44 @@ impl SdRemote {
             path[..path_len].copy_from_slice(&REQ_PATH[..path_len]);
             path2[..path2_len].copy_from_slice(&REQ_PATH2[..path2_len]);
         }
-        let epoch = browser.mount_epoch();
-        self.last_epoch = epoch;
-        if self.writer_open && epoch != self.writer_epoch {
-            // Card swapped/remounted under an open session: drop
-            // it; the placeholder entry dies with the old card.
-            self.writer_open = false;
-        }
-        let (code, resp_len, mutated) = self.run_op(browser, op, &path[..path_len], &path2[..path2_len], off, len, epoch, handle);
+        let (date, time) = dos_now(handle.model.uptime_s());
+        storage.set_sd_now(date, time);
+        let prefer = match REQ_BACKEND.load(Ordering::Relaxed) {
+            BACKEND_SD => Some(Route::Sd),
+            BACKEND_INTERNAL => Some(Route::Internal),
+            _ => None,
+        };
+        storage.set_prefer(prefer);
+        let (code, resp_len, mutated) =
+            self.run_op(storage, op, &path[..path_len], &path2[..path2_len], off, len);
         RESP_CODE.store(code, Ordering::Relaxed);
         RESP_LEN.store(resp_len, Ordering::Relaxed);
         let _ = REQ_STATE.compare_exchange(ST_PENDING, ST_DONE, Ordering::Relaxed, Ordering::Relaxed);
-        if mutated {
-            handle.set_mp3_state(0);
-            browser.refresh_after_write()
-        } else {
-            None
+        if mutated && prefer != Some(Route::Internal) {
+            let _ = storage.refresh_after_mutation();
         }
+        storage.set_prefer(None);
+        mutated
     }
 
-    /// Non-blocking submit for main-loop callers (debug_log):
-    /// claims the single mailbox slot only from IDLE (an unconsumed
-    /// DONE or an in-flight FM op rejects), copies `data` into the
-    /// in-buffer for chunk/append ops, and publishes PENDING. The
-    /// op executes on a later `service` tick; collect it with
-    /// `poll_result`.
+    /// Non-blocking submit for main-loop callers (debug_log/doro/theme/
+    /// memdump): claims the single mailbox slot only from IDLE,
+    /// copies `data` into the in-buffer for chunk/append ops, and
+    /// publishes PENDING. The op executes on a later `service` tick;
+    /// collect it with `poll_result`.
     pub fn submit(&mut self, op: u32, path: &[u8], data: &[u8], off: u32, want: u32) -> bool {
         self.submit_with(op, path, data.len(), off, want, |dst| dst.copy_from_slice(data))
     }
 
-    pub(super) fn submit_with(&mut self, op: u32, path: &[u8], data_len: usize, off: u32, want: u32, fill: impl FnOnce(&mut [u8])) -> bool {
+    pub(super) fn submit_with(
+        &mut self,
+        op: u32,
+        path: &[u8],
+        data_len: usize,
+        off: u32,
+        want: u32,
+        fill: impl FnOnce(&mut [u8]),
+    ) -> bool {
         if path.len() > PATH_MAX || data_len > CHUNK_MAX {
             return false;
         }
@@ -428,6 +434,7 @@ impl SdRemote {
             fill(&mut buf_in()[..data_len]);
         }
         REQ_SRC.store(1, Ordering::Relaxed);
+        REQ_BACKEND.store(BACKEND_AUTO, Ordering::Relaxed);
         REQ_OP.store(op, Ordering::Relaxed);
         REQ_STATE.store(ST_PENDING, Ordering::Relaxed);
         true
@@ -436,7 +443,7 @@ impl SdRemote {
     /// Collect a `submit` result once the executor finished it:
     /// `(code, len, epoch)` with code 0 = OK else a
     /// `WErr`/`RESP_*` discriminant, len = response/write bytes,
-    /// epoch = card mount generation the op ran against. Only
+    /// epoch = storage route generation the op ran against. Only
     /// consumes mailbox DONE owned by `submit` (REQ_SRC == 1);
     /// FM results are left for their `execute` waiter.
     pub fn poll_result(&mut self) -> Option<(i32, u32, u32)> {
@@ -452,142 +459,125 @@ impl SdRemote {
         Some((code as i32, len, self.last_epoch))
     }
 
-    /// Run one pending op using the browser/handle captured by
-    /// the most recent `service` call. For `debug_log::flush_now`,
-    /// which must drive the executor synchronously from the
-    /// main-loop tick (both pointees are main-loop owned; no
-    /// `await` happens between capture and use).
-    pub fn drive_cached(&mut self) -> Option<SdInfo> {
-        if self.tick_browser.is_null() || self.tick_handle.is_null() {
-            return None;
+    /// Run one pending op using the storage/handle captured by the most
+    /// recent `service` call. For `debug_log::flush_now`, which must
+    /// drive the executor synchronously from the main-loop tick.
+    pub fn drive_cached(&mut self) -> bool {
+        if self.tick_storage.is_null() || self.tick_handle.is_null() {
+            return false;
         }
-        // SAFETY: pointers refreshed at the top of every
-        // `service` call (main loop, same tick, before any
-        // debug_log/debug_ops service runs); the pointees outlive
-        // the program. flush_now calls this synchronously.
-        let browser = unsafe { &mut *self.tick_browser };
+        // SAFETY: pointers refreshed at the top of every `service` call
+        // (main loop, same tick, before debug_log/debug_ops service
+        // runs); the pointees outlive the program because `Storage` and
+        // the monitor handle live in the firmware's top-level frame.
+        let storage = unsafe { &mut *self.tick_storage };
         let handle = unsafe { &*self.tick_handle };
-        self.service(browser, handle)
+        self.service(storage, handle)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn run_op(
         &mut self,
-        browser: &mut SdBrowser,
+        storage: &mut Storage,
         op: u32,
         path: &[u8],
         path2: &[u8],
         off: u32,
         len: usize,
-        epoch: u32,
-        handle: &MonitorHandle,
     ) -> (u32, u32, bool) {
-        let Some((_fs, probe)) = browser.fs_probe() else {
-            self.writer_open = false;
-            return (WErr::NotMount as u32, 0, false);
-        };
-        if !self.writer_open {
-            match self.writer.open(probe) {
-                Ok(()) => {
-                    self.writer_open = true;
-                    self.writer_epoch = epoch;
-                }
-                Err(e) => return (e as u32, 0, false),
-            }
-        }
-        let (date, time) = dos_now(handle.model.uptime_s());
-        self.writer.set_now(date, time);
-        let w = &mut self.writer;
         // Single writer: an append must never interleave with an
         // open upload session; report busy so the caller retries
-        // after the session finishes (FM paths unaffected).
-        if op == OP_APPEND && w.session_active() {
+        // after the session finishes.
+        if op == OP_APPEND && storage.session_active() {
             return (RESP_BUSY, 0, false);
         }
         let mut mutated = false;
         let result: Result<u32, WErr> = match op {
-            OP_LIST => match w.resolve_dir(probe, path) {
-                Ok(dir) => {
-                    let mut json = alloc::format!("{{\"ok\":true,\"exfat\":{},\"items\":[", w.is_exfat() as u8);
-                    let mut first = true;
-                    let scan = w.scan_entries(probe, dir, &mut |f: &Found| {
-                        let name = &f.name[..f.name_len as usize];
-                        if name == b"." || name == b".." {
-                            return true;
-                        }
-                        if !first {
-                            json.push(',');
-                        }
-                        first = false;
-                        json.push_str("{\"name\":\"");
-                        json_escape(&mut json, name);
-                        let _ = write!(json, "\",\"dir\":{},\"size\":{}}}", f.is_dir as u8, f.size);
-                        true
-                    });
-                    match scan {
-                        Ok(()) => {
-                            json.push_str("]}");
-                            let bytes = json.as_bytes();
-                            let n = bytes.len().min(LIST_MAX);
-                            buf_list()[..n].copy_from_slice(&bytes[..n]);
-                            Ok(n as u32)
-                        }
-                        Err(e) => Err(e),
+            OP_LIST => {
+                let backend = match storage.effective_route() {
+                    Some(Route::Sd) => "sd",
+                    Some(Route::Internal) => "internal",
+                    None => "none",
+                };
+                let mut json = alloc::format!(
+                    "{{\"ok\":true,\"backend\":\"{}\",\"exfat\":{},\"items\":[",
+                    backend,
+                    storage.sd_is_exfat() as u8
+                );
+                let mut first = true;
+                let res = storage.list_dir(path, &mut |name, file| {
+                    if !first {
+                        json.push(',');
                     }
+                    first = false;
+                    json.push_str("{\"name\":\"");
+                    json_escape(&mut json, name);
+                    let _ = write!(
+                        json,
+                        "\",\"dir\":{},\"size\":{}}}",
+                        file.is_dir() as u8,
+                        file.size()
+                    );
+                    true
+                });
+                match res {
+                    Ok(()) => {
+                        json.push_str("]}");
+                        let bytes = json.as_bytes();
+                        let n = bytes.len().min(LIST_MAX);
+                        buf_list()[..n].copy_from_slice(&bytes[..n]);
+                        Ok(n as u32)
+                    }
+                    Err(e) => Err(e),
                 }
-                Err(e) => Err(e),
-            },
-            OP_READ => match w.resolve(probe, path) {
-                Ok(f) => {
+            }
+            OP_READ => match storage.resolve(path) {
+                Ok(file) if file.is_dir() => Err(WErr::IsDir),
+                Ok(file) => {
                     let want = len.min(READ_MAX);
-                    match w.read_range(probe, &f, off as u64, &mut buf_out()[..want]) {
-                        Ok(n) => Ok(n as u32),
-                        Err(e) => Err(e),
-                    }
+                    storage
+                        .read_file_at(&file, off, &mut buf_out()[..want])
+                        .map(|n| n as u32)
                 }
                 Err(e) => Err(e),
             },
-            OP_WRITE_BEGIN => w.begin_write(probe, path).map(|_| 0),
+            OP_WRITE_BEGIN => storage.begin_write(path).map(|_| 0),
             OP_APPEND => {
                 let n = len.min(CHUNK_MAX);
-                // mutated stays false: appends are frequent log
-                // writes; skipping the browser refresh (and its
-                // mp3-state reset) keeps them off the FM path.
-                w.append_write(probe, path, &buf_in()[..n])
+                storage.append_write(path, &buf_in()[..n])
             }
             OP_WRITE_CHUNK => {
                 let n = len.min(CHUNK_MAX);
-                w.write_chunk(probe, &buf_in()[..n]).map(|_| 0)
+                storage.write_chunk(&buf_in()[..n]).map(|_| 0)
             }
             OP_WRITE_FINISH => {
-                let r = w.finish_write(probe).map(|_| 0);
+                let r = storage.finish_write().map(|_| 0);
                 if r.is_ok() {
                     mutated = true;
                 }
                 r
             }
             OP_DELETE => {
-                let r = w.delete(probe, path).map(|_| 0);
+                let r = storage.delete(path).map(|_| 0);
                 if r.is_ok() {
                     mutated = true;
                 }
                 r
             }
             OP_RENAME => {
-                let r = w.rename(probe, path, path2).map(|_| 0);
+                let r = storage.rename(path, path2).map(|_| 0);
                 if r.is_ok() {
                     mutated = true;
                 }
                 r
             }
             OP_MKDIR => {
-                let r = w.mkdir(probe, path).map(|_| 0);
+                let r = storage.mkdir(path).map(|_| 0);
                 if r.is_ok() {
                     mutated = true;
                 }
                 r
             }
-            OP_ABORT => w.abort_write(probe).map(|_| 0),
+            OP_ABORT => storage.abort_write().map(|_| 0),
             _ => Err(WErr::BadPath),
         };
         match result {

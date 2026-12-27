@@ -1,6 +1,7 @@
 //! ICS-43434 microphone capture (`logic::mic`) plus the MIC TEST
 //! page state machine: 3 s record -> 16 kHz mono WAV save to
-//! `/MIC.WAV` on SD (via the `sd_ops` mailbox) -> playback through
+//! `/MIC.WAV` on the active storage backend (SD preferred, internal
+//! flash fallback; via the `sd_ops` mailbox) -> playback through
 //! the PCM5101 I2S output frame queue (`drivers::audio_out`), so
 //! the mic can be verified end-to-end on device.
 //!
@@ -12,14 +13,13 @@
 use core::cell::UnsafeCell;
 
 use crate::drivers::mic::{self as mic_drv, CaptureResult, SAMPLES_PER_MS};
-use crate::drivers::sd_write::Found;
+use crate::logic::storage::{Storage, StorageFile};
 use crate::logic::model::{
     gain_q15_of, mic_ui_pack, shelf_add_q15_of, MonitorHandle, MIC_ACT_NONE, MIC_ACT_PLAY,
     MIC_ACT_RECORD, MIC_ACT_STOP, MIC_ST_DONE, MIC_ST_ERROR, MIC_ST_IDLE, MIC_ST_PLAYING,
     MIC_ST_RECORDING, MIC_ST_SAVED, MIC_ST_SAVING, PAGE_MIC, PAGE_PERF,
 };
 use crate::logic::mp3::{dsp_push, DspState, DSP_IDLE};
-use crate::logic::sd_browser::SdBrowser;
 use crate::logic::sd_ops::{self, SdRemote};
 
 pub const DEFAULT_MS: u32 = 2_000;
@@ -76,7 +76,7 @@ struct SaveState {
 }
 
 struct PlayState {
-    file: Found,
+    file: StorageFile,
     pcm_remaining: u32,
     pcm_total: u32,
     pcm_off: u32,
@@ -236,7 +236,7 @@ pub fn start(ms: u32) -> bool {
 /// Main-loop service: consume capture results (always logged for
 /// `debug_mic`), handle queued MIC TEST actions, and advance the
 /// record -> save -> play state machine. Must run every loop tick.
-pub fn service(sd: &mut SdRemote, browser: &mut SdBrowser, handle: &MonitorHandle) {
+pub fn service(sd: &mut SdRemote, storage: &mut Storage, handle: &MonitorHandle) {
     let st = state();
 
     match mic_drv::take_result() {
@@ -263,8 +263,8 @@ pub fn service(sd: &mut SdRemote, browser: &mut SdBrowser, handle: &MonitorHandl
 
     let act = handle.take_mic_action();
     if act != MIC_ACT_NONE {
-        let mounted = browser.is_mounted();
-        handle_action(st, act, sd, browser, handle, mounted);
+        let mounted = storage.storage_ready();
+        handle_action(st, act, storage, handle, mounted);
     }
 
     match st.state {
@@ -284,7 +284,7 @@ pub fn service(sd: &mut SdRemote, browser: &mut SdBrowser, handle: &MonitorHandl
             if handle.page() != PAGE_MIC {
                 stop_playback(st, handle);
             } else {
-                play_step(st, sd, browser, handle);
+                play_step(st, storage, handle);
             }
         }
         _ => {}
@@ -307,8 +307,7 @@ fn set_pos(st: &mut State, handle: &MonitorHandle, pos_ms: u32) {
 fn handle_action(
     st: &mut State,
     act: u32,
-    sd: &mut SdRemote,
-    browser: &mut SdBrowser,
+    storage: &mut Storage,
     handle: &MonitorHandle,
     mounted: bool,
 ) {
@@ -323,7 +322,7 @@ fn handle_action(
     }
     match act {
         MIC_ACT_RECORD => start_record(st, handle, mounted),
-        MIC_ACT_PLAY => start_play(st, sd, browser, handle),
+        MIC_ACT_PLAY => start_play(st, storage, handle),
         _ => {}
     }
 }
@@ -498,26 +497,23 @@ fn save_step(st: &mut State, sd: &mut SdRemote, handle: &MonitorHandle) {
     }
 }
 
-fn open_mic_wav(
-    sd: &mut SdRemote,
-    browser: &mut SdBrowser,
-) -> Result<(Found, u32), &'static str> {
-    let file = sd.find_file(browser, WAV_PATH).ok_or("no file")?;
-    if file.is_dir {
+fn open_mic_wav(storage: &mut Storage) -> Result<(StorageFile, u32), &'static str> {
+    let file = storage.resolve(WAV_PATH).map_err(|_| "no file")?;
+    if file.is_dir() {
         return Err("dir");
     }
-    if file.size < WAV_HEADER_LEN as u64 {
+    if file.size() < WAV_HEADER_LEN as u64 {
         return Err("short");
     }
     let mut header = [0u8; WAV_HEADER_LEN];
-    let n = sd
-        .read_file_at(browser, &file, 0, &mut header)
+    let n = storage
+        .read_file_at(&file, 0, &mut header)
         .map_err(|_| "io")?;
     if n < WAV_HEADER_LEN {
         return Err("header");
     }
     let data_bytes = parse_wav_header(&header).ok_or("format")?;
-    if u64::from(data_bytes) + WAV_HEADER_LEN as u64 > file.size {
+    if u64::from(data_bytes) + WAV_HEADER_LEN as u64 > file.size() {
         return Err("size");
     }
     Ok((file, data_bytes))
@@ -525,14 +521,13 @@ fn open_mic_wav(
 
 fn start_play(
     st: &mut State,
-    sd: &mut SdRemote,
-    browser: &mut SdBrowser,
+    storage: &mut Storage,
     handle: &MonitorHandle,
 ) {
     // Only one producer may feed the audio_out frame queue: stop
     // MP3 first; play_step waits until the queue has fully drained.
     handle.set_mp3_state(0);
-    match open_mic_wav(sd, browser) {
+    match open_mic_wav(storage) {
         Ok((file, data_bytes)) => {
             let total_ms = ((data_bytes as u64 * 1000)
                 / (mic_drv::SAMPLE_RATE_HZ as u64 * 2)) as u32;
@@ -563,8 +558,8 @@ fn start_play(
             crate::dlog!("[MIC] play start bytes={} ms={}", data_bytes, total_ms);
         }
         Err(reason) => {
-            if reason == "io" {
-                browser.on_card_lost(handle);
+            if reason == "io" && storage.sd_mounted() {
+                storage.invalidate_sd();
             }
             crate::dlog!("[MIC] play open failed {}", reason);
             error_state(st, handle, "play open");
@@ -662,8 +657,7 @@ impl PlayState {
 
 fn play_step(
     st: &mut State,
-    sd: &mut SdRemote,
-    browser: &mut SdBrowser,
+    storage: &mut Storage,
     handle: &MonitorHandle,
 ) {
     let Some(mut pl) = st.play.take() else {
@@ -725,14 +719,14 @@ fn play_step(
             let want = pl.pcm_remaining.min(512) as usize;
             let mut chunk = [0u8; 512];
             let file_off = WAV_HEADER_LEN as u32 + pl.pcm_off;
-            let n = match sd.read_file_at(browser, &pl.file, file_off, &mut chunk[..want]) {
+            let n = match storage.read_file_at(&pl.file, file_off, &mut chunk[..want]) {
                 Ok(0) => {
                     io_err = true;
                     break;
                 }
                 Ok(n) => n,
                 Err(code) => {
-                    crate::dlog!("[MIC] play read err code={}", code);
+                    crate::dlog!("[MIC] play read err code={:?}", code);
                     lost_card = true;
                     break;
                 }
@@ -760,7 +754,9 @@ fn play_step(
         return;
     }
     if lost_card {
-        browser.on_card_lost(handle);
+        if storage.sd_mounted() {
+            storage.invalidate_sd();
+        }
         error_state(st, handle, "play card");
         return;
     }

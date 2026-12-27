@@ -258,6 +258,12 @@ pub fn service(sd: &mut SdRemote) {
     // SAFETY: main-loop only, synchronous, no reentry (see docs).
     let st = unsafe { &mut *STATE.0.get() };
     if st.phase == Phase::Disabled {
+        // Re-evaluate DEBUG.CFG when the routed backend changes
+        // (SD inserted/removed, internal fallback promoted).
+        if sd.storage_epoch() != st.epoch {
+            st.phase = Phase::Init;
+            st.retry_after_ms = 0;
+        }
         return;
     }
     if let Some(inf) = st.inflight {
@@ -373,6 +379,10 @@ fn on_done(st: &mut State, inf: Inflight, code: i32, len: u32, epoch: u32, now: 
             } else if code == BUSY {
                 st.retry_after_ms = now + 100;
             } else {
+                // Includes NotFound (no DEBUG.CFG on the active
+                // backend) and real read errors. Remember the current
+                // storage epoch so a later backend switch retries.
+                st.epoch = epoch;
                 st.phase = Phase::Disabled;
             }
         }

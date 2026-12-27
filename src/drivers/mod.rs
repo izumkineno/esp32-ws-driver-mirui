@@ -12,6 +12,8 @@ pub mod display;
 pub mod sd_card;
 pub mod sd_fs;
 pub mod sd_write;
+pub mod internal_fs;
+pub mod internal_flash;
 pub mod wifi;
 pub mod mic;
 pub mod ble;

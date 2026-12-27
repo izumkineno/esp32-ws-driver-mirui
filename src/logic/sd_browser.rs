@@ -1,29 +1,23 @@
-//! SD file browser state machine: probe + mount, directory listing
-//! (depth-4 DirCursor stack) and a text-file paging window.
+//! Storage file browser state: directory listing, text-file paging,
+//! and MP3 playback handoff.
 //!
-//! Directory entries and the text window are mirrored into
-//! PSRAM-backed static buffers (CPU0 single-threaded writer/reader,
-//! mirroring the row-texture cache precedent in `ui::components::list`; the two
-//! large mirrors are lazily PSRAM-allocated to free .bss) so paint
-//! code can read names/window
-//! bytes without borrowing the browser. The mirrors hold *copies*, so
-//! they stay valid across `Fs` sector-buffer reuse.
+//! Backend access (SD card preferred, internal-flash fallback) goes
+//! exclusively through [`Storage`]; this module owns only UI/navigation
+//! state and the static mirrors read by paint code. Directory entries
+//! are backend-neutral [`StorageFile`] handles.
 //!
-//! Borrow discipline: `Fs` owns a single 512 B sector buffer shared by
-//! directory enumeration and `fill` chunks. `load_text_window` copies
-//! each chunk out before the next `fill`, and listing consumes each
-//! `DirEntry` (Copy) before the next `next_entry` call.
+//! Borrow discipline: directory-name/text-window mirrors are copied
+//! into PSRAM-backed statics before returning, so paint/tap code never
+//! borrows the storage device or live cursors.
 
 extern crate alloc;
 
-use alloc::boxed::Box;
-
-use crate::drivers::sd_card::{SdFail, SdInfo, SdProbe};
-use crate::drivers::sd_fs::{DirCursor, FileCursor, FileRef, Fs};
+use crate::drivers::internal_fs::PATH_MAX as STORAGE_PATH_MAX;
 use crate::logic::model::{
     MonitorHandle, SD_ACT_ACTIVATE, SD_ACT_BACK, SD_ACT_MOUNT, SD_ACT_MP3_STOP,
     SD_ACT_MP3_TOGGLE, SD_ACT_TEXT_NEXT, SD_ACT_TEXT_PREV,
 };
+use crate::logic::storage::{Storage, StorageCursor, StorageFile};
 
 pub const ENTRY_KIND_TXT: u8 = 0;
 pub const ENTRY_KIND_MP3: u8 = 1;
@@ -36,6 +30,7 @@ const NAME_MAX: usize = 24;
 const TEXT_NAME_MAX: usize = 32;
 const TEXT_WIN_MAX: usize = 2048;
 const DIR_STACK_DEPTH: usize = 4;
+const PATH_MAX: usize = STORAGE_PATH_MAX;
 
 #[derive(Clone, Copy)]
 struct EntryMeta {
@@ -92,7 +87,7 @@ fn text_win_mut() -> &'static mut [u8; TEXT_WIN_MAX] {
     }
 }
 
-/// Number of entries in the current directory listing (0 when unmounted).
+/// Number of entries in the current directory listing (0 when unavailable).
 pub fn entry_count() -> u32 {
     // SAFETY: CPU0-only access; writer is SdBrowser on the same thread.
     unsafe { core::ptr::addr_of!(ENTRY_COUNT).read() }
@@ -128,9 +123,7 @@ pub fn entry_kind(i: u32) -> u8 {
         return ENTRY_KIND_TXT;
     }
     // SAFETY: CPU0-only access.
-    unsafe {
-        entries_mut()[i as usize].kind
-    }
+    entries_mut()[i as usize].kind
 }
 
 /// Name of the currently open text file (empty when none).
@@ -153,11 +146,6 @@ pub fn text_window() -> (&'static [u8], u64, u64) {
         let ptr = text_win_mut().as_ptr();
         (core::slice::from_raw_parts(ptr, len), pos, size)
     }
-}
-
-fn set_entry_count(n: u32) {
-    // SAFETY: CPU0-only writer.
-    unsafe { core::ptr::addr_of_mut!(ENTRY_COUNT).write(n) }
 }
 
 fn clear_mirror() {
@@ -184,222 +172,149 @@ fn kind_of(name: &[u8], is_dir: bool) -> u8 {
 }
 
 pub struct SdBrowser {
-    probe: SdProbe,
-    fs: Option<Fs>,
-    mounted: bool,
-    /// Bumped on every (re)probe attempt; remote-op executor uses
-    /// it to drop write sessions tied to a previous card/mount.
-    mount_epoch: u32,
-    last_info: Option<SdInfo>,
-    entries: [Option<FileRef>; MAX_ENTRIES],
-    dir_stack: [Option<DirCursor>; DIR_STACK_DEPTH],
+    entries: [Option<StorageFile>; MAX_ENTRIES],
     depth: usize,
-    cur_dir: Option<DirCursor>,
-    mp3_pending: Option<FileRef>,
-    text_cur: Option<FileCursor>,
+    cur_path: [u8; PATH_MAX],
+    cur_len: usize,
+    path_stack: [[u8; PATH_MAX]; DIR_STACK_DEPTH],
+    path_stack_len: [usize; DIR_STACK_DEPTH],
+    mp3_pending: Option<StorageFile>,
+    text_cur: Option<StorageCursor>,
     text_size: u64,
     win_pos: u64,
     loaded_pos: u64,
+    loaded_epoch: u32,
+    loaded: bool,
 }
 
 impl SdBrowser {
-    pub fn new(probe: SdProbe) -> Self {
+    pub fn new() -> Self {
         Self {
-            probe,
-            fs: None,
-            mounted: false,
-            mount_epoch: 0,
-            last_info: None,
             entries: [None; MAX_ENTRIES],
-            dir_stack: [None, None, None, None],
             depth: 0,
-            cur_dir: None,
+            cur_path: [0; PATH_MAX],
+            cur_len: 0,
+            path_stack: [[0; PATH_MAX]; DIR_STACK_DEPTH],
+            path_stack_len: [0; DIR_STACK_DEPTH],
             mp3_pending: None,
             text_cur: None,
             text_size: 0,
             win_pos: 0,
             loaded_pos: u64::MAX,
+            loaded_epoch: 0,
+            loaded: false,
         }
     }
 
-    /// Probe the card; on success mount the volume and list the root
-    /// directory into the static mirror. Mount failure keeps the
-    /// capacity info but leaves the browser unmounted (0 entries).
-    pub fn boot_probe(&mut self) -> Result<SdInfo, SdFail> {
-        self.mount_epoch = self.mount_epoch.wrapping_add(1);
-        let info = match self.probe.probe() {
-            Ok(info) => info,
-            Err(e) => {
-                self.mounted = false;
-                self.entries = [None; MAX_ENTRIES];
-                self.cur_dir = None;
-                self.depth = 0;
-                self.dir_stack = [None, None, None, None];
-                clear_mirror();
-                sync_depth_mirror(0);
-                return Err(e);
-            }
-        };
-        self.last_info = Some(info);
-        if self.fs.is_none() {
-            self.fs = Some(Fs::new(Box::new([0u8; 512])));
-        }
-        let mount_ok = {
-            let fs = self.fs.as_mut().expect("fs just constructed");
-            fs.mount(&mut self.probe).is_ok()
-        };
-        self.mounted = mount_ok;
+    fn reset_navigation(&mut self) {
+        self.cur_len = 0;
         self.depth = 0;
-        self.dir_stack = [None, None, None, None];
-        if mount_ok {
-            let root = self.fs.as_ref().expect("fs present").root_cursor();
-            self.cur_dir = Some(root);
-            self.list_current(None);
-        } else {
-            self.entries = [None; MAX_ENTRIES];
-            self.cur_dir = None;
-            clear_mirror();
-            sync_depth_mirror(0);
-        }
-        Ok(info)
-    }
-
-    /// Retry entry point used while no card is present. When already
-    /// mounted this returns the cached info without probing (probing
-    /// would reset the card session and void every live cursor).
-    pub fn ensure_present(&mut self) -> Result<SdInfo, SdFail> {
-        if self.mounted {
-            if let Some(info) = self.last_info {
-                return Ok(info);
-            }
-        }
-        self.boot_probe()
-    }
-
-    pub fn is_mounted(&self) -> bool {
-        self.mounted
-    }
-
-    /// One-sector liveness probe for the mounted card (root dir
-    /// first sector). On failure the mount is invalidated so the
-    /// main loop's 5 s retry reprobes on reinsertion. Called
-    /// periodically from the 1 Hz snapshot block while mounted.
-    pub fn verify_alive(&mut self, handle: &MonitorHandle) -> bool {
-        if !self.mounted {
-            return false;
-        }
-        let alive = match self.fs_probe() {
-            Some((fs, probe)) => {
-                let rl = fs.root_lba();
-                let mut b = [0u8; 512];
-                let ok = probe.read_sector(rl, &mut b).is_ok();
-                if !ok {
-                    // Fail fast: further 20 MHz samples only extend
-                    // the window where a pulled-then-reinserted
-                    // (POR-ing) card receives operating-speed
-                    // frames. invalidate() stops the clock; the
-                    // 400 kHz probe path re-detects/remounts. A
-                    // transient glitch costs one remount cycle.
-                    probe.stop_card_clock();
-                }
-                ok
-            }
-            None => false,
-        };
-        if !alive {
-            self.invalidate(handle);
-        }
-        alive
-    }
-
-    /// Drop all mounted state after a card IO failure (card pulled
-    /// or unreadable): clears mirrors/cursors so the main loop's
-    /// 5 s ensure_present retry reprobes on reinsertion.
-    fn invalidate(&mut self, handle: &MonitorHandle) {
-        self.mounted = false;
-        self.probe.stop_card_clock();
-        self.fs = None;
-        self.last_info = None;
-        self.entries = [None; MAX_ENTRIES];
-        for s in self.dir_stack.iter_mut() {
-            *s = None;
-        }
-        self.depth = 0;
-        self.cur_dir = None;
         self.mp3_pending = None;
         self.text_cur = None;
+        self.win_pos = 0;
         self.loaded_pos = u64::MAX;
-        clear_mirror();
-        sync_depth_mirror(0);
-        // SAFETY: CPU0-only writer.
+    }
+
+    /// Main-loop hook: refresh the listing whenever the active storage
+    /// route changes (SD inserted/removed or internal fallback promoted).
+    pub fn tick(&mut self, storage: &mut Storage, handle: &MonitorHandle) {
+        if !self.loaded || self.loaded_epoch != storage.route_epoch() {
+            self.reset_navigation();
+            self.list_current(storage, Some(handle));
+        }
+    }
+
+    /// Refresh the visible listing after a remote/API mutation.
+    pub fn refresh_after_mutation(&mut self, storage: &mut Storage, handle: &MonitorHandle) {
+        self.reset_navigation();
+        self.list_current(storage, Some(handle));
+    }
+
+    /// Drop all mounted state after a card IO failure and relist the
+    /// active fallback backend.
+    pub fn on_card_lost(&mut self, storage: &mut Storage, handle: &MonitorHandle) {
+        crate::dlog!("[SD] card lost -> invalidate");
+        storage.invalidate_sd();
+        self.reset_navigation();
         unsafe {
             core::ptr::addr_of_mut!(TEXT_WIN_LEN).write(0);
             core::ptr::addr_of_mut!(TEXT_NAME_LEN).write(0);
         }
-        handle.set_sd_count(0);
         handle.set_text_info(0, 0);
         handle.set_mp3_state(4);
+        self.list_current(storage, Some(handle));
     }
 
-    /// Report a card IO failure from outside (mp3 tick).
-    pub fn on_card_lost(&mut self, handle: &MonitorHandle) {
-        crate::dlog!("[SD] card lost -> invalidate");
-        self.invalidate(handle);
-    }
-
-    /// Enumerate `cur_dir` (via a clone, leaving `cur_dir` pristine at
-    /// the directory start so it can be pushed for BACK) into
-    /// `entries` + the static mirror. At most 64 entries; `.`/`..`
-    /// skipped. When `handle` is given, publish the count and reset
-    /// the SD scroll position.
-    fn list_current(&mut self, handle: Option<&MonitorHandle>) {
-        self.entries = [None; MAX_ENTRIES];
+    /// Enumerate the current directory into `entries` + the static
+    /// mirror. At most 64 entries; `.`/`..` skipped. When `handle` is
+    /// given, publish the count and reset the SD scroll position.
+    fn list_current(&mut self, storage: &mut Storage, handle: Option<&MonitorHandle>) {
+        let mut entries = [None; MAX_ENTRIES];
         let mut metas = [EMPTY_META; MAX_ENTRIES];
         let mut count: usize = 0;
-        if self.mounted && self.cur_dir.is_some() {
-            let mut cur = self.cur_dir.clone().expect("checked above");
-            let probe = &mut self.probe;
-            if let Some(fs) = self.fs.as_mut() {
-                while count < MAX_ENTRIES {
-                    let Some(entry) = fs.next_entry(probe, &mut cur) else {
-                        break;
-                    };
-                    let nlen = entry.name_len as usize;
-                    let name = &entry.name[..nlen.min(32)];
-                    if (nlen == 1 && name == b".") || (nlen == 2 && name == b"..") {
-                        continue;
-                    }
-                    let kind = kind_of(name, entry.file.is_dir);
-                    let keep = nlen.min(NAME_MAX);
-                    let mut meta = EMPTY_META;
-                    meta.name[..keep].copy_from_slice(&name[..keep]);
-                    meta.len = keep as u8;
-                    meta.kind = kind;
-                    metas[count] = meta;
-                    self.entries[count] = Some(entry.file);
-                    count += 1;
-                }
+        let mut path = [0u8; PATH_MAX];
+        let plen = self.cur_len.min(PATH_MAX);
+        path[..plen].copy_from_slice(&self.cur_path[..plen]);
+        let res = storage.list_dir(&path[..plen], &mut |name, file| {
+            if count >= MAX_ENTRIES {
+                return false;
             }
+            let nlen = name.len().min(NAME_MAX);
+            let mut meta = EMPTY_META;
+            meta.name[..nlen].copy_from_slice(&name[..nlen]);
+            meta.len = nlen as u8;
+            meta.kind = kind_of(&name[..nlen], file.is_dir());
+            metas[count] = meta;
+            entries[count] = Some(file);
+            count += 1;
+            true
+        });
+        if res.is_err() {
+            if plen > 0 {
+                // Current directory vanished (remote delete/rename):
+                // fall back to the root and retry.
+                self.cur_len = 0;
+                self.depth = 0;
+                self.list_current(storage, handle);
+                return;
+            }
+            count = 0;
+            entries = [None; MAX_ENTRIES];
+            metas = [EMPTY_META; MAX_ENTRIES];
         }
+        self.entries = entries;
         // SAFETY: CPU0-only writer; mirror fully rebuilt before publish.
         unsafe {
             *entries_mut() = metas;
             core::ptr::addr_of_mut!(ENTRY_COUNT).write(count as u32);
         }
         sync_depth_mirror(self.depth);
+        self.loaded = true;
+        self.loaded_epoch = storage.route_epoch();
         if let Some(h) = handle {
             h.set_sd_count(count as u32);
             h.set_sd_scroll(0);
         }
     }
 
-    fn open_text(&mut self, file: FileRef, idx: u32, handle: &MonitorHandle) {
-        let cur = match self.fs.as_ref() {
-            Some(fs) => fs.open(&file),
-            None => return,
+    fn open_text(
+        &mut self,
+        file: StorageFile,
+        idx: u32,
+        storage: &mut Storage,
+        handle: &MonitorHandle,
+    ) {
+        let cur = match storage.open_cursor(&file) {
+            Ok(c) => c,
+            Err(_) => {
+                if storage.sd_mounted() {
+                    self.on_card_lost(storage, handle);
+                }
+                return;
+            }
         };
         self.text_cur = Some(cur);
-        self.text_size = file.size;
+        self.text_size = file.size();
         self.win_pos = 0;
         self.loaded_pos = u64::MAX;
         let name = entry_name(idx);
@@ -409,20 +324,21 @@ impl SdBrowser {
             let buf = &mut *core::ptr::addr_of_mut!(TEXT_NAME_BUF);
             buf[..keep].copy_from_slice(&name[..keep]);
             core::ptr::addr_of_mut!(TEXT_NAME_LEN).write(keep as u8);
-            core::ptr::addr_of_mut!(TEXT_FILE_SIZE).write(file.size);
+            core::ptr::addr_of_mut!(TEXT_FILE_SIZE).write(file.size());
         }
-        let ok = self.load_text_window();
-        if !ok && self.mounted {
-            self.invalidate(handle);
+        let ok = self.load_text_window(storage);
+        if !ok {
+            if storage.sd_mounted() {
+                self.on_card_lost(storage, handle);
+            }
             return;
         }
-        handle.set_text_info(0, clamp_u32(file.size));
+        handle.set_text_info(0, clamp_u32(file.size()));
     }
 
-    /// (Re)load the static text window at `win_pos`: seek, then up to
-    /// 4 sector fills copied into `text_win_mut()` before each reuse of the
-    /// shared sector buffer. Errors/zero fills leave a short window.
-    fn load_text_window(&mut self) -> bool {
+    /// (Re)load the static text window at `win_pos`: seek, then read
+    /// into the window mirror before publishing.
+    fn load_text_window(&mut self, storage: &mut Storage) -> bool {
         let loaded = self.loaded_pos == self.win_pos && self.text_cur.is_some();
         // SAFETY: CPU0-only writers/readers.
         unsafe {
@@ -431,40 +347,31 @@ impl SdBrowser {
         if loaded {
             return true;
         }
-        if self.text_cur.is_none() || self.fs.is_none() {
+        if self.text_cur.is_none() {
             // SAFETY: CPU0-only writer.
             unsafe { core::ptr::addr_of_mut!(TEXT_WIN_LEN).write(0) };
             self.loaded_pos = u64::MAX;
             return true;
         }
-        let probe = &mut self.probe;
-        let fs = self.fs.as_mut().expect("checked above");
-        let cur = self.text_cur.as_mut().expect("checked above");
         let mut win = [0u8; TEXT_WIN_MAX];
         let mut len: usize = 0;
-        let mut ok = fs.seek(probe, cur, self.win_pos).is_ok();
-        if ok {
-            for _ in 0..4 {
-                if len >= TEXT_WIN_MAX {
-                    break;
-                }
-                match fs.fill(probe, cur) {
+        let mut ok = true;
+        if let Some(cur) = self.text_cur.as_mut() {
+            if storage.cursor_seek(cur, self.win_pos).is_err() {
+                ok = false;
+            }
+            while ok && len < TEXT_WIN_MAX {
+                match storage.cursor_read(cur, &mut win[len..]) {
                     Ok(0) => break,
-                    Ok(n) => {
-                        let chunk = fs.chunk();
-                        let take = n.min(chunk.len()).min(TEXT_WIN_MAX - len);
-                        win[len..len + take].copy_from_slice(&chunk[..take]);
-                        len += take;
-                        if take == 0 {
-                            break;
-                        }
-                    }
+                    Ok(n) => len += n,
                     Err(_) => {
                         ok = false;
                         break;
                     }
                 }
             }
+        } else {
+            ok = false;
         }
         if !ok {
             len = 0;
@@ -475,44 +382,53 @@ impl SdBrowser {
             buf[..len].copy_from_slice(&win[..len]);
             core::ptr::addr_of_mut!(TEXT_WIN_LEN).write(len);
         }
-        // Only a fully successful load may be treated as cached;
-        // on failure keep the impossible offset so the next call
-        // retries instead of serving the empty window forever.
+        // Only a fully successful load may be treated as cached.
         self.loaded_pos = if ok { self.win_pos } else { u64::MAX };
         ok
     }
 
-    /// Consume one queued SD action. Never probes while mounted
-    /// (probing would void live cursors); the MOUNT action only
-    /// probes when unmounted. Unmounted non-MOUNT actions are no-ops.
-    pub fn do_action(&mut self, act: u32, idx: u32, handle: &MonitorHandle) {
+    fn join_child(&self, name: &[u8], out: &mut [u8; PATH_MAX]) -> Option<usize> {
+        let name_len = name.len();
+        if name_len == 0 || name_len > 32 {
+            return None;
+        }
+        let sep = usize::from(self.cur_len > 0);
+        let total = self.cur_len.checked_add(sep)?.checked_add(name_len)?;
+        if total > PATH_MAX {
+            return None;
+        }
+        out[..self.cur_len].copy_from_slice(&self.cur_path[..self.cur_len]);
+        if sep != 0 {
+            out[self.cur_len] = b'/';
+        }
+        out[self.cur_len + sep..total].copy_from_slice(name);
+        Some(total)
+    }
+
+    /// Consume one queued SD/browser action.
+    pub fn do_action(
+        &mut self,
+        act: u32,
+        idx: u32,
+        storage: &mut Storage,
+        handle: &MonitorHandle,
+    ) {
         match act {
             SD_ACT_MOUNT => {
-                if self.mounted {
-                    // Re-entering the SD page verifies the card is
-                    // still there (it may have been pulled).
-                    let alive = match self.fs_probe() {
-                        Some((fs, probe)) => {
-                            let rl = fs.root_lba();
-                            let mut b = [0u8; 512];
-                            probe.read_sector(rl, &mut b).is_ok()
-                        }
-                        None => false,
-                    };
-                    if !alive {
-                        self.invalidate(handle);
+                if storage.sd_mounted() {
+                    if !storage.verify_sd_alive() {
+                        crate::dlog!("[SD] card lost (liveness check failed)");
                     }
+                } else {
+                    let _ = storage.ensure_sd_present();
                 }
-                if !self.mounted {
-                    let _ = self.boot_probe();
+                if self.loaded_epoch != storage.route_epoch() {
+                    self.reset_navigation();
                 }
-                handle.set_sd_count(entry_count());
+                self.list_current(storage, Some(handle));
             }
             SD_ACT_ACTIVATE => {
-                if !self.mounted {
-                    return;
-                }
-                let Some(file) = self.file_ref(idx) else {
+                let Some(file) = self.entries.get(idx as usize).and_then(|f| *f) else {
                     return;
                 };
                 match entry_kind(idx) {
@@ -520,37 +436,38 @@ impl SdBrowser {
                         if self.depth >= DIR_STACK_DEPTH {
                             return;
                         }
-                        let sub = match self.fs.as_ref() {
-                            Some(fs) => fs.subdir_cursor(&file),
-                            None => return,
+                        let name = file.name();
+                        let mut new_path = [0u8; PATH_MAX];
+                        let Some(new_len) = self.join_child(name, &mut new_path) else {
+                            return;
                         };
-                        self.dir_stack[self.depth] = self.cur_dir.clone();
+                        self.path_stack[self.depth][..self.cur_len]
+                            .copy_from_slice(&self.cur_path[..self.cur_len]);
+                        self.path_stack_len[self.depth] = self.cur_len;
                         self.depth += 1;
-                        self.cur_dir = Some(sub);
-                        self.list_current(Some(handle));
+                        self.cur_path = new_path;
+                        self.cur_len = new_len;
+                        self.list_current(storage, Some(handle));
                     }
                     ENTRY_KIND_MP3 => {
                         self.mp3_pending = Some(file);
                     }
                     _ => {
-                        self.open_text(file, idx, handle);
+                        self.open_text(file, idx, storage, handle);
                     }
                 }
             }
             SD_ACT_BACK => {
-                if !self.mounted {
-                    return;
-                }
                 if self.depth > 0 {
                     self.depth -= 1;
-                    self.cur_dir = self.dir_stack[self.depth].take();
+                    let prev_len = self.path_stack_len[self.depth];
+                    self.cur_path[..prev_len]
+                        .copy_from_slice(&self.path_stack[self.depth][..prev_len]);
+                    self.cur_len = prev_len;
                 } else {
-                    self.cur_dir = match self.fs.as_ref() {
-                        Some(fs) => Some(fs.root_cursor()),
-                        None => None,
-                    };
+                    self.cur_len = 0;
                 }
-                self.list_current(Some(handle));
+                self.list_current(storage, Some(handle));
             }
             SD_ACT_TEXT_NEXT => {
                 if self.text_cur.is_none() {
@@ -563,9 +480,11 @@ impl SdBrowser {
                     (self.win_pos + TEXT_PAGE_BYTES).min(size - 1)
                 };
                 self.win_pos = next;
-                let ok = self.load_text_window();
-                if !ok && self.mounted {
-                    self.invalidate(handle);
+                let ok = self.load_text_window(storage);
+                if !ok {
+                    if storage.sd_mounted() {
+                        self.on_card_lost(storage, handle);
+                    }
                     return;
                 }
                 handle.set_text_info(clamp_u32(self.win_pos), clamp_u32(size));
@@ -575,85 +494,28 @@ impl SdBrowser {
                     return;
                 }
                 self.win_pos = self.win_pos.saturating_sub(TEXT_PAGE_BYTES);
-                let ok = self.load_text_window();
-                if !ok && self.mounted {
-                    self.invalidate(handle);
+                let ok = self.load_text_window(storage);
+                if !ok {
+                    if storage.sd_mounted() {
+                        self.on_card_lost(storage, handle);
+                    }
                     return;
                 }
                 handle.set_text_info(clamp_u32(self.win_pos), clamp_u32(self.text_size));
             }
             SD_ACT_MP3_TOGGLE => {
-                // Playing -> Paused; anything else -> Playing. The
-                // mp3 tick restarts a Finished/Error stream from the
-                // saved FileRef when the expected state is Playing.
                 let next = if handle.model.mp3_state() == 1 { 2 } else { 1 };
                 handle.set_mp3_state(next);
             }
             SD_ACT_MP3_STOP => {
                 handle.set_mp3_state(0);
             }
-            // LEAVE only changes the page (UI side).
             _ => {}
         }
     }
 
     /// Take a pending MP3 playback request (set by ACTIVATE on .MP3).
-    pub fn take_mp3_request(&mut self) -> Option<FileRef> {
+    pub fn take_mp3_request(&mut self) -> Option<StorageFile> {
         self.mp3_pending.take()
-    }
-
-
-    /// Split borrow of the mounted volume + probe for the mp3 decoder.
-    /// `None` until a successful mount.
-    pub fn fs_probe(&mut self) -> Option<(&mut Fs, &mut SdProbe)> {
-        if !self.mounted {
-            return None;
-        }
-        let fs = self.fs.as_mut()?;
-        Some((fs, &mut self.probe))
-    }
-
-    pub fn file_ref(&self, idx: u32) -> Option<FileRef> {
-        self.entries.get(idx as usize).copied().flatten()
-    }
-
-    /// Current mount generation (see `mount_epoch`).
-    pub fn mount_epoch(&self) -> u32 {
-        self.mount_epoch
-    }
-
-    /// Re-probe + remount + relist root after a remote write so
-    /// every cursor/mirror reflects the mutated volume. Live text
-    /// and pending MP3 state are dropped (their FileRefs may point
-    /// at recycled clusters now).
-    pub fn refresh_after_write(&mut self) -> Option<SdInfo> {
-        self.text_cur = None;
-        self.mp3_pending = None;
-        self.win_pos = 0;
-        self.loaded_pos = u64::MAX;
-        self.mount_epoch = self.mount_epoch.wrapping_add(1);
-        // Fast path: the card session is still valid (we just used
-        // it) — remount + relist without re-acquiring the card,
-        // which takes seconds at the 400 kHz probe clock and would
-        // outlast the HTTP client's patience.
-        if self.fs.is_some() {
-            let ok = {
-                let fs = self.fs.as_mut().expect("fs checked above");
-                fs.mount(&mut self.probe).is_ok()
-            };
-            if ok {
-                self.mounted = true;
-                self.depth = 0;
-                self.dir_stack = [None, None, None, None];
-                let root = self.fs.as_ref().expect("fs present").root_cursor();
-                self.cur_dir = Some(root);
-                self.list_current(None);
-                if let Some(info) = &mut self.last_info {
-                    info.free_mib = self.probe.free_mib();
-                }
-                return self.last_info;
-            }
-        }
-        self.boot_probe().ok()
     }
 }

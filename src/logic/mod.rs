@@ -9,6 +9,7 @@ pub mod debug_ops;
 pub mod monitor;
 pub mod mp3;
 pub mod sd_browser;
+pub mod storage;
 pub mod sd_ops;
 pub mod memdump;
 pub mod mic;

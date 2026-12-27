@@ -81,9 +81,12 @@ async fn main(spawner: Spawner) -> ! {
     // cached for the firmware lifetime), and the boot SD probe.
     let mut battery = esp::power::BatteryReader::new(board_parts.adc1, board_parts.gpio8);
     let mut gauge = logic::monitor::BatteryGauge::new();
-    let mut browser = crate::logic::sd_browser::SdBrowser::new(
+    let internal_fs = drivers::internal_flash::new_firmware_fs(board_parts.flash);
+    let mut storage = crate::logic::storage::Storage::new(
         drivers::sd_card::SdProbe::new(board_parts.sd_spi),
+        internal_fs,
     );
+    let mut browser = crate::logic::sd_browser::SdBrowser::new();
     let mut sd_remote = crate::logic::sd_ops::SdRemote::new();
     // Dedicated audio output task (xiaozhi `audio_output`
     // equivalent): owns the I2S/DMA ring, fed by the decode
@@ -218,6 +221,7 @@ async fn main(spawner: Spawner) -> ! {
     let mut perf_prev_page: u8 = crate::logic::model::PAGE_CLOCK;
     let mut last_backlight_pct: u8 = crate::logic::model::BACKLIGHT_MAX_PCT;
     let mut last_dead_bg: Option<u8> = None;
+    let mut last_storage_route = storage.active_route();
     loop {
         // NTP clock publish (rate-limited to 1 Hz inside).
         logic::time_sync::service(&handle);
@@ -370,21 +374,42 @@ async fn main(spawner: Spawner) -> ! {
             if act == crate::logic::model::SD_ACT_AUDIO {
                 handle.goto_audio();
             } else {
-                browser.do_action(act, idx, &handle);
+                browser.do_action(act, idx, &mut storage, &handle);
             }
         }
-        crate::logic::mp3::tick(&mut browser, &handle).await;
-        // Remote (WiFi portal) SD ops queued by HTTP tasks.
-        if let Some(info) = sd_remote.service(&mut browser, &handle) {
-            sd_mib = Some(info.total_mib);
-            sd_free_mib = info.free_mib;
+        crate::logic::mp3::tick(&mut browser, &mut storage, &handle).await;
+        // Remote (WiFi portal) storage ops queued by HTTP tasks.
+        // The unified Storage facade routes each op to the SD card or
+        // internal-flash fallback and refreshes its own read state.
+        if sd_remote.service(&mut storage, &handle) {
+            if let Some(info) = storage.sd_info() {
+                sd_mib = Some(info.total_mib);
+                sd_free_mib = info.free_mib;
+            } else {
+                sd_mib = None;
+                sd_free_mib = None;
+            }
+            handle.set_mp3_state(0);
+            browser.refresh_after_mutation(&mut storage, &handle);
         }
+        browser.tick(&mut storage, &handle);
         // SD log sink + debug command mailbox: both submit into
         // the same slot sd_remote.service() drains above (their
         // ops execute on the next tick's service call).
         logic::debug_log::service(&mut sd_remote);
-        let mounted = browser.is_mounted();
-        let epoch = browser.mount_epoch();
+        // Storage route transition (SD insert/removal) swaps the
+        // preferred backend between SD and internal flash: force
+        // THEME.CFG / DORO reloads so consumers do not stay pinned
+        // to the previous backend's content.
+        let route_now = storage.active_route();
+        if route_now != last_storage_route {
+            last_storage_route = route_now;
+            crate::dlog!("[STORAGE] route={:?}", route_now);
+            logic::doro::request_reload();
+            logic::theme_cfg::request_reload();
+        }
+        let mounted = storage.storage_ready();
+        let epoch = storage.mount_epoch();
         logic::doro::service(&mut sd_remote, &handle, mounted, epoch);
         if let Some(pal) = logic::theme_cfg::service(&mut sd_remote, mounted, epoch) {
             let _ = app.set_theme(crate::ui::theme::theme_from_palette(&pal));
@@ -400,7 +425,7 @@ async fn main(spawner: Spawner) -> ! {
             },
             &|| crate::logic::mp3::stats_line(),
         );
-        logic::mic::service(&mut sd_remote, &mut browser, &handle);
+        logic::mic::service(&mut sd_remote, &mut storage, &handle);
         esp::surface::service_snapshot();
         // WiFi debug actions queued by the UI, then mirror the
         // driver connection state into the model on change.
@@ -553,8 +578,8 @@ async fn main(spawner: Spawner) -> ! {
             // sector per 30 s so idle pages refresh to NO CARD
             // (infrequent: every read is a reset-mid-block wedge
             // window for the card).
-            if browser.is_mounted() && now_us.saturating_sub(last_sd_us) >= 30_000_000 {
-                if !browser.verify_alive(&handle) {
+            if storage.sd_mounted() && now_us.saturating_sub(last_sd_us) >= 30_000_000 {
+                if !storage.verify_sd_alive() {
                     sd_mib = None;
                     sd_free_mib = None;
                     sd_fail = Some(crate::drivers::sd_card::SdFail::BlockRead);
@@ -562,11 +587,12 @@ async fn main(spawner: Spawner) -> ! {
                 }
                 last_sd_us = now_us;
             }
-            if !browser.is_mounted() && now_us.saturating_sub(last_sd_us) >= 5_000_000 {
-                match browser.ensure_present() {
+            if !storage.sd_mounted() && now_us.saturating_sub(last_sd_us) >= 5_000_000 {
+                match storage.ensure_sd_present() {
                     Ok(info) => {
                         sd_mib = Some(info.total_mib);
                         sd_free_mib = info.free_mib;
+                        sd_fail = None;
                         crate::dlog!(
                             "[SD] card detected: {} MiB free {:?}",
                             info.total_mib,

@@ -1186,11 +1186,22 @@ async fn handle_fs_request(request: &[u8]) -> (String, HttpBody, bool) {
         );
     }
     let ok_json = || -> HttpBody { HttpBody::Static(br#"{"ok":true}"#) };
+    let mut src_buf = [0u8; 16];
+    let backend = match query_value(request, b"src", &mut src_buf) {
+        Some(n) if src_buf[..n].eq_ignore_ascii_case(b"sd") => ops::BACKEND_SD,
+        Some(n)
+            if src_buf[..n].eq_ignore_ascii_case(b"flash")
+                || src_buf[..n].eq_ignore_ascii_case(b"internal") =>
+        {
+            ops::BACKEND_INTERNAL
+        }
+        _ => ops::BACKEND_AUTO,
+    };
     let mut path = [0u8; 160];
     let plen = query_value(request, b"path", &mut path).unwrap_or(0);
     let qpath = &path[..plen];
     if request.starts_with(b"GET /api/fs/list") {
-        let (code, len) = ops::execute(ops::OP_LIST, qpath, b"", 0, &[], 0).await;
+        let (code, len) = ops::execute_on(backend, ops::OP_LIST, qpath, b"", 0, &[], 0).await;
         if code == 0 {
             return (
                 fs_json_header("200 OK"),
@@ -1207,7 +1218,7 @@ async fn handle_fs_request(request: &[u8]) -> (String, HttpBody, bool) {
     if request.starts_with(b"GET /api/fs/read") {
         let off = query_number(request, b"off", 0);
         let want = query_number(request, b"len", 8192).min(8192);
-        let (code, len) = ops::execute(ops::OP_READ, qpath, b"", off, &[], want).await;
+        let (code, len) = ops::execute_on(backend, ops::OP_READ, qpath, b"", off, &[], want).await;
         if code == 0 {
             let mut h = String::from(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: ",
@@ -1236,26 +1247,26 @@ async fn handle_fs_request(request: &[u8]) -> (String, HttpBody, bool) {
         let mut fpath = [0u8; 160];
         let (code, _len) = if request.starts_with(b"POST /api/fs/write/begin") {
             let n = form_value(body, b"path", &mut fpath).unwrap_or(0);
-            ops::execute(ops::OP_WRITE_BEGIN, &fpath[..n], b"", 0, &[], 0).await
+            ops::execute_on(backend, ops::OP_WRITE_BEGIN, &fpath[..n], b"", 0, &[], 0).await
         } else if request.starts_with(b"POST /api/fs/write/chunk") {
-            ops::execute(ops::OP_WRITE_CHUNK, b"", b"", 0, body, 0).await
+            ops::execute_on(backend, ops::OP_WRITE_CHUNK, b"", b"", 0, body, 0).await
         } else if request.starts_with(b"POST /api/fs/write/finish") {
-            ops::execute(ops::OP_WRITE_FINISH, b"", b"", 0, &[], 0).await
+            ops::execute_on(backend, ops::OP_WRITE_FINISH, b"", b"", 0, &[], 0).await
         } else if request.starts_with(b"POST /api/fs/write/abort") {
-            ops::execute(ops::OP_ABORT, b"", b"", 0, &[], 0).await
+            ops::execute_on(backend, ops::OP_ABORT, b"", b"", 0, &[], 0).await
         } else if request.starts_with(b"POST /api/fs/delete") {
             let n = form_value(body, b"path", &mut fpath).unwrap_or(0);
-            ops::execute(ops::OP_DELETE, &fpath[..n], b"", 0, &[], 0).await
+            ops::execute_on(backend, ops::OP_DELETE, &fpath[..n], b"", 0, &[], 0).await
         } else if request.starts_with(b"POST /api/fs/rename") {
             let mut to = [0u8; 64];
             let from_n = form_value(body, b"from", &mut fpath).unwrap_or(0);
             let to_n = form_value(body, b"to", &mut to).unwrap_or(0);
             let from = fpath[..from_n].to_vec();
             let to = to[..to_n].to_vec();
-            ops::execute(ops::OP_RENAME, &from, &to, 0, &[], 0).await
+            ops::execute_on(backend, ops::OP_RENAME, &from, &to, 0, &[], 0).await
         } else if request.starts_with(b"POST /api/fs/mkdir") {
             let n = form_value(body, b"path", &mut fpath).unwrap_or(0);
-            ops::execute(ops::OP_MKDIR, &fpath[..n], b"", 0, &[], 0).await
+            ops::execute_on(backend, ops::OP_MKDIR, &fpath[..n], b"", 0, &[], 0).await
         } else {
             return (
                 fs_json_header("404 Not Found"),
@@ -1916,7 +1927,7 @@ button:active{background:#4d7c9f}button.secondary{background:#4d7c9f}
 <button type="submit">保存并连接</button></form>
 <form method="post" action="/config/forget"><p class="muted">保存新网络会覆盖已保存的旧网络；清除会删除保存的网络并断开当前连接。</p><button type="submit">清除已保存 WiFi（忘记网络）</button></form>
 <div class="card"><b>使用说明</b><p>点击扫描列表中的网络可自动填入名称。提交后设备会尝试连接该网络，状态见上方。</p></div>
-<div class="card"><h2>SD 文件管理</h2><p>远程浏览、上传、编辑 SD 卡里的文件（需要设备 WiFi 页上的令牌）。</p><p><a href="/files">打开文件管理页</a></p></div>
+<div class="card"><h2>存储文件管理</h2><p>远程浏览、上传、编辑 SD 卡或内部 Flash 里的文件（需要设备 WiFi 页上的令牌）。</p><p><a href="/files">打开文件管理页</a></p></div>
 <script>
 const statusEl=document.getElementById('wifi-status');
 const listEl=document.getElementById('wifi-list');
@@ -1968,11 +1979,12 @@ pollConn();setInterval(pollConn,2000);
 
 const FILES_HTML: &[u8] = r##"<!doctype html>
 <html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>MIRUI SD 文件管理</title>
-<style>body{font-family:system-ui,sans-serif;max-width:600px;margin:24px auto;padding:16px;background:#f4f7fb;color:#14253a}.card{background:white;border-radius:18px;padding:20px;margin:16px 0}button{background:#25415f;color:white;border:0;border-radius:10px;padding:8px 14px}button.secondary{background:#dbe8f5;color:#14253a}input{padding:8px;border-radius:8px;border:1px solid #b6c4d6}.status{color:#58708d}a{color:#25415f}</style>
-<h1>SD 文件管理</h1><p><a href="/">返回 WiFi 配置页</a></p>
-<div class="card"><h2>SD 文件管理</h2>
+<title>MIRUI 存储文件管理</title>
+<style>body{font-family:system-ui,sans-serif;max-width:600px;margin:24px auto;padding:16px;background:#f4f7fb;color:#14253a}.card{background:white;border-radius:18px;padding:20px;margin:16px 0}button{background:#25415f;color:white;border:0;border-radius:10px;padding:8px 14px}button.secondary{background:#dbe8f5;color:#14253a}input,select{padding:8px;border-radius:8px;border:1px solid #b6c4d6}.status{color:#58708d}a{color:#25415f}</style>
+<h1>存储文件管理</h1><p><a href="/">返回 WiFi 配置页</a></p>
+<div class="card"><h2>存储文件管理</h2>
 <p>令牌 <input id="fmToken" size="8" inputmode="numeric" placeholder="看设备WiFi页"> <button type="button" class="secondary" onclick="fmList('')">刷新</button> <button type="button" class="secondary" onclick="fmMkdir()">新建文件夹</button></p>
+<p>存储位置 <select id="fmSrc" onchange="fmSwitch()"><option value="auto">自动（优先 SD 卡）</option><option value="sd">SD 卡</option><option value="flash">内部 Flash</option></select> <span id="fmBackend" class="status"></span></p>
 <p>当前目录 <b id="fmPath">/</b></p>
 <div id="fmList"></div>
 <p><input type="file" id="fmFile"> <button type="button" onclick="fmUpload()">上传到当前目录</button></p>
@@ -1984,10 +1996,10 @@ let fmCur='',fmEditPath='';
 const fmMsgEl=document.getElementById('fmMsg');
 function fmShow(m){fmMsgEl.textContent=m||'';}
 window.addEventListener('unhandledrejection',e=>{fmShow('错误: '+(e.reason&&e.reason.message?e.reason.message:e.reason));});
-async function fmApi(url,opts){opts=opts||{};opts.headers=Object.assign({'X-Token':document.getElementById('fmToken').value},opts.headers||{});const r=await fetch(url,opts);if(!r.ok)throw new Error('HTTP '+r.status);return r;}
+async function fmApi(url,opts){opts=opts||{};const src=document.getElementById('fmSrc').value;url+=(url.indexOf('?')>=0?'&':'?')+'src='+encodeURIComponent(src);opts.headers=Object.assign({'X-Token':document.getElementById('fmToken').value},opts.headers||{});const r=await fetch(url,opts);if(!r.ok)throw new Error('HTTP '+r.status);return r;}
 async function fmJson(url,opts){return (await fmApi(url,opts)).json();}
 function fmErr(d){if(d.ok===false)throw new Error(d.error||'error');return d;}
-async function fmList(path){fmCur=path;document.getElementById('fmPath').textContent='/'+path;const d=fmErr(await fmJson('/api/fs/list?path='+encodeURIComponent(path)));const el=document.getElementById('fmList');el.replaceChildren();if(path){el.appendChild(fmRow('..',true,0,path.split('/').slice(0,-1).join('/')));}for(const it of d.items){el.appendChild(fmRow(it.name,!!it.dir,it.size,path?path+'/'+it.name:it.name));}}
+async function fmList(path){fmCur=path;document.getElementById('fmPath').textContent='/'+path;const d=fmErr(await fmJson('/api/fs/list?path='+encodeURIComponent(path)));const be=document.getElementById('fmBackend');if(be)be.textContent='实际后端: '+(d.backend==='internal'?'内部 Flash':(d.backend==='sd'?'SD 卡':'无存储'));const el=document.getElementById('fmList');el.replaceChildren();if(path){el.appendChild(fmRow('..',true,0,path.split('/').slice(0,-1).join('/')));}for(const it of d.items){el.appendChild(fmRow(it.name,!!it.dir,it.size,path?path+'/'+it.name:it.name));}}
 function fmRow(name,dir,size,path){const row=document.createElement('div');const sp=document.createElement('span');sp.textContent=(dir?'[目录] ':'')+name+' ('+size+') ';row.appendChild(sp);const mk=(label,fn)=>{const b=document.createElement('button');b.type='button';b.className='secondary';b.textContent=label;b.onclick=fn;row.appendChild(b);row.appendChild(document.createTextNode(' '));};if(dir){mk('打开',()=>fmList(path));}else{mk('下载',()=>fmDownload(path));mk('编辑',()=>fmEdit(path));}mk('重命名',async()=>{const n=prompt('新名称',name);if(!n)return;fmErr(await fmJson('/api/fs/rename',{method:'POST',body:new URLSearchParams({from:path,to:n})}));fmList(fmCur);});mk('删除',async()=>{if(!confirm('删除 '+name+' ?'))return;fmErr(await fmJson('/api/fs/delete',{method:'POST',body:new URLSearchParams({path:path})}));fmList(fmCur);});return row;}
 async function fmReadAll(path){let off=0;const parts=[];for(;;){const r=await fmApi('/api/fs/read?path='+encodeURIComponent(path)+'&off='+off+'&len=8192');const buf=await r.arrayBuffer();if(buf.byteLength===0)break;parts.push(buf);off+=buf.byteLength;if(buf.byteLength<8192)break;}return new Blob(parts);}
 async function fmDownload(path){const blob=await fmReadAll(path);const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=path.split('/').pop();a.click();}
@@ -1995,6 +2007,7 @@ async function fmEdit(path){const blob=await fmReadAll(path);fmEditPath=path;con
 async function fmWriteAll(path,data){fmErr(await fmJson('/api/fs/write/begin',{method:'POST',body:new URLSearchParams({path:path})}));try{const CH=3000;for(let i=0;i<data.size;i+=CH){fmErr(await fmJson('/api/fs/write/chunk',{method:'POST',body:data.slice(i,i+CH)}));}fmErr(await fmJson('/api/fs/write/finish',{method:'POST'}));}catch(e){await fmJson('/api/fs/write/abort',{method:'POST'}).catch(()=>{});throw e;}}
 async function fmUpload(){const f=document.getElementById('fmFile').files[0];if(!f)return;fmShow('上传中 '+f.name+' ...');try{await fmWriteAll(fmCur?fmCur+'/'+f.name:f.name,f);fmShow('上传完成');fmList(fmCur);}catch(e){fmShow('上传失败: '+e.message);}}
 async function fmSaveText(){try{await fmWriteAll(fmEditPath,new Blob([document.getElementById('fmText').value]));fmCloseText();fmShow('已保存');fmList(fmCur);}catch(e){fmShow('保存失败: '+e.message);}}
+function fmSwitch(){fmCloseText();fmShow('');fmList('');}
 function fmCloseText(){document.getElementById('fmText').hidden=true;document.getElementById('fmTextBtns').hidden=true;}
 async function fmMkdir(){const n=prompt('文件夹名称');if(!n)return;try{fmErr(await fmJson('/api/fs/mkdir',{method:'POST',body:new URLSearchParams({path:fmCur?fmCur+'/'+n:n})}));fmList(fmCur);}catch(e){fmShow('建目录失败: '+e.message);}}
 </script>

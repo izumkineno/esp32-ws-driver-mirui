@@ -3,7 +3,7 @@
 //! task; this module only decodes and pushes frames into it).
 //!
 //! Called once per main-loop iteration after any queued SD action
-//! has been consumed. Streams sectors from `SdBrowser::fs_probe`
+//! has been consumed. Streams bytes from the unified `Storage` facade
 //! through a 16 KiB input window into a `nanomp3-core` decoder under
 //! a strict per-tick budget, resamples to 44100 Hz, runs the DSP
 //! chain, pushes stereo16 words into the audio_out frame queue,
@@ -25,9 +25,8 @@ use alloc::boxed::Box;
 use nanomp3_core::{DecodeError, Decoder, FrameInfo};
 use crate::drivers::audio_out::{self, FRAME_WORDS, I2S_RATE_HZ};
 
-use crate::drivers::sd_card::SdProbe;
-use crate::drivers::sd_fs::{FileCursor, FileRef, Fs};
 use crate::logic::model::{gain_q15_of, shelf_add_q15_of, MonitorHandle};
+use crate::logic::storage::{Storage, StorageCursor, StorageFile};
 use super::sd_browser::SdBrowser;
 
 /// Model/local state codes.
@@ -114,8 +113,8 @@ struct Mp3Player {
     rate_warned: bool,
     input_len: usize,
     input_pos: usize,
-    cursor: Option<FileCursor>,
-    file: Option<FileRef>,
+    cursor: Option<StorageCursor>,
+    file: Option<StorageFile>,
     state: u8,
     frames: u32,
     total_s: u32,
@@ -451,7 +450,7 @@ fn sync(p: &mut Mp3Player, handle: &MonitorHandle) {
 /// `Ok(true)` = bytes arrived, `Ok(false)` = EOF (window drained by
 /// the caller finishes the stream). On `Err` the local state is set
 /// to Error; the caller syncs and returns.
-fn fill_once(p: &mut Mp3Player, fs: &mut Fs, probe: &mut SdProbe) -> Result<bool, ()> {
+fn fill_once(p: &mut Mp3Player, storage: &mut Storage) -> Result<bool, ()> {
     if p.input_pos > 0 {
         let win = p.input_len - p.input_pos;
         if let Some(buf) = p.input_win.as_deref_mut() {
@@ -467,20 +466,19 @@ fn fill_once(p: &mut Mp3Player, fs: &mut Fs, probe: &mut SdProbe) -> Result<bool
         Some(c) => c,
         None => return Ok(false),
     };
-    match fs.fill(probe, cursor) {
+    let Some(buf) = p.input_win.as_deref_mut() else {
+        return Ok(false);
+    };
+    let start = p.input_len;
+    match storage.cursor_read(cursor, &mut buf[start..]) {
         Ok(0) => {
             p.eof = true;
             Ok(false)
         }
         Ok(n) => {
-            let chunk = fs.chunk();
-            let take = n.min(chunk.len()).min(INPUT_WIN - p.input_len);
-            if let Some(buf) = p.input_win.as_deref_mut() {
-                buf[p.input_len..p.input_len + take].copy_from_slice(&chunk[..take]);
-            }
-            p.input_len += take;
-            p.fed_bytes = p.fed_bytes.saturating_add(take as u64);
-            Ok(take > 0)
+            p.input_len += n;
+            p.fed_bytes = p.fed_bytes.saturating_add(n as u64);
+            Ok(n > 0)
         }
         Err(_) => {
             p.state = ST_ERROR;
@@ -631,7 +629,7 @@ fn decode_one(
 }
 
 #[inline(never)]
-pub async fn tick(browser: &mut SdBrowser, handle: &MonitorHandle) {
+pub async fn tick(browser: &mut SdBrowser, storage: &mut Storage, handle: &MonitorHandle) {
     let p = player();
     if p.state == ST_PLAYING && p.last_tick_us > 0 {
         let gap_us = now_us().saturating_sub(p.last_tick_us);
@@ -710,22 +708,25 @@ pub async fn tick(browser: &mut SdBrowser, handle: &MonitorHandle) {
         return;
     }
 
-    // 3. Volume access; reopen (re)starts the stream when the local
-    //    side is finished/error or has no cursor yet.
-    let Some((fs, probe)) = browser.fs_probe() else {
-        if p.state == ST_PLAYING {
-            p.state = ST_ERROR;
-            sync(p, handle);
-            browser.on_card_lost(handle);
-        }
-        return;
-    };
+    // 3. Open/reopen a sequential cursor when needed.
     if p.state == ST_FINISHED || p.state == ST_ERROR || p.cursor.is_none() {
         let file = p.file.expect("checked above");
-        p.cursor = Some(fs.open(&file));
-        reset_stats(p);
-        p.state = ST_PLAYING;
-        sync(p, handle);
+        match storage.open_cursor(&file) {
+            Ok(cursor) => {
+                p.cursor = Some(cursor);
+                reset_stats(p);
+                p.state = ST_PLAYING;
+                sync(p, handle);
+            }
+            Err(_) => {
+                if p.state == ST_PLAYING {
+                    p.state = ST_ERROR;
+                    sync(p, handle);
+                    browser.on_card_lost(storage, handle);
+                }
+                return;
+            }
+        }
     }
 
     // 4/5. Bounded work per tick: up to 16 fills + up to
@@ -742,13 +743,13 @@ pub async fn tick(browser: &mut SdBrowser, handle: &MonitorHandle) {
                 break;
             }
             let ft0 = now_us();
-            match fill_once(p, fs, probe) {
+            match fill_once(p, storage) {
                 Ok(_) => {
                     fills += 1;
                 }
                 Err(()) => {
                     sync(p, handle);
-                    browser.on_card_lost(handle);
+                    browser.on_card_lost(storage, handle);
                     return;
                 }
             }
@@ -819,7 +820,7 @@ pub async fn tick(browser: &mut SdBrowser, handle: &MonitorHandle) {
                     // at the first frame's bitrate. Exact for CBR,
                     // a few percent off for VBR (ID3 bytes included).
                     if let Some(f) = p.file.as_ref() {
-                        let est = (f.size * 8) / (((info.bitrate | 1) as u64) * 1000);
+                        let est = (f.size() * 8) / (((info.bitrate | 1) as u64) * 1000);
                         p.total_s = u32::try_from(est).unwrap_or(u32::MAX);
                     }
                 }
@@ -867,13 +868,13 @@ pub async fn tick(browser: &mut SdBrowser, handle: &MonitorHandle) {
                     break;
                 }
                 let ft0 = now_us();
-                match fill_once(p, fs, probe) {
+                match fill_once(p, storage) {
                     Ok(_) => {
                         fills += 1;
                     }
                     Err(()) => {
                         sync(p, handle);
-                        browser.on_card_lost(handle);
+                        browser.on_card_lost(storage, handle);
                         return;
                     }
                 }

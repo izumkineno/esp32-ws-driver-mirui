@@ -79,6 +79,35 @@ pub fn flash_partition() -> (u32, u32) {
     (0, 0)
 }
 
+/// `(offset, size)` of the `storage` data partition (internal-flash
+/// fallback filesystem) from the same ROM-parsed partition table.
+/// `(0, 0)` when absent or malformed.
+pub fn storage_partition() -> (u32, u32) {
+    const TABLE_OFFSET: u32 = 0x8000;
+    const ENTRY_LEN: usize = 32;
+    let mut buf = [0u8; 1024];
+    if !read_flash(TABLE_OFFSET, &mut buf) {
+        return (0, 0);
+    }
+    for i in 0..buf.len() / ENTRY_LEN {
+        let e = &buf[i * ENTRY_LEN..(i + 1) * ENTRY_LEN];
+        if u16::from_le_bytes([e[0], e[1]]) != 0x50AA {
+            break;
+        }
+        let label = b"storage";
+        let name = &e[12..28];
+        if name.len() >= label.len()
+            && &name[..label.len()] == label
+            && name[label.len()..].iter().all(|&b| b == 0)
+        {
+            let offset = u32::from_le_bytes([e[4], e[5], e[6], e[7]]);
+            let size = u32::from_le_bytes([e[8], e[9], e[10], e[11]]);
+            return (offset, size);
+        }
+    }
+    (0, 0)
+}
+
 fn read_flash(offset: u32, buf: &mut [u8]) -> bool {
     let rc = unsafe {
         esp_hal::rom::spiflash::esp_rom_spiflash_read(
