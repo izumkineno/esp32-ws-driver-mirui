@@ -134,6 +134,34 @@ fn map_sdcard_err(e: &SdCardError) -> SdFail {
     }
 }
 
+/// Cheap raw-SPI card presence check: 80 idle clocks, one CMD0, then
+/// poll at most 32 response bytes at the 400 kHz init clock. A present
+/// card answers with R1 (bit 7 clear) well within that budget; an
+/// empty slot leaves MISO high and costs <1 ms.
+fn card_responds(card: &SdCard<SdSpiDevice, Delay>) -> bool {
+    card.spi(|dev| {
+        dev.set_slow();
+        let mut idle = [0xFFu8; 10];
+        if dev.spi.transfer(&mut idle).is_err() {
+            return false;
+        }
+        const CMD0: [u8; 6] = [0x40, 0, 0, 0, 0, 0x95];
+        if dev.spi.write(&CMD0).is_err() {
+            return false;
+        }
+        let mut resp = [0xFFu8; 1];
+        for _ in 0..32 {
+            if dev.spi.transfer(&mut resp).is_err() {
+                return false;
+            }
+            if resp[0] & 0x80 == 0 {
+                return true;
+            }
+        }
+        false
+    })
+}
+
 /// SD card session over SPI (`embedded_sdmmc::SdCard` as block
 /// device): `probe` acquires the card; `read_sector` serves the
 /// filesystem layer one 512 B block at a time. Re-probing calls
@@ -167,12 +195,23 @@ impl SdProbe {
                 Delay::new(),
                 AcquireOpts {
                     use_crc: false,
+                    // The main loop retries every 5 s; a small retry
+                    // budget keeps a present-but-slow card bounded
+                    // and avoids the default ~5 s blocking acquire.
+                    acquire_retries: 2,
                     ..Default::default()
                 },
             ));
         }
+        // embedded-sdmmc's acquire retries CMD0 internally for
+        // seconds when no card drives MISO. Poll one raw CMD0 with
+        // a short bounded byte budget first so an empty slot costs
+        // <1 ms instead of freezing the single-threaded UI loop.
+        let card = self.card.as_ref().expect("card just set");
+        if !card_responds(card) {
+            return Err(SdFail::NotReady);
+        }
         let total_mib = {
-            let card = self.card.as_ref().expect("card just set");
             card.mark_card_uninit();
             card.spi(|d| d.set_slow());
             let blocks = BlockDevice::num_blocks(card).map_err(|e| map_sdcard_err(&e))?;

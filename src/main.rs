@@ -585,7 +585,7 @@ async fn main(spawner: Spawner) -> ! {
                     sd_fail = Some(crate::drivers::sd_card::SdFail::BlockRead);
                     crate::dlog!("[SD] card lost (liveness check failed)");
                 }
-                last_sd_us = now_us;
+                last_sd_us = esp::board::board_uptime_ns() / 1000;
             }
             if !storage.sd_mounted() && now_us.saturating_sub(last_sd_us) >= 5_000_000 {
                 match storage.ensure_sd_present() {
@@ -606,7 +606,7 @@ async fn main(spawner: Spawner) -> ! {
                         }
                     }
                 }
-                last_sd_us = now_us;
+                last_sd_us = esp::board::board_uptime_ns() / 1000;
             }
             let mv = battery.read_mv();
             let (pct, state) = gauge.update(mv);
