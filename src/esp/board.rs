@@ -131,7 +131,7 @@ pub fn board_uptime_ns() -> u64 {
 /// One-shot PSRAM slice (same pattern as `drivers::wifi`'s private
 /// helper): never freed, zero-filled so any `T: Sized` is sound to
 /// hand out as `&'static mut [T]`. Keeps big buffers out of the
-/// tight 224 KiB internal heap.
+/// tight 263,272 B internal heap.
 pub(crate) fn alloc_psram_slice<T>(len: usize) -> &'static mut [T] {
     let layout = alloc::alloc::Layout::array::<T>(len).expect("layout");
     let ptr = unsafe {
@@ -210,15 +210,19 @@ impl Plugin for PhaseLogPlugin {
 
 /// Single source of the internal heap arena addresses and byte
 /// lengths, in registration order: reclaimed (64 KiB) first, then the
-/// ordinary BSS arena (128 KiB), then the 32 KiB reclaimed D-cache
+/// ordinary BSS arena (164,968 B = 128 KiB + 33,896 B freed by moving
+/// WiFi perf-only IRAM code (24,232 B) and `.data` rodata.cst/switch
+/// tables (9,664 B) to flash), then the 32 KiB reclaimed D-cache
 /// arena (`.dcache_reclaimed_uninit`, ESP_HAL_CONFIG_DATA_CACHE_SIZE
-/// = 32KB). Never create references to the arenas; callers receive
-/// raw pointers only.
+/// = 32KB). Growing BSS_HEAP by the freed 33,896 B keeps the CPU0
+/// stack span at its baseline ~71,192 B (measured pre-resize stack
+/// would have grown to 105,096 B). Never create references to the
+/// arenas; callers receive raw pointers only.
 pub(crate) fn internal_heaps() -> [(*mut u8, usize); 3] {
     #[ram(reclaimed)]
     static mut RECLAIMED_HEAP: core::mem::MaybeUninit<[u32; 64 * 1024 / 4]> =
         core::mem::MaybeUninit::uninit();
-    static mut BSS_HEAP: core::mem::MaybeUninit<[u32; 128 * 1024 / 4]> =
+    static mut BSS_HEAP: core::mem::MaybeUninit<[u32; (128 * 1024 + 33_896) / 4]> =
         core::mem::MaybeUninit::uninit();
     #[link_section = ".dcache_reclaimed_uninit"]
     static mut DCACHE_HEAP: core::mem::MaybeUninit<[u32; 32 * 1024 / 4]> =
@@ -364,8 +368,8 @@ pub fn init(peripherals: Peripherals) -> BoardPeripherals {
 
     // (1) Internal heaps FIRST (plan §4.6a deviation from esp_slint's
     // PSRAM-first order; see module docs). The main region is sized
-    // 128 KiB (224 KiB internal total: 64 KiB reclaimed + 128 KiB BSS
-    // + 32 KiB reclaimed D-cache at 0x3FCF0000..0x3FCF8000) so the
+    // 164,968 B (263,272 B internal total: 64 KiB reclaimed + 164,968 B
+    // BSS + 32 KiB reclaimed D-cache at 0x3FCF0000..0x3FCF8000) so the
     // lazy WiFi bring-up fits: esp-radio needs ~50-60 KiB beyond the
     // ~60 KiB UI baseline.
     // (72/80 KiB were tried first: with the WiFi driver's BSS the
@@ -396,7 +400,9 @@ pub fn init(peripherals: Peripherals) -> BoardPeripherals {
     // (17.3 KiB margin), heap total 192 KiB (boot free ~62 KiB with
     // perf bands resident, post-playback ~33 KiB). Adding the 32 KiB
     // `.dcache_reclaimed_uninit` arena raises total capacity to
-    // 224 KiB without touching the linked span.
+    // 224 KiB without touching the linked span; the later BSS_HEAP
+    // growth by 33,896 B freed bytes (see `internal_heaps`) raises it
+    // to 263,272 B, likewise preserving the stack span.
     // SAFETY: the arenas from `internal_heaps` are exclusively owned by
     // the heap and registered exactly once here, before any allocation.
     for (ptr, len) in internal_heaps() {

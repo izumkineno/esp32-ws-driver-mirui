@@ -10,12 +10,19 @@ rustflags = [
 [env]
 ESP_LOG = "info"
 ESP_HAL_CONFIG_USE_RWTEXT_LD_HOOK = "true"
+# esp-hal placement: keep switch tables (.rodata.cst*) in flash instead of
+# .data/RWDATA, and route perf-only WiFi fast-path code to flash instead of
+# IRAM (.rwtext.wifi). Both free 33,896 B internal SRAM; BSS_HEAP in
+# src/esp/board.rs is grown by that amount so the CPU0 stack reserve
+# is unchanged.
+ESP_HAL_CONFIG_PLACE_SWITCH_TABLES_IN_RAM = "false"
+ESP_HAL_CONFIG_PLACE_WIFI_FAST_PATH_IN_FLASH = "true"
 # Reclaim the low 32 KiB of the 64 KiB D-cache SRAM (esp-hal default
 # is 64KB). Active D-cache moves to 0x3FCF8000..0x3FD00000; the low
 # 0x3FCF0000..0x3FCF8000 becomes the `.dcache_reclaimed_uninit` heap
 # arena registered in src/esp/board.rs.
 ESP_HAL_CONFIG_DATA_CACHE_SIZE = "32KB"
-# Three internal arenas (reclaimed 64K + BSS 128K + D-cache 32K)
+# Three internal arenas (reclaimed 64K + BSS 164,968 B + D-cache 32K)
 # plus the 8 MiB PSRAM region = 4 total; esp-alloc defaults to 3.
 ESP_ALLOC_CONFIG_MAX_REGIONS = "4"
 
