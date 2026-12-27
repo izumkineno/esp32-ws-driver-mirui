@@ -14,7 +14,7 @@ use embassy_time::Timer;
 
 use super::model::{
     MonitorHandle, MonitorSnapshot, PAGE_AUDIO, PAGE_FX, PAGE_LIST, PAGE_MONITOR, PAGE_MP3,
-    PAGE_SD, PAGE_TEXT, PAGE_WIFI,
+    PAGE_SCREEN_TEST, PAGE_SD, PAGE_TEXT, PAGE_WIFI,
 };
 use super::sd_ops::SdRemote;
 
@@ -420,6 +420,7 @@ fn execute(handle: &MonitorHandle, cmd: u32, arg: u32, arg2: u32, arg3: u32, dia
                 PAGE_AUDIO => handle.goto_audio(),
                 PAGE_FX => handle.model.goto_fx(),
                 PAGE_WIFI => handle.model.goto_wifi(),
+                PAGE_SCREEN_TEST => handle.goto_screen_test(),
                 _ => return RESP_ERR,
             }
             RESP_OK

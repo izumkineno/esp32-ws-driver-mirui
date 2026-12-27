@@ -68,6 +68,54 @@ pub const PAGE_AUDIO: u8 = 5;
 pub const PAGE_FX: u8 = 6;
 pub const PAGE_WIFI: u8 = 7;
 pub const PAGE_PERF: u8 = 8;
+pub const PAGE_SCREEN_TEST: u8 = 9;
+
+/// Screen-test sub-page modes (`MonitorModel::screen_mode`).
+pub const SCREEN_MODE_MENU: u8 = 0;
+pub const SCREEN_MODE_DEAD_PIXEL: u8 = 1;
+pub const SCREEN_MODE_TOUCH: u8 = 2;
+pub const SCREEN_MODE_BACKLIGHT: u8 = 3;
+
+/// Dead-pixel colour cycle length (index wraps in model/UI palette).
+pub const DEAD_PIXEL_COLOR_COUNT: u8 = 8;
+
+/// Backlight slider geometry and range (surface px; 5 % steps,
+/// 5 % minimum keeps the panel visible at the lowest setting).
+pub const BACKLIGHT_TRACK_X0: i32 = 48;
+pub const BACKLIGHT_TRACK_X1: i32 = 312;
+pub const BACKLIGHT_MIN_PCT: u8 = 5;
+pub const BACKLIGHT_MAX_PCT: u8 = 100;
+pub const BACKLIGHT_STEP_PCT: u8 = 5;
+
+/// Packed `MonitorModel::screen_ui` layout: bits 0..4 mode, 4..8
+/// dead-pixel palette index, 8..16 backlight duty %, 16..32 touch
+/// repaint revision (16-bit wrap, never 0 after a touch sample).
+pub const SCREEN_UI_DEAD_SHIFT: u32 = 4;
+pub const SCREEN_UI_LIGHT_SHIFT: u32 = 8;
+pub const SCREEN_UI_REV_SHIFT: u32 = 16;
+
+pub fn screen_ui_pack(mode: u8, dead_pixel: u8, backlight_pct: u8, touch_rev: u32) -> u32 {
+    u32::from(mode & 0x0f)
+        | (u32::from(dead_pixel & 0x0f) << SCREEN_UI_DEAD_SHIFT)
+        | (u32::from(backlight_pct) << SCREEN_UI_LIGHT_SHIFT)
+        | ((touch_rev & 0xffff) << SCREEN_UI_REV_SHIFT)
+}
+
+pub fn screen_ui_mode(v: u32) -> u8 {
+    (v & 0x0f) as u8
+}
+
+pub fn screen_ui_dead_pixel(v: u32) -> u8 {
+    ((v >> SCREEN_UI_DEAD_SHIFT) & 0x0f) as u8
+}
+
+pub fn screen_ui_backlight(v: u32) -> u8 {
+    ((v >> SCREEN_UI_LIGHT_SHIFT) & 0xff) as u8
+}
+
+pub fn screen_ui_touch_rev(v: u32) -> u32 {
+    (v >> SCREEN_UI_REV_SHIFT) & 0xffff
+}
 
 /// FX slider track span (surface px; narrower than the gain
 /// slider so rows stay inside the top-row chord).
@@ -325,6 +373,11 @@ pub struct MonitorModel {
     pub perf_ms10: u32,
     #[observe]
     pub perf_ring: bool,
+    /// SCREEN TEST page packed state (see `screen_ui_pack`): mode,
+    /// dead-pixel palette index, backlight PWM duty and touch repaint
+    /// revision. One observed field keeps reactive bindings minimal.
+    #[observe]
+    pub screen_ui: u32,
 }
 
 impl MonitorModel {
@@ -395,6 +448,7 @@ impl MonitorModel {
             perf_fps: 0,
             perf_ms10: 0,
             perf_ring: false,
+            screen_ui: screen_ui_pack(SCREEN_MODE_MENU, 0, BACKLIGHT_MAX_PCT, 0),
         }
     }
 }
@@ -508,6 +562,99 @@ impl MonitorModel {
     pub fn set_perf_stats(&mut self, fps: u32, ms10: u32) {
         self.perf_fps = fps;
         self.perf_ms10 = ms10;
+    }
+
+    /// Open the SCREEN TEST page (list row 3 tap), landing on its menu.
+    pub fn goto_screen_test(&mut self) {
+        self.page = PAGE_SCREEN_TEST;
+        self.screen_ui = screen_ui_pack(
+            SCREEN_MODE_MENU,
+            screen_ui_dead_pixel(self.screen_ui),
+            screen_ui_backlight(self.screen_ui),
+            screen_ui_touch_rev(self.screen_ui),
+        );
+    }
+
+    /// Return from a screen-test sub-page to its menu.
+    pub fn goto_screen_menu(&mut self) {
+        self.screen_ui = screen_ui_pack(
+            SCREEN_MODE_MENU,
+            screen_ui_dead_pixel(self.screen_ui),
+            screen_ui_backlight(self.screen_ui),
+            screen_ui_touch_rev(self.screen_ui),
+        );
+    }
+
+    /// Enter one screen-test sub-page; dead-pixel starts at color 0,
+    /// touch-test clears the touch revision.
+    pub fn enter_screen_mode(&mut self, mode: u8) {
+        let mode = mode.min(SCREEN_MODE_BACKLIGHT);
+        let dead = if mode == SCREEN_MODE_DEAD_PIXEL {
+            0
+        } else {
+            screen_ui_dead_pixel(self.screen_ui)
+        };
+        let rev = if mode == SCREEN_MODE_TOUCH {
+            0
+        } else {
+            screen_ui_touch_rev(self.screen_ui)
+        };
+        self.screen_ui = screen_ui_pack(mode, dead, screen_ui_backlight(self.screen_ui), rev);
+    }
+
+    /// Advance the dead-pixel solid colour cycle.
+    pub fn next_dead_pixel_color(&mut self) {
+        let dead = (screen_ui_dead_pixel(self.screen_ui) + 1) % DEAD_PIXEL_COLOR_COUNT;
+        self.screen_ui = screen_ui_pack(
+            screen_ui_mode(self.screen_ui),
+            dead,
+            screen_ui_backlight(self.screen_ui),
+            screen_ui_touch_rev(self.screen_ui),
+        );
+    }
+
+    /// Set backlight duty from a surface-absolute slider x (5..100 %,
+    /// 5 % steps, clamped; matches `BACKLIGHT_TRACK_*` in paint).
+    pub fn set_backlight_from_x(&mut self, x: i32) {
+        let span = BACKLIGHT_TRACK_X1 - BACKLIGHT_TRACK_X0;
+        let rel = (x - BACKLIGHT_TRACK_X0).clamp(0, span);
+        let steps = i32::from((BACKLIGHT_MAX_PCT - BACKLIGHT_MIN_PCT) / BACKLIGHT_STEP_PCT);
+        let idx = (rel * steps + span / 2) / span;
+        let pct = BACKLIGHT_MIN_PCT + idx as u8 * BACKLIGHT_STEP_PCT;
+        self.screen_ui = screen_ui_pack(
+            screen_ui_mode(self.screen_ui),
+            screen_ui_dead_pixel(self.screen_ui),
+            pct,
+            screen_ui_touch_rev(self.screen_ui),
+        );
+    }
+
+    /// Set backlight duty directly, quantized/clamped to 5..100 % (5 % steps).
+    pub fn set_backlight_pct(&mut self, pct: u8) {
+        let clamped = pct.clamp(BACKLIGHT_MIN_PCT, BACKLIGHT_MAX_PCT);
+        let max_steps = (BACKLIGHT_MAX_PCT - BACKLIGHT_MIN_PCT) / BACKLIGHT_STEP_PCT;
+        let steps = ((clamped - BACKLIGHT_MIN_PCT + BACKLIGHT_STEP_PCT / 2) / BACKLIGHT_STEP_PCT)
+            .min(max_steps);
+        let pct = BACKLIGHT_MIN_PCT + steps * BACKLIGHT_STEP_PCT;
+        self.screen_ui = screen_ui_pack(
+            screen_ui_mode(self.screen_ui),
+            screen_ui_dead_pixel(self.screen_ui),
+            pct,
+            screen_ui_touch_rev(self.screen_ui),
+        );
+    }
+
+    /// Bump the touch-test revision so the screen-test view repaints
+    /// (touch coordinates live in the UI module's CPU0-only state).
+    pub fn screen_touch_tick(&mut self) {
+        let rev = (screen_ui_touch_rev(self.screen_ui) + 1) & 0xffff;
+        let rev = if rev == 0 { 1 } else { rev };
+        self.screen_ui = screen_ui_pack(
+            screen_ui_mode(self.screen_ui),
+            screen_ui_dead_pixel(self.screen_ui),
+            screen_ui_backlight(self.screen_ui),
+            rev,
+        );
     }
 
     /// Queue one WiFi debug action (`WIFI_ACT_*`) for the main loop.
@@ -914,6 +1061,10 @@ impl MonitorHandle {
     pub fn perf_ring(&self) -> bool { self.model.perf_ring() }
     pub fn set_perf_anim(&self, permille: u32) { self.model.set_perf_anim(permille); }
     pub fn set_perf_stats(&self, fps: u32, ms10: u32) { self.model.set_perf_stats(fps, ms10); }
+    pub fn goto_screen_test(&self) { self.model.goto_screen_test(); }
+    pub fn screen_mode(&self) -> u8 { screen_ui_mode(self.model.screen_ui()) }
+    pub fn dead_pixel_idx(&self) -> u8 { screen_ui_dead_pixel(self.model.screen_ui()) }
+    pub fn backlight_pct(&self) -> u8 { screen_ui_backlight(self.model.screen_ui()) }
     pub fn take_sd_action(&self) -> (u32, u32) { let a = self.model.sd_action(); let i = self.model.sd_action_idx(); if a != SD_ACT_NONE { self.model.queue_sd_action(SD_ACT_NONE, 0); } (a, i) }
     pub fn queue_wifi_action(&self, act: u32) { self.model.queue_wifi_action(act); }
     pub fn take_wifi_action(&self) -> u32 { let a = self.model.wifi_action(); if a != WIFI_ACT_NONE { self.model.queue_wifi_action(WIFI_ACT_NONE); } a }

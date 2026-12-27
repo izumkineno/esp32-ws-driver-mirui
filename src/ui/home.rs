@@ -23,7 +23,9 @@ use crate::logic::model::{
 };
 use crate::logic::model::{
     gain_q15_of, AUDIO_TRACK_X0, AUDIO_TRACK_X1, FX_TRACK_X0, FX_TRACK_X1, GAIN_DB_X10_MAX,
-    GAIN_DB_X10_MIN, PAGE_AUDIO, PAGE_FX, PAGE_WIFI, PAGE_PERF, WIFI_ACT_START, WIFI_ACT_STOP,
+    GAIN_DB_X10_MIN, PAGE_AUDIO, PAGE_FX, PAGE_PERF, PAGE_SCREEN_TEST, PAGE_WIFI,
+    SCREEN_MODE_BACKLIGHT, SCREEN_MODE_DEAD_PIXEL, SCREEN_MODE_MENU, SCREEN_MODE_TOUCH,
+    screen_ui_mode, WIFI_ACT_START, WIFI_ACT_STOP,
 };
 use crate::logic::sd_browser::{
     dir_depth, entry_count, entry_kind, entry_name, text_name, text_window, ENTRY_KIND_DIR,
@@ -46,7 +48,9 @@ mod sd;
 mod text_reader;
 mod wifi;
 mod perf;
+mod screen_test;
 use perf::{HomePerfBar, HomePerfQuad, HomePerfStats, quadrant_overlap};
+use screen_test::HomeScreenTest;
 
 use audio::HomeAudio;
 use footer::HomeFooter;
@@ -70,6 +74,7 @@ pub(crate) use sd::home_sd_render;
 pub(crate) use text_reader::home_text_render;
 pub(crate) use wifi::home_wifi_render;
 pub(crate) use perf::{home_perf_bar_render, home_perf_quad_render, home_perf_stats_render, perf_bar_entity, poke_perf_bar};
+pub(crate) use screen_test::{dead_pixel_color, home_screen_test_render};
 
 /// List row pitch (px) and viewport height re-typed for paint math.
 const LIST_ROW_H_PX: i32 = LIST_ROW_H as i32;
@@ -157,6 +162,8 @@ pub(crate) fn build_home(model: model!(MonitorModel)) {
                                 } else if row == 2 {
                                     model.goto_sd();
                                     model.queue_sd_action(SD_ACT_MOUNT, 0);
+                                } else if row == 3 {
+                                    model.goto_screen_test();
                                 } else if row == 5 {
                                     model.goto_fx();
                                 } else if row == 6 {
@@ -435,6 +442,105 @@ pub(crate) fn build_home(model: model!(MonitorModel)) {
                     if model.page() == PAGE_WIFI {
                         model.queue_wifi_action(WIFI_ACT_STOP);
                         model.goto_list();
+                    }
+                }
+                HomeScreenTest (visible: ${ model.page() == PAGE_SCREEN_TEST }, left: 0, top: 0, width: 360, height: 336,
+                    state: ${ if model.page() == PAGE_SCREEN_TEST { Fixed::from_bits(model.screen_ui() as i32) } else { Fixed::ZERO } }
+                ) on Tap {
+                    if model.page() == PAGE_SCREEN_TEST {
+                        let x = event.x.to_int();
+                        let y = event.y.to_int();
+                        let y_local = y - TAP_TOP_INSET;
+                        let mode = screen_ui_mode(model.screen_ui());
+                        if mode == SCREEN_MODE_MENU {
+                            if screen_test::back_hit(x, y_local) {
+                                model.goto_list();
+                            } else if let Some(item) = screen_test::menu_hit(x, y_local) {
+                                if item == 0 {
+                                    model.enter_screen_mode(SCREEN_MODE_DEAD_PIXEL);
+                                } else if item == 1 {
+                                    screen_test::reset_touch_trail();
+                                    model.enter_screen_mode(SCREEN_MODE_TOUCH);
+                                } else {
+                                    model.enter_screen_mode(SCREEN_MODE_BACKLIGHT);
+                                }
+                            }
+                        } else if screen_test::back_hit(x, y_local) {
+                            model.goto_screen_menu();
+                        } else if mode == SCREEN_MODE_DEAD_PIXEL {
+                            model.next_dead_pixel_color();
+                        } else if mode == SCREEN_MODE_TOUCH {
+                            let (tx, ty) = screen_test::touch_local(x, y);
+                            if screen_test::record_touch(tx, ty, false) {
+                                model.screen_touch_tick();
+                            }
+                        } else if mode == SCREEN_MODE_BACKLIGHT {
+                            if screen_test::slider_hit(y_local) {
+                                model.set_backlight_from_x(x);
+                            } else if let Some(pct) = screen_test::light_preset_hit(x, y_local) {
+                                model.set_backlight_pct(pct);
+                            }
+                        }
+                    }
+                } on DragStart {
+                    if model.page() == PAGE_SCREEN_TEST {
+                        let x = event.x.to_int();
+                        let y = event.y.to_int();
+                        let y_local = y - TAP_TOP_INSET;
+                        let mode = screen_ui_mode(model.screen_ui());
+                        if mode == SCREEN_MODE_TOUCH && !screen_test::back_hit(x, y_local) {
+                            let (tx, ty) = screen_test::touch_local(x, y);
+                            if screen_test::record_touch(tx, ty, true) {
+                                model.screen_touch_tick();
+                            }
+                        } else if mode == SCREEN_MODE_BACKLIGHT && screen_test::slider_hit(y_local) {
+                            model.set_backlight_from_x(x);
+                        }
+                    }
+                } on DragMove {
+                    if model.page() == PAGE_SCREEN_TEST {
+                        let x = event.x.to_int();
+                        let y = event.y.to_int();
+                        let y_local = y - TAP_TOP_INSET;
+                        let mode = screen_ui_mode(model.screen_ui());
+                        if mode == SCREEN_MODE_TOUCH {
+                            if screen_test::touch_is_down() && !screen_test::back_hit(x, y_local) {
+                                let (tx, ty) = screen_test::touch_local(x, y);
+                                if screen_test::record_touch(tx, ty, true) {
+                                    model.screen_touch_tick();
+                                }
+                            }
+                        } else if mode == SCREEN_MODE_BACKLIGHT {
+                            model.set_backlight_from_x(x);
+                        }
+                    }
+                } on DragEnd {
+                    if model.page() == PAGE_SCREEN_TEST {
+                        let x = event.x.to_int();
+                        let y = event.y.to_int();
+                        let y_local = y - TAP_TOP_INSET;
+                        let mode = screen_ui_mode(model.screen_ui());
+                        if mode == SCREEN_MODE_TOUCH {
+                            if screen_test::touch_is_down() {
+                                if !screen_test::back_hit(x, y_local) {
+                                    let (tx, ty) = screen_test::touch_local(x, y);
+                                    if screen_test::record_touch(tx, ty, false) {
+                                        model.screen_touch_tick();
+                                    }
+                                } else if screen_test::cancel_touch() {
+                                    model.screen_touch_tick();
+                                }
+                            }
+                        } else if mode == SCREEN_MODE_BACKLIGHT {
+                            model.set_backlight_from_x(x);
+                        }
+                    }
+                } on DragCancel {
+                    if model.page() == PAGE_SCREEN_TEST
+                        && screen_ui_mode(model.screen_ui()) == SCREEN_MODE_TOUCH
+                        && screen_test::cancel_touch()
+                    {
+                        model.screen_touch_tick();
                     }
                 }
             }

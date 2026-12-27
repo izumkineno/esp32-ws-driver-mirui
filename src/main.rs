@@ -196,6 +196,8 @@ async fn main(spawner: Spawner) -> ! {
     let mut perf_frames: u32 = 0;
     let mut perf_window_start_us: u64 = boot_us;
     let mut perf_prev_page: u8 = crate::logic::model::PAGE_LIST;
+    let mut last_backlight_pct: u8 = crate::logic::model::BACKLIGHT_MAX_PCT;
+    let mut last_dead_bg: Option<u8> = None;
     loop {
         // PERF TEST drive (wsesp32-rs forced-refresh口径): on
         // the perf page, advance the wall-clock looping anim
@@ -238,6 +240,37 @@ async fn main(spawner: Spawner) -> ! {
         let result = app.try_step();
         let step_us = (esp::board::board_uptime_ns() / 1000).saturating_sub(step_start_us);
         window_busy_us += step_us;
+        // Apply screen-test side effects after the UI step:
+        // - backlight slider -> LEDC PWM duty (only on change);
+        // - dead-pixel mode -> root backdrop color so the safe-area
+        //   top/bottom bands match the solid colour across the full panel.
+        let want_backlight = handle.backlight_pct();
+        if want_backlight != last_backlight_pct {
+            last_backlight_pct = want_backlight;
+            app.backend.set_backlight(want_backlight);
+        }
+        let dead_bg = if handle.page() == crate::logic::model::PAGE_SCREEN_TEST
+            && handle.screen_mode() == crate::logic::model::SCREEN_MODE_DEAD_PIXEL
+        {
+            Some(handle.dead_pixel_idx())
+        } else {
+            None
+        };
+        if dead_bg != last_dead_bg {
+            last_dead_bg = dead_bg;
+            if let Some(root) = app.root() {
+                let bg = match dead_bg {
+                    Some(idx) => {
+                        mirui::ui::ThemedColor::Raw(crate::ui::home::dead_pixel_color(idx))
+                    }
+                    None => mirui::ui::ThemedColor::Token(mirui::ui::ColorToken::Surface),
+                };
+                if let Some(style) = app.world.get_mut::<mirui::ui::Style>(root) {
+                    style.bg_color = Some(bg);
+                }
+                app.world.invalidate_visual(root);
+            }
+        }
         match result {
             Ok(StepOutcome::Presented) => {
                 if !shrink_done {

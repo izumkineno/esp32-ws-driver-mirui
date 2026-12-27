@@ -1,13 +1,13 @@
 //! HomeList band component + row textures (split from home.rs).
 use super::*;
-/// List row labels (left, right affordance, bright): row 0 is live,
-/// the rest dim placeholders. Shared by the live blit paint and the
-/// one-time texture bake below.
+/// List row labels (left, right affordance, bright). Rows 0/2/3/5/6/7/8
+/// are live; rows 1/4 remain dim placeholders. Shared by the live blit
+/// paint and the one-time texture bake below.
 const LIST_ITEMS: [(&[u8], &[u8], bool); 9] = [
     (b"RESOURCE MONITOR", b">", true),
     (b"BATTERY INFO", b"--", false),
     (b"SD VIEWER", b">", true),
-    (b"POWER", b"--", false),
+    (b"SCREEN TEST", b">", true),
     (b"SYSTEM INFO", b"--", false),
     (b"AUDIO FX", b">", true),
     (b"WIFI DEBUG", b">", true),

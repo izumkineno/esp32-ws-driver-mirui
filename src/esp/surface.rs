@@ -414,6 +414,14 @@ impl BoardSurface {
         }
     }
 
+    /// Directly set the LEDC backlight PWM duty (0..=100 %), used by
+    /// the screen-test backlight slider. `Backlight::set_duty` clamps
+    /// and logs the applied duty/failure; no touch-release cycle runs
+    /// in `poll_event`.
+    pub(crate) fn set_backlight(&mut self, pct: u8) {
+        self.backlight.set_duty(pct);
+    }
+
 
     /// Clears the validity bits of every scan block intersecting
     /// `rect`, word-wise (a rect row spans at most
@@ -640,14 +648,12 @@ impl Surface for BoardSurface {
     /// Coordinates are identity-mapped (panel MADCTL 0x00),
     /// matching the former `map_touch_sample`.
     ///
-    /// Backlight cycle: the module docs name a PointerUp ->
-    /// backlight-cycle policy here, but `poll_event` currently
-    /// contains no `backlight.cycle()` call (the `Backlight` field
-    /// is stored unused; `cycle()` has no caller in this firmware).
-    /// Injected events therefore have nothing to trigger today;
-    /// if a cycle is reintroduced in this function it MUST be
-    /// gated on `!injected` so remote synthetic taps cannot change
-    /// panel brightness.
+    /// Backlight: the `Backlight` field is driven directly by
+    /// `BoardSurface::set_backlight` (screen-test page slider); the
+    /// legacy touch-release `cycle()` path remains unused here. Any
+    /// future tap-to-cycle policy added in `poll_event` MUST be gated
+    /// on `!injected` so remote synthetic taps cannot change panel
+    /// brightness.
     fn poll_event(&mut self) -> Option<InputEvent> {
         let (ev, _injected) = match inject_pop() {
             Some(ev) => (ev, true),
