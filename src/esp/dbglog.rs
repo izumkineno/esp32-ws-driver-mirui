@@ -15,9 +15,11 @@ use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
 pub const CAP: usize = 512;
-pub const SLOT_TEXT: usize = 120;
+/// 144 B fits the 136 B worst-case `[MEMDUMP] start` line with seven
+/// regions and triple 5-digit heap fields.
+pub const SLOT_TEXT: usize = 144;
 /// Stack fallback buffer used while the ring is off/uninitialized.
-pub const STACK_TEXT: usize = 136;
+pub const STACK_TEXT: usize = 144;
 
 /// One ring row. Field order is part of the Wave 2 contract.
 pub struct Slot {
@@ -50,7 +52,7 @@ static CLEARED_BASE: AtomicU32 = AtomicU32::new(0);
 static RING_ON: AtomicBool = AtomicBool::new(true);
 static INIT_DONE: AtomicBool = AtomicBool::new(false);
 
-/// Allocate the ring in PSRAM (512 slots ~66 KiB). Idempotent:
+/// Allocate the ring in PSRAM (512 slots ~78 KiB). Idempotent:
 /// later calls are no-ops. Call once after the PSRAM heap is
 /// registered (from firmware `main`, right after `board::init`).
 pub fn init() {
@@ -243,8 +245,8 @@ pub fn drain_bytes(since: &mut u32, out: &mut [u8]) -> usize {
     let (mut seq, _) = resolve(*since);
     let head = head_seq();
     let mut written = 0usize;
-    // Worst line: 10 (seq) + 1 + 10 (ts) + 1 + 120 + 1 = 143.
-    let mut line = [0u8; 160];
+    // Worst line: 10 (seq) + 1 + 10 (ts) + 1 + 144 + 1 = 167.
+    let mut line = [0u8; 176];
     while seq < head {
         let Some(slot) = slot_at(seq) else { break };
         if slot.seq != seq {

@@ -49,13 +49,17 @@ MEMDUMP_POLL_TIMEOUT_S = 90
 MEMDUMP_DONE = "[MEMDUMP] done "
 MEMDUMP_START = "[MEMDUMP] start "
 MEMDUMP_ERR = "[MEMDUMP] err "
-MEMDUMP_REGION_NAMES = ("dram_data", "dram_wifi", "dram_bss", "dram_noinit", "cpu0_stack", "dram2")
+MEMDUMP_REGION_NAMES = ("dram_data", "dram_wifi", "dram_bss", "dram_noinit",
+                        "cpu0_stack", "dram2", "dram_dcache")
 MEMDUMP_DRAM_LO = 0x3FC88000
 MEMDUMP_DRAM_HI = 0x3FCF0000
+MEMDUMP_DCACHE_LO = 0x3FCF0000
+MEMDUMP_DCACHE_HI = 0x3FD00000
 _MEMDUMP_START_RE = re.compile(
     r"\[MEMDUMP\] start regions=(\d+) ms=(\d+) "
     r"dram2=0x([0-9a-fA-F]{8}),(\d+),(\d+) "
-    r"dram_bss=0x([0-9a-fA-F]{8}),(\d+),(\d+)")
+    r"dram_bss=0x([0-9a-fA-F]{8}),(\d+),(\d+) "
+    r"dram_dcache=0x([0-9a-fA-F]{8}),(\d+),(\d+)")
 _MEMDUMP_DONE_RE = re.compile(r"\[MEMDUMP\] done bytes=(\d+) errors=(\d+)")
 MP3STAT_POLL_TIMEOUT_S = 10
 MP3STAT_MARKER = "[MP3STAT] "
@@ -628,10 +632,11 @@ def _fnv1a32(data):
 
 
 def _parse_memdump_start(start_line):
-    """Parse '[MEMDUMP] start regions=6 ms=<u32> dram2=<addr>,<len>,<free>
-    dram_bss=<addr>,<len>,<free>' (fullmatch). Returns
-    (uptime_ms, heaps) with heaps keyed dram2/dram_bss -> int addr/len/free.
-    Missing/malformed metadata is a legacy/incomplete dump: reject it."""
+    """Parse '[MEMDUMP] start regions=7 ms=<u32> dram2=<addr>,<len>,<free>
+    dram_bss=<addr>,<len>,<free> dram_dcache=<addr>,<len>,<free>' (fullmatch).
+    Returns (uptime_ms, heaps) with heaps keyed dram2/dram_bss/dram_dcache ->
+    int addr/len/free. Missing/malformed metadata is a legacy/incomplete
+    dump: reject it."""
     if start_line is None:
         raise _structured_error({
             "error": "memdump missing [MEMDUMP] start metadata "
@@ -641,7 +646,7 @@ def _parse_memdump_start(start_line):
         raise _structured_error({
             "error": "malformed [MEMDUMP] start line", "stage": "validate",
             "start_line": start_line[:200]})
-    regions, ms, d2a, d2l, d2f, ba, bl, bf = m.groups()
+    regions, ms, d2a, d2l, d2f, ba, bl, bf, dca, dcl, dcf = m.groups()
     if int(regions) != len(MEMDUMP_REGION_NAMES):
         raise _structured_error({
             "error": "memdump start regions=%s, expected %d" %
@@ -650,6 +655,7 @@ def _parse_memdump_start(start_line):
     heaps = {
         "dram2": {"addr": int(d2a, 16), "len": int(d2l), "free": int(d2f)},
         "dram_bss": {"addr": int(ba, 16), "len": int(bl), "free": int(bf)},
+        "dram_dcache": {"addr": int(dca, 16), "len": int(dcl), "free": int(dcf)},
     }
     return int(ms), heaps
 
@@ -670,9 +676,10 @@ def _parse_memdump(data, path, heaps=None, expected_uptime_ms=None):
     uptime_ms, image_start, image_end, heaps and
     regions[{name,addr,len,fnv_ok}] (fnv_ok is True for every region on
     success; a bad FNV fails instead of returning success). Validates the
-    live 6-region schema and both logged heap intervals against it.
+    live 7-region schema and all three logged heap intervals against it.
     Arena sizes/addresses are never hardcoded here: they come from the
-    start line, and only the ESP32-S3 DRAM physical span is fixed."""
+    start line, and only the ESP32-S3 DRAM and reclaimed D-cache physical
+    spans are fixed."""
     def fail(msg, **extra):
         payload = {"error": msg, "stage": "parse", "path": path, "size": len(data)}
         payload.update(extra)
@@ -700,10 +707,13 @@ def _parse_memdump(data, path, heaps=None, expected_uptime_ms=None):
     for name, addr, length in metas:
         if name != "dram_noinit" and length == 0:
             fail("memdump region %r is empty" % name, name=name, addr=addr, len=length)
-        if addr < MEMDUMP_DRAM_LO or addr + length > MEMDUMP_DRAM_HI:
-            fail("memdump region %r [%#x, %#x) outside ESP32-S3 DRAM "
-                 "[%#x, %#x)" % (name, addr, addr + length,
-                                  MEMDUMP_DRAM_LO, MEMDUMP_DRAM_HI),
+        if name == "dram_dcache":
+            lo, hi, kind = MEMDUMP_DCACHE_LO, MEMDUMP_DCACHE_HI, "D-cache SRAM"
+        else:
+            lo, hi, kind = MEMDUMP_DRAM_LO, MEMDUMP_DRAM_HI, "DRAM"
+        if addr < lo or addr + length > hi:
+            fail("memdump region %r [%#x, %#x) outside ESP32-S3 %s "
+                 "[%#x, %#x)" % (name, addr, addr + length, kind, lo, hi),
                  name=name, addr=addr, len=length)
     for i in range(1, 5):
         prev_end = metas[i - 1][1] + metas[i - 1][2]
@@ -716,10 +726,15 @@ def _parse_memdump(data, path, heaps=None, expected_uptime_ms=None):
         fail("memdump dram2 [%#x, %#x) overlaps first five regions ending %#x" %
              (metas[5][1], metas[5][1] + metas[5][2], first_five_end),
              name="dram2", addr=metas[5][1], len=metas[5][2])
+    first_six_end = max(first_five_end, metas[5][1] + metas[5][2])
+    if metas[6][1] < first_six_end:
+        fail("memdump dram_dcache [%#x, %#x) overlaps first six regions ending %#x" %
+             (metas[6][1], metas[6][1] + metas[6][2], first_six_end),
+             name="dram_dcache", addr=metas[6][1], len=metas[6][2])
     if heaps is None:
         fail("memdump missing logged heap metadata (legacy/incomplete dump)")
     clean_heaps = {}
-    for key in ("dram2", "dram_bss"):
+    for key in ("dram2", "dram_bss", "dram_dcache"):
         h = heaps.get(key) if isinstance(heaps, dict) else None
         if not isinstance(h, dict):
             fail("memdump missing logged %s heap triplet" % key, heap=key)
@@ -735,6 +750,12 @@ def _parse_memdump(data, path, heaps=None, expected_uptime_ms=None):
         fail("memdump logged dram2 heap %r does not exactly match dram2 region "
              "[%#x, +%d)" % (clean_heaps["dram2"], metas[5][1], metas[5][2]),
              heap="dram2", **clean_heaps["dram2"])
+    if (clean_heaps["dram_dcache"]["addr"] != metas[6][1]
+            or clean_heaps["dram_dcache"]["len"] != metas[6][2]):
+        fail("memdump logged dram_dcache heap %r does not exactly match "
+             "dram_dcache region [%#x, +%d)" %
+             (clean_heaps["dram_dcache"], metas[6][1], metas[6][2]),
+             heap="dram_dcache", **clean_heaps["dram_dcache"])
     bss_addr, bss_len = metas[2][1], metas[2][2]
     hb = clean_heaps["dram_bss"]
     if hb["addr"] < bss_addr or hb["addr"] + hb["len"] > bss_addr + bss_len:
@@ -1213,23 +1234,26 @@ TOOLS = {
         "cmd mailbox (cmd=memdump), poll the log ring for '[MEMDUMP] done ' "
         "(default timeout 90s), then download the file via the file API (cap "
         "2 MiB, saved as memdump-<timestamp>.bin in the .cache output dir) "
-        "and strictly validate it: '[MEMDUMP] start' metadata (regions=6, ms, "
-        "dram2/dram_bss addr,len,free triplets; legacy firmware without it is "
-        "rejected), '[MEMDUMP] done' bytes/errors (nonzero errors rejected "
-        "before download, bytes must equal file size), header uptime == start "
-        "ms, the exact 6-region schema (dram_data/dram_wifi/dram_bss/"
-        "dram_noinit/cpu0_stack contiguous in ESP32-S3 DRAM, then dram2 "
-        "without overlap; only dram_noinit may be empty), both logged heap "
-        "intervals (dram2 exactly matching its region, dram_bss contained in "
-        "dram_bss), magic/version, exact EOF/truncation and per-region "
-        "FNV-1a32 (a bad checksum fails). Dumps internal SRAM only (no "
-        "PSRAM); requires the SD card present and current firmware (reflash "
-        "legacy builds). The device main loop stays busy writing the dump in "
-        "rolling chunks sampled over time (live state is time-skewed), so "
-        "expect slow replies during the dump. The cached .bin is a private "
+        "and strictly validate it: '[MEMDUMP] start' metadata (regions=7, ms, "
+        "dram2/dram_bss/dram_dcache addr,len,free triplets; legacy firmware "
+        "without it is rejected), '[MEMDUMP] done' bytes/errors (nonzero "
+        "errors rejected before download, bytes must equal file size), header "
+        "uptime == start ms, the exact 7-region schema (dram_data/dram_wifi/"
+        "dram_bss/dram_noinit/cpu0_stack contiguous in ESP32-S3 DRAM, then "
+        "dram2 without overlap, then dram_dcache in the reclaimed D-cache "
+        "span; only dram_noinit may be empty), all three logged heap intervals "
+        "(dram2 and dram_dcache exactly matching their regions, dram_bss "
+        "contained in dram_bss), magic/version, exact EOF/truncation and "
+        "per-region FNV-1a32 (a bad checksum fails). Dumps internal SRAM only "
+        "(no PSRAM); requires the SD card present and current firmware "
+        "(reflash legacy builds). The device main loop stays busy writing the "
+        "dump in rolling chunks sampled over time (live state is time-skewed), "
+        "so expect slow replies during the dump. The cached .bin is a private "
         "full-SRAM snapshot: keep it local, never commit or share it. "
         "Returns JSON with path/size/sha256/uptime_ms/image_start/image_end/"
-        "heaps{dram2,dram_bss:{addr,len,free}}/regions[{name,addr,len,fnv_ok}]/done_line; any validation failure returns isError.",
+        "heaps{dram2,dram_bss,dram_dcache:{addr,len,free}}/"
+        "regions[{name,addr,len,fnv_ok}]/done_line; any validation failure "
+        "returns isError.",
         {"type": "object",
          "properties": {
              "timeout_s": {"type": "integer", "default": 90, "minimum": 1, "maximum": 300,

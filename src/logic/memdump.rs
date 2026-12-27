@@ -17,8 +17,8 @@
 //! Only internal SRAM is dumped (never PSRAM): the continuous
 //! range bracketed by the linker symbols `_data_start` through
 //! `_stack_start_cpu0` (`dram_data`, `dram_wifi`, `dram_bss`,
-//! `dram_noinit`, then `cpu0_stack`), plus `dram2`, the actual
-//! registered reclaimed arena from
+//! `dram_noinit`, then `cpu0_stack`), plus `dram2` and `dram_dcache`,
+//! the reclaimed and D-cache arenas from
 //! `crate::esp::board::internal_heaps()`. The ordinary arena sits
 //! inside `dram_bss` and is not dumped twice.
 
@@ -30,7 +30,7 @@ const CHUNK: usize = 512;
 const INFLIGHT_TIMEOUT_MS: u64 = 2000;
 const FNV_INIT: u32 = 0x811C_9DC5;
 const FNV_PRIME: u32 = 0x0100_0193;
-const REGION_COUNT: usize = 6;
+const REGION_COUNT: usize = 7;
 const HEADER_LEN: usize = 20 * (1 + REGION_COUNT);
 
 extern "C" {
@@ -53,16 +53,30 @@ fn sym_addr(sym: *const u8) -> u32 {
     sym as u32
 }
 
-fn regions(dram2_addr: u32, dram2_len: u32) -> [Region; REGION_COUNT] {
+fn regions(
+    dram2_addr: u32,
+    dram2_len: u32,
+    dcache_addr: u32,
+    dcache_len: u32,
+) -> [Region; REGION_COUNT] {
     let data_start = sym_addr(core::ptr::addr_of!(_data_start));
     let data_end = sym_addr(core::ptr::addr_of!(_data_end));
     let bss_start = sym_addr(core::ptr::addr_of!(_bss_start));
     let bss_end = sym_addr(core::ptr::addr_of!(_bss_end));
     let stack_end = sym_addr(core::ptr::addr_of!(_stack_end_cpu0));
     let stack_start = sym_addr(core::ptr::addr_of!(_stack_start_cpu0));
-    let mut make = |addr: u32, end: u32, name: &[u8]| Region {
+    let make = |addr: u32, end: u32, name: &[u8]| Region {
         addr,
         len: end - addr,
+        name: {
+            let mut n = [0u8; 12];
+            n[..name.len()].copy_from_slice(name);
+            n
+        },
+    };
+    let named = |addr: u32, len: u32, name: &[u8]| Region {
+        addr,
+        len,
         name: {
             let mut n = [0u8; 12];
             n[..name.len()].copy_from_slice(name);
@@ -75,15 +89,8 @@ fn regions(dram2_addr: u32, dram2_len: u32) -> [Region; REGION_COUNT] {
         make(bss_start, bss_end, b"dram_bss"),
         make(bss_end, stack_end, b"dram_noinit"),
         make(stack_end, stack_start, b"cpu0_stack"),
-        Region {
-            addr: dram2_addr,
-            len: dram2_len,
-            name: {
-                let mut n = [0u8; 12];
-                n[..b"dram2".len()].copy_from_slice(b"dram2");
-                n
-            },
-        },
+        named(dram2_addr, dram2_len, b"dram2"),
+        named(dcache_addr, dcache_len, b"dram_dcache"),
     ]
 }
 
@@ -148,8 +155,14 @@ pub struct DumpSession {
 
 impl DumpSession {
     pub fn new() -> Self {
-        let [(reclaimed, r_len), (bss, b_len)] = crate::esp::board::internal_heaps();
-        let regs = regions(reclaimed as u32, r_len as u32);
+        let [(reclaimed, r_len), (bss, b_len), (dcache, d_len)] =
+            crate::esp::board::internal_heaps();
+        let regs = regions(
+            reclaimed as u32,
+            r_len as u32,
+            dcache as u32,
+            d_len as u32,
+        );
         let uptime_ms = now_ms() as u32;
         let mut header = [0u8; HEADER_LEN];
         header[0..4].copy_from_slice(b"MDMP");
@@ -166,8 +179,9 @@ impl DumpSession {
         let stats = esp_alloc::HEAP.stats();
         let dram2_free = stats.region_stats[0].as_ref().unwrap().free;
         let dram_bss_free = stats.region_stats[1].as_ref().unwrap().free;
+        let dram_dcache_free = stats.region_stats[2].as_ref().unwrap().free;
         crate::dlog!(
-            "[MEMDUMP] start regions={} ms={} dram2=0x{:08x},{},{} dram_bss=0x{:08x},{},{}",
+            "[MEMDUMP] start regions={} ms={} dram2=0x{:08x},{},{} dram_bss=0x{:08x},{},{} dram_dcache=0x{:08x},{},{}",
             REGION_COUNT,
             uptime_ms,
             reclaimed as u32,
@@ -175,7 +189,10 @@ impl DumpSession {
             dram2_free,
             bss as u32,
             b_len,
-            dram_bss_free
+            dram_bss_free,
+            dcache as u32,
+            d_len,
+            dram_dcache_free
         );
         Self {
             regions: regs,

@@ -90,13 +90,15 @@ def _fixture_payload(tag, length):
     return bytes(((tag * 41 + j * 13 + 7) & 0xFF) for j in range(length))
 
 def _default_memdump_regions():
-    lengths = [16, 8, 64, 0, 32, 48]
-    names = ["dram_data", "dram_wifi", "dram_bss", "dram_noinit", "cpu0_stack", "dram2"]
+    lengths = [16, 8, 64, 0, 32]
+    names = ["dram_data", "dram_wifi", "dram_bss", "dram_noinit", "cpu0_stack"]
     regions = []
     addr = MEMDUMP_BASE
     for name, length in zip(names, lengths):
         regions.append((name, addr, length))
         addr += length
+    regions.append(("dram2", 0x3FCDB700, 48))
+    regions.append(("dram_dcache", 0x3FCF0000, 32))
     return regions
 
 def _build_memdump(regions, uptime_ms=MEMDUMP_UPTIME_MS, bad_fnv_index=None):
@@ -116,7 +118,7 @@ def _build_memdump(regions, uptime_ms=MEMDUMP_UPTIME_MS, bad_fnv_index=None):
 def _memdump_case(label, regions=None, bad_fnv_index=None, truncate=0, trailing=b"",
                   done_bytes_delta=0, done_errors=0, done_bytes=None,
                   start_ms=None, uptime_ms=MEMDUMP_UPTIME_MS,
-                  bss_heap=None, dram2_heap=None):
+                  bss_heap=None, dram2_heap=None, dram_dcache_heap=None):
     regions = list(regions) if regions is not None else _default_memdump_regions()
     data, metas = _build_memdump(regions, uptime_ms, bad_fnv_index)
     if truncate:
@@ -128,18 +130,23 @@ def _memdump_case(label, regions=None, bad_fnv_index=None, truncate=0, trailing=
     if dram2_heap is None:
         d2 = by_name["dram2"]
         dram2_heap = (d2["addr"], d2["len"], 20)
+    if dram_dcache_heap is None:
+        dc = by_name["dram_dcache"]
+        dram_dcache_heap = (dc["addr"], dc["len"], 20)
     if start_ms is None:
         start_ms = uptime_ms
     if done_bytes is None:
         done_bytes = len(data) + done_bytes_delta
-    start = ("[MEMDUMP] start regions=6 ms=%d dram2=0x%08x,%d,%d dram_bss=0x%08x,%d,%d"
+    start = ("[MEMDUMP] start regions=7 ms=%d dram2=0x%08x,%d,%d dram_bss=0x%08x,%d,%d dram_dcache=0x%08x,%d,%d"
              % (start_ms, dram2_heap[0], dram2_heap[1], dram2_heap[2],
-                bss_heap[0], bss_heap[1], bss_heap[2]))
+                bss_heap[0], bss_heap[1], bss_heap[2],
+                dram_dcache_heap[0], dram_dcache_heap[1], dram_dcache_heap[2]))
     done = "[MEMDUMP] done bytes=%d errors=%d" % (done_bytes, done_errors)
     return {"label": label, "data": data, "metas": metas, "start": start,
             "done": done, "uptime_ms": uptime_ms,
             "heaps": {"dram2": {"addr": dram2_heap[0], "len": dram2_heap[1], "free": dram2_heap[2]},
-                      "dram_bss": {"addr": bss_heap[0], "len": bss_heap[1], "free": bss_heap[2]}}}
+                      "dram_bss": {"addr": bss_heap[0], "len": bss_heap[1], "free": bss_heap[2]},
+                      "dram_dcache": {"addr": dram_dcache_heap[0], "len": dram_dcache_heap[1], "free": dram_dcache_heap[2]}}}
 
 def _set_memdump_case(case):
     memdump_state["data"] = case["data"]
@@ -589,13 +596,17 @@ def main():
         _base_regions = _default_memdump_regions()
         _bss_addr = _base_regions[2][1]
         _dram2_addr = _base_regions[5][1]
-        _old_regions = _base_regions[:5] + [("dram2", 0x3FF80000, 48)]
+        _dcache_addr = _base_regions[6][1]
+        _old_regions = (_base_regions[:5]
+                        + [("dram2", 0x3FF80000, 48), _base_regions[6]])
         _overlap_regions = list(_base_regions)
         _overlap_regions[1] = ("dram_wifi", _base_regions[1][1] - 4, _base_regions[1][2])
         _missing_regions = _base_regions[:4] + _base_regions[5:]
         _swapped_regions = list(_base_regions)
         _swapped_regions[0] = ("dram_wifi", _base_regions[0][1], _base_regions[0][2])
         _swapped_regions[1] = ("dram_data", _base_regions[1][1], _base_regions[1][2])
+        _dcache_outside_regions = list(_base_regions)
+        _dcache_outside_regions[6] = ("dram_dcache", _base_regions[0][1], 32)
 
         error_cases = [
             _memdump_case("old address 0x3FF80000 with valid FNV", regions=_old_regions),
@@ -603,6 +614,10 @@ def main():
             _memdump_case("missing region", regions=_missing_regions),
             _memdump_case("wrong heap interval", bss_heap=(_bss_addr + 48, 32, 12)),
             _memdump_case("wrong dram2 heap triplet", dram2_heap=(_dram2_addr + 4, 48, 20)),
+            _memdump_case("wrong dram_dcache heap triplet",
+                          dram_dcache_heap=(_dcache_addr + 4, 32, 20)),
+            _memdump_case("dram_dcache outside cache span",
+                          regions=_dcache_outside_regions),
             _memdump_case("swapped region names", regions=_swapped_regions),
             _memdump_case("heap free exceeds len", dram2_heap=(_dram2_addr, 48, 49)),
             _memdump_case("bad FNV", bad_fnv_index=2),

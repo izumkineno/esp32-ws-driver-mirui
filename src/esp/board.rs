@@ -131,7 +131,7 @@ pub fn board_uptime_ns() -> u64 {
 /// One-shot PSRAM slice (same pattern as `drivers::wifi`'s private
 /// helper): never freed, zero-filled so any `T: Sized` is sound to
 /// hand out as `&'static mut [T]`. Keeps big buffers out of the
-/// tight 192 KiB internal heap.
+/// tight 224 KiB internal heap.
 pub(crate) fn alloc_psram_slice<T>(len: usize) -> &'static mut [T] {
     let layout = alloc::alloc::Layout::array::<T>(len).expect("layout");
     let ptr = unsafe {
@@ -210,13 +210,18 @@ impl Plugin for PhaseLogPlugin {
 
 /// Single source of the internal heap arena addresses and byte
 /// lengths, in registration order: reclaimed (64 KiB) first, then the
-/// ordinary BSS arena (128 KiB). Never create references to the arenas;
-/// callers receive raw pointers only.
-pub(crate) fn internal_heaps() -> [(*mut u8, usize); 2] {
+/// ordinary BSS arena (128 KiB), then the 32 KiB reclaimed D-cache
+/// arena (`.dcache_reclaimed_uninit`, ESP_HAL_CONFIG_DATA_CACHE_SIZE
+/// = 32KB). Never create references to the arenas; callers receive
+/// raw pointers only.
+pub(crate) fn internal_heaps() -> [(*mut u8, usize); 3] {
     #[ram(reclaimed)]
     static mut RECLAIMED_HEAP: core::mem::MaybeUninit<[u32; 64 * 1024 / 4]> =
         core::mem::MaybeUninit::uninit();
     static mut BSS_HEAP: core::mem::MaybeUninit<[u32; 128 * 1024 / 4]> =
+        core::mem::MaybeUninit::uninit();
+    #[link_section = ".dcache_reclaimed_uninit"]
+    static mut DCACHE_HEAP: core::mem::MaybeUninit<[u32; 32 * 1024 / 4]> =
         core::mem::MaybeUninit::uninit();
 
     const fn parts<const N: usize>(
@@ -228,6 +233,7 @@ pub(crate) fn internal_heaps() -> [(*mut u8, usize); 2] {
     [
         parts(core::ptr::addr_of_mut!(RECLAIMED_HEAP)),
         parts(core::ptr::addr_of_mut!(BSS_HEAP)),
+        parts(core::ptr::addr_of_mut!(DCACHE_HEAP)),
     ]
 }
 extern "C" {
@@ -239,8 +245,9 @@ extern "C" {
 /// Non-heap internal SRAM linked between `_data_start` and
 /// `_stack_start_cpu0`: data/wifi/BSS statics, alignment padding and
 /// the CPU0 stack reservation, excluding the ordinary BSS heap arena
-/// inside that span. The reclaimed arena sits outside the span and
-/// is heap, so managed internal SRAM is this value plus heap used.
+/// inside that span. The reclaimed and D-cache arenas sit outside the
+/// span and are heap, so managed internal SRAM is this value plus heap
+/// used.
 pub(crate) fn sram_nonheap_bytes() -> u32 {
     let stack_top = core::ptr::addr_of!(_stack_start_cpu0) as u32;
     let data_start = core::ptr::addr_of!(_data_start) as u32;
@@ -357,9 +364,10 @@ pub fn init(peripherals: Peripherals) -> BoardPeripherals {
 
     // (1) Internal heaps FIRST (plan §4.6a deviation from esp_slint's
     // PSRAM-first order; see module docs). The main region is sized
-    // 128 KiB (192 KiB internal total: 64 KiB reclaimed + 128 KiB BSS)
-    // so the lazy WiFi bring-up fits: esp-radio needs ~50-60 KiB
-    // beyond the ~60 KiB UI baseline.
+    // 128 KiB (224 KiB internal total: 64 KiB reclaimed + 128 KiB BSS
+    // + 32 KiB reclaimed D-cache at 0x3FCF0000..0x3FCF8000) so the
+    // lazy WiFi bring-up fits: esp-radio needs ~50-60 KiB beyond the
+    // ~60 KiB UI baseline.
     // (72/80 KiB were tried first: with the WiFi driver's BSS the
     // main stack fell under esp-hal's 8 KiB assert / boot-guard
     // write; HTTP+DHCP buffers live in PSRAM for the same reason.)
@@ -384,9 +392,11 @@ pub fn init(peripherals: Peripherals) -> BoardPeripherals {
     // the 341760 B dram_seg pool at all. Tiers stay opt-in build
     // features (default off, empty rwtext hook); enabling BASE
     // requires arena <=104 KiB + post-torture re-verification.
-    // Geometry: span 71464 B, peak 54108 B (17.3 KiB margin),
-    // heap total 192 KiB (boot free ~62 KiB with perf bands
-    // resident, post-playback ~33 KiB).
+    // Geometry before the D-cache reclaim: span 71464 B, peak 54108 B
+    // (17.3 KiB margin), heap total 192 KiB (boot free ~62 KiB with
+    // perf bands resident, post-playback ~33 KiB). Adding the 32 KiB
+    // `.dcache_reclaimed_uninit` arena raises total capacity to
+    // 224 KiB without touching the linked span.
     // SAFETY: the arenas from `internal_heaps` are exclusively owned by
     // the heap and registered exactly once here, before any allocation.
     for (ptr, len) in internal_heaps() {

@@ -10,6 +10,14 @@ rustflags = [
 [env]
 ESP_LOG = "info"
 ESP_HAL_CONFIG_USE_RWTEXT_LD_HOOK = "true"
+# Reclaim the low 32 KiB of the 64 KiB D-cache SRAM (esp-hal default
+# is 64KB). Active D-cache moves to 0x3FCF8000..0x3FD00000; the low
+# 0x3FCF0000..0x3FCF8000 becomes the `.dcache_reclaimed_uninit` heap
+# arena registered in src/esp/board.rs.
+ESP_HAL_CONFIG_DATA_CACHE_SIZE = "32KB"
+# Three internal arenas (reclaimed 64K + BSS 128K + D-cache 32K)
+# plus the 8 MiB PSRAM region = 4 total; esp-alloc defaults to 3.
+ESP_ALLOC_CONFIG_MAX_REGIONS = "4"
 
 [unstable]
 build-std = ["core", "alloc"]
