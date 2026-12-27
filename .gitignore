@@ -4,3 +4,4 @@ tools/mcp-debug/.cache/
 temp
 __pycache__
 tools/mcp-debug/mcp.local.json
+tools/openocd-mcp/

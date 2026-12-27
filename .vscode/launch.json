@@ -1,0 +1,16 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "ESP32-S3 Builtin JTAG (attach)",
+      "type": "cortex-debug",
+      "request": "attach",
+      "configFiles": [
+        "board/esp32s3-builtin.cfg",
+        ".vscode/esp32s3-openocd-extra.cfg"
+      ],
+      "executable": "${workspaceFolder}/target/xtensa-esp32s3-none-elf/release/esp32-ws-driver-mirui",
+      "cwd": "${workspaceFolder}"
+    }
+  ]
+}

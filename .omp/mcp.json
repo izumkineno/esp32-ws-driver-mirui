@@ -4,8 +4,27 @@
     "mirui-debug": {
       "type": "stdio",
       "command": "python",
-      "args": ["tools/mcp-debug/server.py"],
-      "env": {"MIRUI_DEBUG_HOSTS": "http://192.168.1.4"}
+      "args": [
+        "tools/mcp-debug/server.py"
+      ],
+      "env": {
+        "MIRUI_DEBUG_HOSTS": "http://192.168.1.7"
+      }
+    },
+    "openocd-mcp": {
+      "type": "stdio",
+      "command": "uv",
+      "args": [
+        "run",
+        "--directory",
+        "tools/openocd-mcp",
+        "openocd-mcp"
+      ],
+      "env": {
+        "OPENOCD_PATH": "C:/Espressif/tools/openocd-esp32/v0.12.0-esp32-20250422/openocd-esp32/bin/openocd.exe",
+        "GDB_PATH": "C:/Espressif/tools/xtensa-esp-elf-gdb/16.2_20250324/xtensa-esp-elf-gdb/bin/xtensa-esp32s3-elf-gdb.exe",
+        "OPENOCD_SCRIPTS": "C:/Espressif/tools/openocd-esp32/v0.12.0-esp32-20250422/openocd-esp32/share/openocd/scripts"
+      }
     }
   }
 }
