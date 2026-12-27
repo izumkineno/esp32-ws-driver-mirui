@@ -2,9 +2,11 @@
 
 Standalone ESP32-S3 firmware (mirui-core) for the Waveshare
 ESP32-S3-Touch-LCD-1.85C (360x360 ST77916/CST816S). It boots into
-a Doro desk-clock home page (`PAGE_CLOCK`): NTP-synced time, an
-animated Doro sprite loaded from the SD card, and a tap-to-focus
-large Doro with speech bubbles (8 s auto-return). Swipe right to
+a Doro desk-clock home page (`PAGE_CLOCK`): time polled live
+from the PCF85063A RTC and NTP-calibrated (UTC+8) once WiFi is
+up, an animated Doro sprite loaded from the SD card, and a
+tap-to-focus large Doro with speech bubbles (8 s auto-return).
+Swipe right to
 reach the function list (including the resource monitor page:
 dual CPU, heap, PSRAM, flash, SD card, battery); swipe left, or
 tap the `< DORO` list header, to return to the clock. All UI
@@ -14,16 +16,17 @@ card, built-in Doro midnight defaults otherwise).
 Strict layering (each concern in its own folder):
 
 - `src/drivers/` — device drivers: `display` (ST77916 QSPI),
-  `touch` (CST816S), `backlight` (LEDC), `sd_card` (1-bit SDMMC
-  bitbang probe).
+  `touch` (CST816S), `rtc` (PCF85063A), `backlight` (LEDC),
+  `sd_card` (1-bit SDMMC bitbang probe).
 - `src/esp/` — ESP32-S3 platform glue: `board` (peripheral/heap/
   PSRAM init), `surface` (mirui Surface binding the drivers),
   `power` (battery ADC + flash partition table via ROM).
 - `src/logic/` — application logic: `model` (snapshot + mirui
   model/handle), `monitor` (pure calculations: CPU busy %,
-  battery charge curve and trend gauge), `time_sync` (NTP
-  auto-sync, UTC+8), `doro` (DORO.BIN loader + frame animation
-  state machine), `theme_cfg` (`THEME.CFG` palette loader).
+  battery charge curve and trend gauge), `time_sync` (RTC 10 Hz
+  clock source + NTP auto-sync/write-back, UTC+8), `doro` (DORO.BIN loader +
+  frame animation state machine), `theme_cfg` (`THEME.CFG`
+  palette loader).
 - `src/ui/` — presentation: `pages/clock` (Doro desk-clock page),
   `home` (paint-only list + monitor pages), `theme` (palette ->
   mirui Theme), `text` (5x7 bitmap glyphs), `mod` (install/font).
@@ -41,7 +44,13 @@ firmware partition size from the ESP partition table.
 
 Clock/theme notes: WiFi starts automatically at boot so NTP can
 sync (UTC+8; servers are tried in order, refresh failures keep
-the last synced anchor). The Doro animation pack and the theme
+the last anchor). The PCF85063A RTC is the live clock source:
+`time_sync::service` polls it every 100 ms while running (the
+header pill shows `RTC` until NTP syncs, then `NTP OK`), and
+every NTP sync writes UTC back to the chip; if RTC polling
+fails, the clock falls back to monotonic extrapolation from the
+last anchor. The Doro animation
+pack and the theme
 file live on the SD card as `/DORO/DORO.BIN` and `/THEME.CFG`;
 missing or invalid assets fall back to a procedural placeholder
 and the built-in palette (`tools/doro/THEME.CFG.example` lists

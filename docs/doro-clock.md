@@ -25,7 +25,7 @@
 - 离开时钟页时聚焦/气泡/帧状态复位。`DORO.BIN` 未加载（缺文件或
   校验失败）时绘制程序化占位图，交互状态机照常运行。
 
-状态行（始终显示）：NTP 状态药丸（`NTP OK` / `SYNCING` / `OFFLINE`）
+状态行（始终显示）：时间状态药丸（`NTP OK` / `RTC` / `SYNCING` / `OFFLINE`）
 + 电池图标与百分比；已同步时另显示日期（如 `SUN 27 DEC`）。
 
 ## DORO.BIN 格式
@@ -99,16 +99,19 @@ code=4 同样算失败）。每挂载周期只尝试一次，`doro_reload` 或�
 `[THEME] read failed code=<n>, defaults`（读失败）。换卡或
 `theme_reload` 后重新解析并替换当前主题；未挂载时保持当前主题。
 
-## NTP 同步
+## NTP 与 RTC 计时
 
 固件启动即自动拉起 WiFi（`WIFI_ACT_START`），STA 就绪后按顺序尝试
 `ntp.aliyun.com`、`ntp1.aliyun.com`、`pool.ntp.org`、
 `time.cloudflare.com`、`ntp.ntsc.ac.cn`（DNS + UDP/123，约 4 s/5 s
 超时，校验长度/模式/stratum 后取 transmit 时间戳）。状态机：
-`OFFLINE(0)`（无链路/无配置/尚无锚点）→ `SYNCING(1)`（尝试中）→
-`SYNCED(2)`（已锚定，之后每小时刷新；刷新失败保留旧锚点继续走时）。
-时钟为 UTC+8；未同步时时钟页显示 `--:--`。成功同步日志
-`[NTP] synced unix=<u32>`，失败日志 `[NTP] sync failed`。
+`OFFLINE(0)`（无有效时间）→ `SYNCING(1)`（等待 NTP）→ `RTC(3)`（RTC
+有效，NTP 待同步）→ `SYNCED(2)`（NTP 已校准，每小时刷新；刷新失败保留
+旧锚点继续走时）。RTC 是常态计时源：`service()` 每 100 ms 读取一次
+PCF85063A，并把 RTC 的 UTC+8 时间发布到时钟页；每次 NTP 同步成功后会把
+UTC 写回 RTC。若 RTC 读取失败，时钟退回用单调毫秒锚点推算。时钟为
+UTC+8；无有效时间时显示 `--:--`。成功同步日志 `[NTP] synced unix=<u32>`，
+RTC 写回日志 `[RTC] set ...`，失败日志 `[NTP] sync failed`。
 
 ## MCP 工具与状态字段
 
@@ -125,5 +128,5 @@ code=4 同样算失败）。每挂载周期只尝试一次，`doro_reload` 或�
 JSON `{ok, remote, bytes, reloaded, log}`：`ok` 表示上传本身成功，
 `log` 是命中的设备日志行（本身可能是失败行，须据此判读）。
 
-`debug_status` 新增字段：`ntp_state`（0/1/2）、`doro_ready`（0/1，
+`debug_status` 新增字段：`ntp_state`（0/1/2/3）、`doro_ready`（0/1，
 DORO.BIN 是否已加载）、`theme_loaded`（0/1，主题是否已完成首次解析）。

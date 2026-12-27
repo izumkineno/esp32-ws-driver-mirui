@@ -192,8 +192,9 @@ pub(crate) fn clock_background_render(
 }
 
 /// Clock header band (top strip, local center x=70): NTP pill +
-/// battery shell status row, plus the synced date line below it
-/// (scale 2 at y=28 in default form, scale 1 at y=26 in focus).
+/// battery shell status row, plus the date line below it
+/// (valid time only; scale 2 at y=28 in default form, scale
+/// 1 at y=26 in focus).
 /// `ClockBackground` paints under it (no fill here).
 #[component]
 #[derive(Default)]
@@ -222,11 +223,12 @@ pub(crate) fn clock_header_render(
     let day = u32::from(clock_ui_day(clock_v));
     let weekday = clock_ui_weekday(clock_v);
     let ntp = clock_ui_ntp(clock_v);
-    let synced = ntp == NTP_SYNCED;
+    let valid = ntp == NTP_SYNCED || ntp == NTP_RTC;
 
     // Status row (local y=4, h=16): NTP pill + 8px gap + battery.
     let (ntp_label, ntp_color): (&[u8], Color) = match ntp {
         NTP_SYNCED => (b"NTP OK", p.success),
+        NTP_RTC => (b"RTC", p.primary),
         NTP_SYNCING => (b"SYNCING", p.warning),
         _ => (b"OFFLINE", p.muted),
     };
@@ -259,8 +261,8 @@ pub(crate) fn clock_header_render(
     }
     c.stamp(shell_x + 23, 8, pct_buf.as_bytes(), 1, p.text);
 
-    // Date line (synced only): weekday + day + month.
-    if synced {
+    // Date line (valid time only): weekday + day + month.
+    if valid {
         let mut date = NumBuf::new();
         for &b in WEEKDAYS[(weekday as usize) % WEEKDAYS.len()].iter() {
             date.push_byte(b);
@@ -387,8 +389,9 @@ pub(crate) fn clock_big_render(
     let clock_v = big.clock_hm.to_bits() as u32;
     let hour = u32::from(clock_ui_hour(clock_v));
     let minute = u32::from(clock_ui_minute(clock_v));
-    let synced = clock_ui_ntp(clock_v) == NTP_SYNCED;
-    if synced {
+    let ntp = clock_ui_ntp(clock_v);
+    let valid = ntp == NTP_SYNCED || ntp == NTP_RTC;
+    if valid {
         let mut hm = NumBuf::new();
         push_two(&mut hm, hour);
         hm.push_byte(b':');
@@ -421,11 +424,12 @@ pub(crate) fn clock_focus_time_render(
     let hour = u32::from(clock_ui_hour(clock_v));
     let minute = u32::from(clock_ui_minute(clock_v));
     let second = u32::from(clock_ui_second(clock_v));
-    let synced = clock_ui_ntp(clock_v) == NTP_SYNCED;
+    let ntp = clock_ui_ntp(clock_v);
+    let valid = ntp == NTP_SYNCED || ntp == NTP_RTC;
     // Mini clock: HH:MM scale 3 + :SS scale 1, 4px gap.
     let mut hm = NumBuf::new();
     let mut sec = NumBuf::new();
-    if synced {
+    if valid {
         push_two(&mut hm, hour);
         hm.push_byte(b':');
         push_two(&mut hm, minute);

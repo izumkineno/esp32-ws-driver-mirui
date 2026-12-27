@@ -11,7 +11,7 @@
 
 | 工具 | 参数 | 说明 |
 |---|---|---|
-| `debug_status` | — | 设备快照 JSON：state/ssid/ip/page、heap/psram、cpu0/cpu1、SD、battery、mp3、log ring seq、`ntp_state`（0=offline/1=syncing/2=synced）、`doro_ready`、`theme_loaded`（容忍缺字段） |
+| `debug_status` | — | 设备快照 JSON：state/ssid/ip/page、heap/psram、cpu0/cpu1、SD、battery、mp3、log ring seq、`ntp_state`（0=offline/1=syncing/2=synced/3=RTC 计时中）、`doro_ready`、`theme_loaded`（容忍缺字段） |
 | `debug_logs` | `since?` `tag?` `contains?` `max_lines?=200` | 拉日志环。无 `since` 时续拉会话游标 `last_seq`；gap（since 已被覆盖/清除）时结果明示并从最老可用 seq 续拉。`tag`/`contains` 为客户端过滤，游标仍推进 |
 | `debug_cmd` | `cmd∈page\|mp3\|ap\|loglevel\|clearlog\|memdump\|diag\|mp3stat\|doro_reload\|theme_reload`，`arg?` | 白名单校验在 PC 侧先行，不合规不发请求；`POST /api/debug/cmd` 表单（`memdump` 一般应使用专用工具 `debug_memdump`） |
 | `debug_restart` | `confirm:true`（必填），`force?` | `confirm!=true` 直接报错不发请求；`POST /api/debug/reboot`，409 busy_mp3 转为错误文本 |

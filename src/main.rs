@@ -67,6 +67,7 @@ async fn main(spawner: Spawner) -> ! {
     // bring the log ring up at the earliest safe point so boot
     // logs from here on are captured for the Wave 2 HTTP pull.
     esp::dbglog::init();
+    logic::time_sync::init();
     let flush = board_parts.flush;
     crate::dlog!(
         "[INFO][{}] BOOT heap_total={} psram_total={} bytes",

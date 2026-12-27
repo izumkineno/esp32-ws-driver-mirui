@@ -75,10 +75,13 @@ pub const PAGE_CLOCK: u8 = 12;
 /// Bluetooth LE scan/connect page (list row 9 tap).
 pub const PAGE_BLE: u8 = 13;
 
-/// NTP sync states packed into `clock_ui` bits 29..31.
+/// Clock time-source states packed into `clock_ui` bits 29..31:
+/// 0 = offline (no valid time), 1 = syncing, 2 = NTP synced,
+/// 3 = RTC seeded (valid RTC time, NTP sync pending).
 pub const NTP_OFFLINE: u8 = 0;
 pub const NTP_SYNCING: u8 = 1;
 pub const NTP_SYNCED: u8 = 2;
+pub const NTP_RTC: u8 = 3;
 
 /// Doro actions queued by the UI (`queue_doro_action`) and
 /// consumed by the Doro runtime (`take_doro_action`).

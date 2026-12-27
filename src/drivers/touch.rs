@@ -1,10 +1,12 @@
 //! CST816S single-point capacitive touch driver + CPU1 sampler.
 //!
 //! Hardware dependencies: CST816S controller at I2C address 0x15 on the
-//! shared I2C0 bus (pins + reset pulse sequenced in `board.rs`); TP_INT
-//! held as a pulled-up `Input` (currently polled reads only — the line is
-//! kept owned for a future ISR-driven follow-up, plan §6 (1)).
-//! Construct only AFTER the EXIO_PIN1 touch-reset pulse (board.rs).
+//! shared I2C0 bus (`crate::esp::i2c_bus`, spinlock-serialized with the
+//! PCF85063A RTC on CPU0; pins + reset pulse sequenced in `board.rs`);
+//! TP_INT held as a pulled-up `Input` (currently polled reads only —
+//! the line is kept owned for a future ISR-driven follow-up, plan §6 (1)).
+//! Construct only AFTER the EXIO_PIN1 touch-reset pulse (board.rs) and
+//! after the shared bus is installed (board.rs does both, in order).
 //!
 //! Porting notes (migration): the wire protocol below is controller-
 //! specific; [`TouchSampler`] is the cross-core edge-detect layer
@@ -14,8 +16,7 @@
 
 use esp_hal::{
     gpio::{Input, InputConfig, InputPin, Pull},
-    i2c::master::{Error as I2cError, I2c},
-    Blocking,
+    i2c::master::Error as I2cError,
 };
 use core::{
     cell::UnsafeCell,
@@ -43,7 +44,6 @@ pub struct TouchPoint {
 }
 
 pub struct Cst816Touch<'d> {
-    i2c: I2c<'d, Blocking>,
     interrupt: Input<'d>,
 }
 
@@ -51,27 +51,22 @@ impl<'d> Cst816Touch<'d> {
     /// Creates a CST816S driver after the controller reset pulse is
     /// complete. Verifies the chip ID (reg 0xA7) and disables auto-sleep
     /// (reg 0xFE), mirroring esp_slint `touch/mod.rs:37-43` and the
-    /// ESP-IDF driver it follows.
-    pub fn new(
-        mut i2c: I2c<'d, Blocking>,
-        interrupt_pin: impl InputPin + 'd,
-    ) -> Result<Self, I2cError> {
+    /// ESP-IDF driver it follows. Transfers go through the shared bus,
+    /// which must already be installed by `board::init`.
+    pub fn new(interrupt_pin: impl InputPin + 'd) -> Result<Self, I2cError> {
         let mut chip_id = [0u8; 1];
-        i2c.write_read(CST816S_ADDRESS, &[CHIP_ID_REG], &mut chip_id)?;
+        crate::esp::i2c_bus::write_read(CST816S_ADDRESS, &[CHIP_ID_REG], &mut chip_id)?;
         crate::dlog!(
             "[DEBUG][{}] TOUCH: CST816S chip id=0x{:02X}",
             module_path!(),
             chip_id[0]
         );
-        i2c.write(CST816S_ADDRESS, &[AUTO_SLEEP_REG, 1])?;
+        crate::esp::i2c_bus::write(CST816S_ADDRESS, &[AUTO_SLEEP_REG, 1])?;
         crate::dlog!("[INFO][{}] TOUCH: automatic sleep disabled", module_path!());
 
         let interrupt = Input::new(interrupt_pin, InputConfig::default().with_pull(Pull::Up));
 
-        Ok(Self {
-            i2c,
-            interrupt,
-        })
+        Ok(Self { interrupt })
     }
 
     /// Reads the first CST816S contact, if one is currently present.
@@ -86,8 +81,7 @@ impl<'d> Cst816Touch<'d> {
     /// distinct out-of-range signal (accepted for now).
     pub fn read(&mut self) -> Result<Option<TouchPoint>, I2cError> {
         let mut data = [0u8; 5];
-        self.i2c
-            .write_read(CST816S_ADDRESS, &[DATA_START_REG], &mut data)?;
+        crate::esp::i2c_bus::write_read(CST816S_ADDRESS, &[DATA_START_REG], &mut data)?;
 
         let point_count = data[0].min(POINT_NUM_MAX);
         if point_count == 0 {

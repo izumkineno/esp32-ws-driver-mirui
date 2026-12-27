@@ -6,10 +6,14 @@
 //! - ST77916 LCD QSPI: CS=GPIO21, SCK=GPIO40, SDA0..3=GPIO46/45/42/41
 //!   (TE=GPIO18 intentionally unused — esp_slint's display driver has no
 //!   TE at all; a 1 Hz dashboard needs no tearing-effect sync).
-//! - CST816S touch: I2C0 on GPIO10 (SCL) / GPIO11 (SDA) at 0x15,
-//!   TP_INT=GPIO4, TP_RST=TCA9554 EXIO_PIN1.
+//! - CST816S touch: TP_INT=GPIO4, TP_RST=TCA9554 EXIO_PIN1; runtime
+//!   I2C via the shared bus (below) at 0x15.
 //! - TCA9554PWR expander at 0x20: EXIO_PIN2 = LCD reset, EXIO_PIN1 = touch
-//!   reset (shared I2C0 bus, used only during boot sequencing here).
+//!   reset (boot sequencing only, via the local I2C handle here).
+//! - Shared I2C0 bus (`esp::i2c_bus`): GPIO10 (SCL) / GPIO11 (SDA) at
+//!   400 kHz, spinlock-serialized across CPU0 and the CPU1 touch
+//!   sampler. Devices: TCA9554 at 0x20 (boot only, before install),
+//!   CST816S at 0x15, PCF85063A RTC at 0x51.
 //! - Backlight PWM: LEDC LowSpeed ch0 on GPIO5.
 //! - PSRAM: octal PSRAM behind `peripherals.PSRAM`.
 //!
@@ -387,9 +391,9 @@ pub fn init(peripherals: Peripherals) -> BoardPeripherals {
         "[INFO][{}] BOARD: initializing ESP32-S3 peripherals",
         module_path!()
     );
-    // I2C0 bus for TCA9554 (boot only) then CST816S (owned by touch after
-    // the reset pulse). SCL=GPIO10, SDA=GPIO11 at 400 kHz — mirror
-    // esp_slint display/mod.rs:67-73.
+    // I2C0 for TCA9554 boot writes. After the last such write (and the
+    // SD-SPI clock preamble below) the handle moves into the shared
+    // bus (`esp::i2c_bus::install`) for runtime CST816S/PCF85063A use.
     let mut i2c = I2c::new(
         peripherals.I2C0,
         I2cConfig::default().with_frequency(Rate::from_khz(400)),
@@ -521,8 +525,9 @@ pub fn init(peripherals: Peripherals) -> BoardPeripherals {
         module_path!()
     );
 
-    // Touch reset pulse on EXIO_PIN1 while keeping LCD reset released,
-    // then hand the I2C bus to the touch driver — mirror esp_slint
+    // Touch reset pulse on EXIO_PIN1 while keeping LCD reset released.
+    // The I2C handle moves into the shared bus after the SD-SPI setup
+    // below, just before CST816S construction — mirror esp_slint
     // display/mod.rs:133-141.
     tca9554::write_output(&mut i2c, tca9554::LCD_RESET_BIT | tca9554::SD_D3_BIT);
     delay.delay_millis(10);
@@ -531,8 +536,8 @@ pub fn init(peripherals: Peripherals) -> BoardPeripherals {
 
     // SD-SPI bus for embedded-sdmmc SdCard (see drivers/sd_card.rs):
     // 74+ clocks at 400 kHz with CS (EXIO SD_D3) still high, then CS
-    // low for good (runtime I2C belongs to touch; SdCard frames
-    // commands with 0xFF idle polling, so a permanently selected
+    // low for good (runtime I2C goes through the shared bus; SdCard
+    // frames commands with 0xFF idle polling, so a permanently selected
     // card stays synced).
     let mut sd_spi = Spi::new(
         peripherals.SPI3,
@@ -547,7 +552,12 @@ pub fn init(peripherals: Peripherals) -> BoardPeripherals {
     let _ = sd_spi.write(&[0xFF; 16]);
     tca9554::write_output(&mut i2c, tca9554::LCD_RESET_BIT | tca9554::TOUCH_RESET_BIT);
 
-    let touch = match Cst816Touch::new(i2c, peripherals.GPIO4) {
+    // Last TCA9554 boot write is done: hand I2C0 to the shared bus
+    // (CPU0 PCF85063A RTC + CPU1 CST816S sampler) before constructing
+    // touch, so every runtime transfer is lock-serialized.
+    crate::esp::i2c_bus::install(i2c);
+
+    let touch = match Cst816Touch::new(peripherals.GPIO4) {
         Ok(t) => {
             crate::dlog!(
                 "[INFO][{}] BOARD: CST816S touch initialized",

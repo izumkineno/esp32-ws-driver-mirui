@@ -1,20 +1,29 @@
-//! NTP time synchronization over the STA embassy-net stack plus
-//! a 1 Hz civil-time publish into the model clock pack.
+//! Clock time source: the PCF85063A RTC is the steady-state
+//! ticking clock (polled at 10 Hz on CPU0), with NTP
+//! synchronization over the STA embassy-net stack as the
+//! calibration source and a 1 Hz civil-time publish into the
+//! model clock pack.
 //!
+//! `init` (boot, before the NTP task) initializes the RTC and,
+//! when the reading is valid and recent enough, publishes the
+//! boot anchor in state `NTP_RTC` so the clock shows valid time
+//! immediately. `service` polls the RTC every 100 ms while the
+//! time state is valid and displays the RTC UTC directly. The
+//! anchor (seqlock atomics with a monotonic-millis base) is only
+//! a fallback if RTC polling fails or the RTC is unavailable.
 //! The `run` task (spawned by the WiFi driver next to the HTTP
-//! server) polls NTP servers in order until one answers, then
-//! anchors the sample with a monotonic-millis base (seqlock
-//! atomics) so `service` can extrapolate UTC seconds between
-//! hourly refreshes — and across later refresh failures. All
-//! display time is UTC+8; `service` converts to civil date/time
-//! at most once per second (and immediately on state change)
-//! and publishes only changed packs.
+//! server) polls NTP servers in order until one answers, anchors
+//! the sample, and writes UTC back to the RTC on every success
+//! (state `NTP_SYNCED`). All display time is UTC+8; `service`
+//! converts to civil date/time when the displayed second changes
+//! (and immediately on state change) and publishes only changed
+//! packs.
 //!
 //! Adapted from esp_slint's `bsp/src/features/time_sync.rs`
 //! (same embassy-net 0.8 UDP/DNS flow), trimmed to the five
 //! spec servers and this repo's `dlog!` logging.
 
-use core::sync::atomic::{fence, AtomicU32, AtomicU8, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU8, Ordering};
 
 use embassy_futures::select::{select, Either};
 use embassy_net::{
@@ -24,7 +33,10 @@ use embassy_net::{
 };
 use embassy_time::{Duration, Instant, Timer};
 
-use crate::logic::model::{clock_ui_pack, MonitorHandle, NTP_OFFLINE, NTP_SYNCED, NTP_SYNCING};
+use crate::drivers::rtc;
+use crate::logic::model::{
+    clock_ui_pack, MonitorHandle, NTP_OFFLINE, NTP_RTC, NTP_SYNCED, NTP_SYNCING,
+};
 
 const NTP_SERVERS: &[&str] = &[
     "ntp.aliyun.com",
@@ -44,24 +56,99 @@ const RETRY_INTERVAL: Duration = Duration::from_secs(30);
 const LINK_DOWN_INTERVAL: Duration = Duration::from_secs(2);
 /// Display timezone: UTC+8.
 const UTC_PLUS_8_SECS: u64 = 8 * 3_600;
+/// Earliest accepted RTC time: 2025-01-01T00:00:00Z.
+const RTC_MIN_UNIX: u64 = 1_735_689_600;
+/// RTC polling cadence while the RTC is the clock source.
+const RTC_POLL_MS: u32 = 100;
+/// Minimum spacing between RTC poll failure warnings.
+const RTC_WARN_INTERVAL_MS: u32 = 60_000;
 
-// --- shared state: latest NTP state + seqlock time anchor ---
+// --- shared state: latest time-source state + seqlock anchor ---
 // Seq discipline: 0 = no anchor yet, odd = writer in flight,
-// even (nonzero) = stable sample. The single writer is the
-// `run` task; readers (`service`, CPU0 main loop) spin-retry
-// until the sequence is stable across their reads.
+// even (nonzero) = stable sample. `init` publishes the first
+// anchor at boot (before the NTP task exists); after that the
+// single writer is the `run` task. Readers (`service`, CPU0
+// main loop) spin-retry until the sequence is stable across
+// their reads. The anchor backs NTP link-state checks and is the
+// fallback time source if RTC polling/write fails; normal time
+// comes from polling the RTC.
 static STATE: AtomicU8 = AtomicU8::new(NTP_OFFLINE);
 static ANCHOR_SEQ: AtomicU32 = AtomicU32::new(0);
 static ANCHOR_UNIX: AtomicU32 = AtomicU32::new(0);
 static ANCHOR_BASE_MS: AtomicU32 = AtomicU32::new(0);
+/// True when the RTC is a trusted time source: set after a valid
+/// boot read or a successful NTP write; cleared when an NTP write
+/// fails so the monotonic anchor takes over until a later sync.
+static RTC_USABLE: AtomicBool = AtomicBool::new(false);
 
 fn set_state(state: u8) {
     STATE.store(state, Ordering::Release);
 }
 
-/// Current NTP state (`NTP_OFFLINE` / `NTP_SYNCING` / `NTP_SYNCED`).
+/// Current time-source state (`NTP_OFFLINE` / `NTP_SYNCING` /
+/// `NTP_SYNCED` / `NTP_RTC`).
 pub fn state() -> u8 {
     STATE.load(Ordering::Acquire)
+}
+
+/// Seed the clock from the RTC (boot, CPU0, before the NTP
+/// task/service). A valid, recent-enough reading marks the RTC
+/// as the trusted source and publishes the anchor in state
+/// `NTP_RTC`; any failure leaves the RTC unusable and
+/// `NTP_OFFLINE` so the NTP task owns sync from there.
+pub fn init() {
+    RTC_USABLE.store(false, Ordering::Release);
+    if let Err(e) = rtc::init() {
+        crate::dlog!("[RTC] init failed: {:?}", e);
+        set_state(NTP_OFFLINE);
+        crate::dlog!("[RTC] no valid time; waiting for NTP");
+        return;
+    }
+    let reading = match rtc::read_time() {
+        Ok(reading) => reading,
+        Err(e) => {
+            crate::dlog!("[RTC] boot read failed: {:?}", e);
+            set_state(NTP_OFFLINE);
+            crate::dlog!("[RTC] no valid time; waiting for NTP");
+            return;
+        }
+    };
+    if !reading.is_valid() {
+        crate::dlog!(
+            "[RTC] boot time invalid (os={} valid={})",
+            reading.oscillator_stopped,
+            reading.datetime.is_valid()
+        );
+        set_state(NTP_OFFLINE);
+        crate::dlog!("[RTC] no valid time; waiting for NTP");
+        return;
+    }
+    match reading.datetime.to_unix_seconds() {
+        Some(unix) if (RTC_MIN_UNIX..=u64::from(u32::MAX)).contains(&unix) => {
+            let dt = reading.datetime;
+            publish_anchor(unix as u32);
+            RTC_USABLE.store(true, Ordering::Release);
+            set_state(NTP_RTC);
+            crate::dlog!(
+                "[RTC] boot {:04}-{:02}-{:02} {:02}:{:02}:{:02}Z unix={}",
+                dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second, unix
+            );
+        }
+        Some(unix) => {
+            crate::dlog!("[RTC] boot time out of range unix={}", unix);
+            set_state(NTP_OFFLINE);
+            crate::dlog!("[RTC] no valid time; waiting for NTP");
+        }
+        None => {
+            crate::dlog!(
+                "[RTC] boot time invalid (os={} valid={})",
+                reading.oscillator_stopped,
+                reading.datetime.is_valid()
+            );
+            set_state(NTP_OFFLINE);
+            crate::dlog!("[RTC] no valid time; waiting for NTP");
+        }
+    }
 }
 
 fn publish_anchor(unix: u32) {
@@ -96,6 +183,21 @@ fn now_unix() -> Option<u64> {
     let (unix, base_ms) = read_anchor()?;
     let elapsed_ms = (Instant::now().as_millis() as u32).wrapping_sub(base_ms);
     Some(unix as u64 + (elapsed_ms / 1_000) as u64)
+}
+
+/// One validated RTC poll: UTC unix seconds when the oscillator is
+/// running and the calendar/range checks pass.
+fn read_rtc_unix() -> Option<u32> {
+    let reading = rtc::read_time().ok()?;
+    if !reading.is_valid() {
+        return None;
+    }
+    let unix = reading.datetime.to_unix_seconds()?;
+    if (RTC_MIN_UNIX..=u64::from(u32::MAX)).contains(&unix) {
+        Some(unix as u32)
+    } else {
+        None
+    }
 }
 
 // --- civil date conversion (UTC+8 applied by the caller) ---
@@ -134,27 +236,52 @@ fn civil_from_unix(unix: u64) -> Civil {
     }
 }
 
-// --- main-loop publish (cached at 1 Hz) ---
+// --- main-loop publish (RTC polled at 10 Hz, pack cached) ---
 
 static LAST_PACK: AtomicU32 = AtomicU32::new(0);
-static LAST_MS: AtomicU32 = AtomicU32::new(0);
+static LAST_POLL_MS: AtomicU32 = AtomicU32::new(0);
 static LAST_STATE: AtomicU8 = AtomicU8::new(NTP_OFFLINE);
+static LAST_RTC_WARN_MS: AtomicU32 = AtomicU32::new(0);
 
-/// Publish the current clock pack (main loop, every iteration;
-/// recomputes at most once per second or on NTP state change,
-/// and only writes the model when the pack changed).
+/// Publish the current clock pack (main loop, every iteration).
+/// While the time state is valid, polls the RTC at `RTC_POLL_MS`
+/// and displays its UTC; RTC failures fall back to the monotonic
+/// anchor. Recomputes immediately on state change and only writes
+/// the model when the pack changed.
 pub fn service(handle: &MonitorHandle) {
     let st = state();
     let now_ms = Instant::now().as_millis() as u32;
-    if now_ms.wrapping_sub(LAST_MS.load(Ordering::Relaxed)) < 1_000
-        && st == LAST_STATE.load(Ordering::Relaxed)
+    let state_changed = st != LAST_STATE.load(Ordering::Relaxed);
+    if !state_changed
+        && now_ms.wrapping_sub(LAST_POLL_MS.load(Ordering::Relaxed)) < RTC_POLL_MS
     {
         return;
     }
-    LAST_MS.store(now_ms, Ordering::Relaxed);
+    LAST_POLL_MS.store(now_ms, Ordering::Relaxed);
     LAST_STATE.store(st, Ordering::Relaxed);
-    let pack = if st == NTP_SYNCED {
-        match now_unix() {
+    let pack = if st == NTP_SYNCED || st == NTP_RTC {
+        let rtc_unix = if RTC_USABLE.load(Ordering::Acquire) {
+            match read_rtc_unix() {
+                Some(unix) => Some(u64::from(unix)),
+                None => {
+                    let last = LAST_RTC_WARN_MS.load(Ordering::Relaxed);
+                    if last == 0 || now_ms.wrapping_sub(last) >= RTC_WARN_INTERVAL_MS {
+                        LAST_RTC_WARN_MS.store(
+                            if now_ms == 0 { 1 } else { now_ms },
+                            Ordering::Relaxed,
+                        );
+                        crate::dlog!(
+                            "[WARN][{}] RTC read failed; using anchor time",
+                            module_path!()
+                        );
+                    }
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        match rtc_unix.or_else(now_unix) {
             Some(unix) => {
                 let c = civil_from_unix(unix + UTC_PLUS_8_SECS);
                 clock_ui_pack(c.hour, c.minute, c.second, c.month, c.day, c.weekday, st)
@@ -202,13 +329,12 @@ pub async fn run(stack: Stack<'static>) {
     let mut buffers = socket_buffers();
     loop {
         if !stack.is_link_up() || !stack.is_config_up() {
-            // Keep showing anchored time across link loss; only a
-            // never-synced clock reports OFFLINE here.
-            set_state(if read_anchor().is_some() {
-                NTP_SYNCED
-            } else {
-                NTP_OFFLINE
-            });
+            // Keep showing valid time across link loss
+            // (RTC-seeded `NTP_RTC` included); only a clock
+            // with no valid time yet reports OFFLINE here.
+            if read_anchor().is_none() {
+                set_state(NTP_OFFLINE);
+            }
             Timer::after(LINK_DOWN_INTERVAL).await;
             continue;
         }
@@ -218,8 +344,39 @@ pub async fn run(stack: Stack<'static>) {
         match sync_once(stack, &mut buffers).await {
             Some(unix) => {
                 publish_anchor(unix);
-                set_state(NTP_SYNCED);
                 crate::dlog!("[NTP] synced unix={}", unix);
+                // Write UTC back to the RTC; it becomes the
+                // steady-state clock source, so a write failure
+                // marks the RTC unusable and lets service fall
+                // back to the NTP anchor until a later sync.
+                match rtc::DateTime::from_unix_seconds(u64::from(unix)) {
+                    Some(dt) => match rtc::write_time(dt) {
+                        Ok(()) => {
+                            RTC_USABLE.store(true, Ordering::Release);
+                            crate::dlog!(
+                                "[RTC] set {:04}-{:02}-{:02} {:02}:{:02}:{:02}Z unix={}",
+                                dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second, unix
+                            );
+                        }
+                        Err(e) => {
+                            RTC_USABLE.store(false, Ordering::Release);
+                            crate::dlog!(
+                                "[WARN][{}] RTC write failed: {:?}",
+                                module_path!(),
+                                e
+                            );
+                        }
+                    },
+                    None => {
+                        RTC_USABLE.store(false, Ordering::Release);
+                        crate::dlog!(
+                            "[WARN][{}] RTC write failed: {:?}",
+                            module_path!(),
+                            rtc::RtcError::InvalidDateTime
+                        );
+                    }
+                }
+                set_state(NTP_SYNCED);
                 Timer::after(SYNC_INTERVAL).await;
             }
             None => {
