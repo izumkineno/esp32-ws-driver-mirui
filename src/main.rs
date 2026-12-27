@@ -118,6 +118,7 @@ async fn main(spawner: Spawner) -> ! {
 
     let mut app = match App::builder(board_parts.surface)
         .config(AppConfig::mcu_standard().motion_policy(MotionPolicy::Reduced))
+        .theme(crate::ui::app_theme())
         .fonts(crate::ui::font_manager())
         .try_build()
     {
@@ -218,8 +219,8 @@ async fn main(spawner: Spawner) -> ! {
             let permille = (phase_ms * 1000 / 2000) as u32;
             if handle.perf_ring() {
                 handle.set_perf_anim(permille);
-            } else if let Some(ent) = crate::ui::home::perf_bar_entity(&app.world) {
-                crate::ui::home::poke_perf_bar(&mut app.world, ent, (permille * 10) as i32);
+            } else if let Some(ent) = crate::ui::perf_bar_entity(&app.world) {
+                crate::ui::poke_perf_bar(&mut app.world, ent, (permille * 10) as i32);
             }
             let elapsed_us = now_us.saturating_sub(perf_window_start_us);
             if elapsed_us >= 1_000_000 {
@@ -261,7 +262,7 @@ async fn main(spawner: Spawner) -> ! {
             if let Some(root) = app.root() {
                 let bg = match dead_bg {
                     Some(idx) => {
-                        mirui::ui::ThemedColor::Raw(crate::ui::home::dead_pixel_color(idx))
+                        mirui::ui::ThemedColor::Raw(crate::ui::dead_pixel_color(idx))
                     }
                     None => mirui::ui::ThemedColor::Token(mirui::ui::ColorToken::Surface),
                 };

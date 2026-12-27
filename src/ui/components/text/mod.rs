@@ -59,13 +59,23 @@ pub(crate) fn glyph(c: u8) -> [u8; 7] {
 /// lowercase -> uppercase; space kept; newline/CR/tab -> space
 /// (reader line layout); printable set (A-Z 0-9 % : / . - + < > ?)
 /// kept; everything else -> '?'.
-pub fn norm_byte(b: u8) -> u8 {
+pub(crate) fn norm_byte(b: u8) -> u8 {
     match b {
         b'a'..=b'z' => b - 32,
         b' ' => b' ',
         b'\n' | b'\r' | b'\t' => b' ',
         b'A'..=b'Z' | b'0'..=b'9' | b'%' | b':' | b'/' | b'.' | b'-' | b'+' | b'<' | b'>' | b'?' => b,
         _ => b'?',
+    }
+}
+
+/// Pixel width of `bytes` stamped at `scale`: 0 if empty, else
+/// `len * 6 * scale - scale` (5 px glyph + 1 px advance gap).
+pub(crate) fn text_width(bytes: &[u8], scale: i32) -> i32 {
+    if bytes.is_empty() {
+        0
+    } else {
+        bytes.len() as i32 * 6 * scale - scale
     }
 }
 

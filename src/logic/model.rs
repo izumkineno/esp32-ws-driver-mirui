@@ -56,9 +56,8 @@ pub struct MonitorSnapshot {
     pub uptime_s: u32,
 }
 
-/// Page indices for the two-page state machine: the function list
-/// is the boot page; tapping its RESOURCE MONITOR row opens the
-/// monitor page, any tap there returns to the list.
+/// Page route indices. The function list is the boot page; every
+/// page's tap/back path returns to it.
 pub const PAGE_LIST: u8 = 0;
 pub const PAGE_MONITOR: u8 = 1;
 pub const PAGE_SD: u8 = 2;
@@ -69,6 +68,8 @@ pub const PAGE_FX: u8 = 6;
 pub const PAGE_WIFI: u8 = 7;
 pub const PAGE_PERF: u8 = 8;
 pub const PAGE_SCREEN_TEST: u8 = 9;
+pub const PAGE_BATTERY: u8 = 10;
+pub const PAGE_SYSTEM: u8 = 11;
 
 /// Screen-test sub-page modes (`MonitorModel::screen_mode`).
 pub const SCREEN_MODE_MENU: u8 = 0;
@@ -543,6 +544,16 @@ impl MonitorModel {
     /// Open the PERF TEST page (list row 8 tap).
     pub fn goto_perf(&mut self) {
         self.page = PAGE_PERF;
+    }
+
+    /// Open the BATTERY INFO page (list row 1 tap).
+    pub fn goto_battery(&mut self) {
+        self.page = PAGE_BATTERY;
+    }
+
+    /// Open the SYSTEM INFO page (list row 4 tap).
+    pub fn goto_system(&mut self) {
+        self.page = PAGE_SYSTEM;
     }
 
     /// Toggle bar/ring form on the PERF TEST page.
@@ -1038,7 +1049,7 @@ impl MonitorHandle {
         self.model.goto_list();
     }
 
-    /// Current page (`PAGE_LIST` or `PAGE_MONITOR`).
+    /// Current page route (`PAGE_*`).
     pub fn page(&self) -> u8 {
         self.model.page()
     }
@@ -1055,6 +1066,8 @@ impl MonitorHandle {
     pub fn gain_db_x10(&self) -> i32 { self.model.gain_db_x10() }
     pub fn queue_sd_action(&self, act: u32, idx: u32) { self.model.queue_sd_action(act, idx); }
     pub fn goto_perf(&self) { self.model.goto_perf(); }
+    pub fn goto_battery(&self) { self.model.goto_battery(); }
+    pub fn goto_system(&self) { self.model.goto_system(); }
     pub fn perf_ring(&self) -> bool { self.model.perf_ring() }
     pub fn set_perf_anim(&self, permille: u32) { self.model.set_perf_anim(permille); }
     pub fn set_perf_stats(&self, fps: u32, ms10: u32) { self.model.set_perf_stats(fps, ms10); }

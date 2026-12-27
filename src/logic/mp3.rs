@@ -198,8 +198,8 @@ const EMPTY_PLAYER: Mp3Player = Mp3Player {
     perr_total: 0,
 };
 
-/// CPU0 single-threaded player (mirrors the `ui::home` texture
-/// cache precedent).
+/// CPU0 single-threaded player (mirrors the `ui::components::list`
+/// texture cache precedent).
 static mut PLAYER: Mp3Player = EMPTY_PLAYER;
 
 fn player() -> &'static mut Mp3Player {

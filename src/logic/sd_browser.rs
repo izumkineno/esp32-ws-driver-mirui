@@ -3,7 +3,7 @@
 //!
 //! Directory entries and the text window are mirrored into
 //! PSRAM-backed static buffers (CPU0 single-threaded writer/reader,
-//! mirroring the row-texture cache precedent in `ui::home`; the two
+//! mirroring the row-texture cache precedent in `ui::components::list`; the two
 //! large mirrors are lazily PSRAM-allocated to free .bss) so paint
 //! code can read names/window
 //! bytes without borrowing the browser. The mirrors hold *copies*, so

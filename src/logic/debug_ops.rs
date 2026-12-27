@@ -13,8 +13,8 @@ use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use embassy_time::Timer;
 
 use super::model::{
-    MonitorHandle, MonitorSnapshot, PAGE_AUDIO, PAGE_FX, PAGE_LIST, PAGE_MONITOR, PAGE_MP3,
-    PAGE_SCREEN_TEST, PAGE_SD, PAGE_TEXT, PAGE_WIFI,
+    MonitorHandle, MonitorSnapshot, PAGE_AUDIO, PAGE_BATTERY, PAGE_FX, PAGE_LIST, PAGE_MONITOR,
+    PAGE_MP3, PAGE_PERF, PAGE_SCREEN_TEST, PAGE_SD, PAGE_SYSTEM, PAGE_TEXT, PAGE_WIFI,
 };
 use super::sd_ops::SdRemote;
 
@@ -420,7 +420,10 @@ fn execute(handle: &MonitorHandle, cmd: u32, arg: u32, arg2: u32, arg3: u32, dia
                 PAGE_AUDIO => handle.goto_audio(),
                 PAGE_FX => handle.model.goto_fx(),
                 PAGE_WIFI => handle.model.goto_wifi(),
+                PAGE_PERF => handle.goto_perf(),
                 PAGE_SCREEN_TEST => handle.goto_screen_test(),
+                PAGE_BATTERY => handle.goto_battery(),
+                PAGE_SYSTEM => handle.goto_system(),
                 _ => return RESP_ERR,
             }
             RESP_OK
