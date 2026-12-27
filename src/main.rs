@@ -218,7 +218,7 @@ async fn main(spawner: Spawner) -> ! {
             let permille = (phase_ms * 1000 / 2000) as u32;
             if handle.perf_ring() {
                 handle.set_perf_anim(permille);
-            } else if let Some(ent) = handle.perf_bar_entity {
+            } else if let Some(ent) = crate::ui::home::perf_bar_entity(&app.world) {
                 crate::ui::home::poke_perf_bar(&mut app.world, ent, (permille * 10) as i32);
             }
             let elapsed_us = now_us.saturating_sub(perf_window_start_us);

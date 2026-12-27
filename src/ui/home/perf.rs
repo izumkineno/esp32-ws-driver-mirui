@@ -111,7 +111,10 @@ pub(crate) fn poke_perf_bar(
     }
 }
 
-/// The (single) HomePerfBar entity, resolved once at install.
+/// The `HomePerfBar` entity on the currently mounted PERF page:
+/// a live lookup (the PageView PERF page is created on entry and
+/// destroyed on exit), so this is `None` while no PERF page is
+/// mounted or its construction is still pending.
 pub(crate) fn perf_bar_entity(world: &mirui::ecs::World) -> Option<mirui::ecs::Entity> {
     world.query::<HomePerfBar>().iter().next().map(|(entity, _)| entity)
 }

@@ -1020,9 +1020,6 @@ fn advance_milli(pos: &mut i32, frac_milli: &mut i32, milli_px: i32) {
 #[derive(Clone)]
 pub struct MonitorHandle {
     pub(crate) model: MonitorModelHandle,
-    /// HomePerfBar entity for the shell's direct anim poke
-    /// (resolved once at install; see ui::home::poke_perf_bar).
-    pub(crate) perf_bar_entity: Option<mirui::ecs::Entity>,
 }
 
 impl MonitorHandle {
