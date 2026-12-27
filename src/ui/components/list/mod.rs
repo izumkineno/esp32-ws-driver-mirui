@@ -53,7 +53,7 @@ const ROW_TEXT_Y: i32 = 23;
 /// ends at this x, so `>` starts at 282 and `--` ends flush too.
 const ROW_RIGHT_X: i32 = 292;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RowPalette {
     surface: Color,
     card: Color,
@@ -196,14 +196,16 @@ fn alloc_row_textures() -> &'static mut [u8] {
     unsafe { core::slice::from_raw_parts_mut(ptr as *mut u8, ROW_TEX_BYTES) }
 }
 
-/// All row textures, baked on first use from the first frame's
-/// resolved palette (static for this firmware). Card geometry is
-/// fixed in texture coords, so no paint geometry is needed here.
+/// All row textures, baked on first use from the resolved
+/// palette and rebaked in place when the resolved palette
+/// changes (e.g. THEME.CFG reload). Card geometry is fixed in
+/// texture coords, so no paint geometry is needed here.
 fn row_textures(pal: &RowPalette) -> &'static [u8] {
     // Hand-rolled once-init (std OnceLock is unavailable on this
     // no_std target). Single caller thread (CPU0 paint), so the
     // flag only needs to publish the pointer safely.
-    static mut TEX: Option<&'static [u8]> = None;
+    static mut TEX: Option<&'static mut [u8]> = None;
+    static mut TEX_PAL: Option<RowPalette> = None;
     static TEX_READY: core::sync::atomic::AtomicBool =
         core::sync::atomic::AtomicBool::new(false);
     if !TEX_READY.load(core::sync::atomic::Ordering::Acquire) {
@@ -214,12 +216,31 @@ fn row_textures(pal: &RowPalette) -> &'static [u8] {
         }
         // SAFETY: single paint thread; written once before the
         // Release store, read only after Acquire load of READY.
-        unsafe { TEX = Some(&*buf) };
+        unsafe {
+            *core::ptr::addr_of_mut!(TEX) = Some(buf);
+            *core::ptr::addr_of_mut!(TEX_PAL) = Some(*pal);
+        }
         TEX_READY.store(true, core::sync::atomic::Ordering::Release);
+    } else {
+        let stale = unsafe {
+            (*core::ptr::addr_of!(TEX_PAL)).map(|prev| prev != *pal).unwrap_or(true)
+        };
+        if stale {
+            let buf = unsafe {
+                (*core::ptr::addr_of_mut!(TEX)).as_deref_mut().expect("HOME: row textures ready")
+            };
+            for i in 0..LIST_ITEM_COUNT as usize {
+                let row = &mut buf[i * ROW_TEX_ROW_BYTES..(i + 1) * ROW_TEX_ROW_BYTES];
+                paint_row_tex(row, i, pal);
+            }
+            unsafe { *core::ptr::addr_of_mut!(TEX_PAL) = Some(*pal) };
+        }
     }
     // SAFETY: READY Acquire-load above pairs with the Release store
-    // after the single write.
-    unsafe { (*core::ptr::addr_of!(TEX)).expect("HOME: row textures ready") }
+    // after the single write; rebakes are single paint thread.
+    unsafe {
+        (*core::ptr::addr_of!(TEX)).as_deref().expect("HOME: row textures ready")
+    }
 }
 
 /// Band 2 (top 54..294): the scrollable function list. Rows paint

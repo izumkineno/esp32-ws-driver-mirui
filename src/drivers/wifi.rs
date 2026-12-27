@@ -275,19 +275,20 @@ fn apply_config(
     }
 }
 
-/// One-shot PSRAM-backed `StackResources<3>` for one embassy-net
+/// One-shot PSRAM-backed `StackResources<5>` for one embassy-net
 /// stack (never freed; the net tasks run until reboot). Each call
-/// allocates independently (one for AP, one for STA).
-fn stack_resources_psram() -> &'static mut StackResources<3> {
-    let ptr = crate::esp::board::alloc_psram_slice::<core::mem::MaybeUninit<StackResources<3>>>(1)
+/// allocates independently (one for AP, one for STA). Five sockets
+/// cover DHCP client + HTTP TCP + NTP UDP + DNS queries.
+fn stack_resources_psram() -> &'static mut StackResources<5> {
+    let ptr = crate::esp::board::alloc_psram_slice::<core::mem::MaybeUninit<StackResources<5>>>(1)
         .as_mut_ptr()
-        .cast::<StackResources<3>>();
+        .cast::<StackResources<5>>();
     // SAFETY: `ptr` is a freshly allocated, properly aligned
     // one-element PSRAM allocation that is never freed or aliased
     // (single CPU0 caller in `start`); it is initialized before
     // the `&mut` reference to it is formed.
     unsafe {
-        ptr.write(StackResources::<3>::new());
+        ptr.write(StackResources::<5>::new());
         &mut *ptr
     }
 }
@@ -348,9 +349,10 @@ pub fn start(spawner: Spawner, wifi: WIFI<'static>) {
         dns_servers: Default::default(),
     });
     let sta_net = embassy_net::Config::dhcpv4(Default::default());
-    // StackResources<3>: 2 live sockets per stack (DHCP + 1 TCP) + 1 margin.
-    // Socket state is CPU0-only and non-DMA, so it lives in PSRAM
-    // (`stack_resources_psram`) instead of internal BSS.
+    // StackResources<5>: DHCP client + HTTP TCP listen/connection(s)
+    // + NTP UDP (STA only) + DNS, with margin. Socket state is CPU0-only
+    // and non-DMA, so it lives in PSRAM (`stack_resources_psram`)
+    // instead of internal BSS.
     let (ap_stack, ap_runner) = embassy_net::new(
         ap_interface,
         ap_net,
@@ -379,6 +381,7 @@ pub fn start(spawner: Spawner, wifi: WIFI<'static>) {
     spawn!(net_task(sta_runner));
     spawn!(run_dhcp(ap_stack));
     spawn!(http_server(ap_stack, sta_stack));
+    spawn!(crate::logic::time_sync::run(sta_stack));
     crate::dlog!("[WIFI] controller + network tasks spawned");
 }
 
@@ -1504,7 +1507,7 @@ fn debug_status_json() -> String {
     let stack1_capacity_bytes = crate::drivers::display::FLUSH_CORE_STACK_BYTES as u32;
     let _ = write!(
         output,
-        ",\"page\":{},\"heap_kib\":{},\"psram_kib\":{},\"psram_total_kib\":{},\"cpu0\":{},\"cpu1\":{},\"sd_present\":{},\"sd_free_mib\":{},\"sd_total_mib\":{},\"batt_mv\":{},\"batt_pct\":{},\"uptime_s\":{},\"flash_used_kib\":{},\"flash_total_kib\":{},\"sd_fail\":{},\"disc_reason\":{},\"mp3_state\":{},\"mp3_pos_s\":{},\"mp3_total_s\":{},\"log_head_seq\":{},\"log_oldest_seq\":{},\"log_flushed_seq\":{},\"sd_log_ok\":{},\"ring_on\":{},\"heap_used_bytes\":{},\"heap_free_bytes\":{},\"heap_capacity_bytes\":{},\"stack0_used_bytes\":{},\"stack0_capacity_bytes\":{},\"stack1_used_bytes\":{},\"stack1_capacity_bytes\":{}}}",
+        ",\"page\":{},\"heap_kib\":{},\"psram_kib\":{},\"psram_total_kib\":{},\"cpu0\":{},\"cpu1\":{},\"sd_present\":{},\"sd_free_mib\":{},\"sd_total_mib\":{},\"batt_mv\":{},\"batt_pct\":{},\"uptime_s\":{},\"flash_used_kib\":{},\"flash_total_kib\":{},\"sd_fail\":{},\"disc_reason\":{},\"mp3_state\":{},\"mp3_pos_s\":{},\"mp3_total_s\":{},\"log_head_seq\":{},\"log_oldest_seq\":{},\"log_flushed_seq\":{},\"sd_log_ok\":{},\"ring_on\":{},\"heap_used_bytes\":{},\"heap_free_bytes\":{},\"heap_capacity_bytes\":{},\"stack0_used_bytes\":{},\"stack0_capacity_bytes\":{},\"stack1_used_bytes\":{},\"stack1_capacity_bytes\":{},\"ntp_state\":{},\"doro_ready\":{},\"theme_loaded\":{}}}",
         mirror(M::Page),
         mirror(M::HeapUsed),
         mirror(M::PsramUsed),
@@ -1536,6 +1539,9 @@ fn debug_status_json() -> String {
         stack0_capacity_bytes,
         stack1_used_bytes,
         stack1_capacity_bytes,
+        crate::logic::time_sync::state(),
+        crate::logic::doro::ready() as u8,
+        crate::logic::theme_cfg::loaded() as u8,
     );
     output
 }
@@ -1786,6 +1792,10 @@ async fn handle_debug_cmd(request: &[u8]) -> (String, HttpBody) {
         ops::CMD_DIAG
     } else if cmd_name == b"mp3stat" {
         ops::CMD_MP3STAT
+    } else if cmd_name == b"doro_reload" {
+        ops::CMD_DORO_RELOAD
+    } else if cmd_name == b"theme_reload" {
+        ops::CMD_THEME_RELOAD
     } else {
         return debug_err("400 Bad Request", "unknown_cmd");
     };

@@ -16,11 +16,33 @@ use crate::ui::theme::*;
 const LIST_ROW_H_PX: i32 = LIST_ROW_H as i32;
 const LIST_VIEWPORT_H_PX: i32 = LIST_VIEWPORT_H as i32;
 
+/// Horizontal swipe baseline (surface x/y of DragStart) for the
+/// swipe-left-to-clock gesture; CPU0-only event state, consumed
+/// on DragEnd/DragCancel.
+static mut LIST_DRAG_START: Option<(i32, i32)> = None;
+
+fn set_list_drag_start(x: i32, y: i32) {
+    unsafe { *core::ptr::addr_of_mut!(LIST_DRAG_START) = Some((x, y)) };
+}
+
+fn take_list_drag_start() -> Option<(i32, i32)> {
+    let v = unsafe { *core::ptr::addr_of!(LIST_DRAG_START) };
+    unsafe { *core::ptr::addr_of_mut!(LIST_DRAG_START) = None };
+    v
+}
+
 #[compose]
 pub(crate) fn page_list(model: model!(MonitorModel)) -> Entity {
     ui! {
         Stack (width: 360, height: 336) {
-                HomeHeader (left: 0, top: 0, width: 360, height: 54)
+                HomeHeader (left: 0, top: 0, width: 360, height: 54) on Tap {
+                    if model.page() == PAGE_LIST {
+                        let y_local = event.y.to_int() - TAP_TOP_INSET;
+                        if y_local < 48 {
+                            model.goto_clock();
+                        }
+                    }
+                }
                 HomeList (left: 0, top: 54, width: 360, height: 240,
                     list_scroll: ${ Fixed::from_int(model.list_scroll()) }
                 ) on Tap {
@@ -56,6 +78,7 @@ pub(crate) fn page_list(model: model!(MonitorModel)) -> Entity {
                     }
                 } on DragStart {
                     if model.page() == PAGE_LIST {
+                        set_list_drag_start(event.x.to_int(), event.y.to_int());
                         model.begin_drag(event.y.to_int());
                     }
                 } on DragMove {
@@ -64,10 +87,25 @@ pub(crate) fn page_list(model: model!(MonitorModel)) -> Entity {
                     }
                 } on DragEnd {
                     if model.page() == PAGE_LIST {
-                        model.end_drag(event.vy.to_int());
+                        let start = take_list_drag_start();
+                        let dx = match start {
+                            Some((sx, _)) => event.x.to_int() - sx,
+                            None => 0,
+                        };
+                        let dy = match start {
+                            Some((_, sy)) => event.y.to_int() - sy,
+                            None => 0,
+                        };
+                        if start.is_some() && dx <= -55 && dx.abs() > dy.abs() {
+                            model.cancel_drag();
+                            model.goto_clock();
+                        } else {
+                            model.end_drag(event.vy.to_int());
+                        }
                     }
                 } on DragCancel {
                     if model.page() == PAGE_LIST {
+                        let _ = take_list_drag_start();
                         model.cancel_drag();
                     }
                 }

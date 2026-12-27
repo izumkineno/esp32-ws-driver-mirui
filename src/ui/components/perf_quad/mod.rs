@@ -1,22 +1,23 @@
 //! `HomePerfQuad`: one 90-degree quadrant of the PERF TEST ring
-//! (wsesp32-rs `QuadrantRing`): track sector + lit sub-sector
-//! `FillPath`, circle center at the rect corner nearest the ring
-//! center. The shell drives them through the model `perf_anim`
-//! permille binding; [`quadrant_overlap`] maps permille to
-//! per-quadrant from/to fractions. Only the head/tail quadrants
-//! change per frame, so ring damage stays quadrant-sized.
+//! (wsesp32-rs `QuadrantRing`): track arc + lit sub-arc drawn
+//! as zero-heap `DrawCommand::Arc` strokes (radius 100, width
+//! 12; no `Path` allocation in steady-state paint), circle
+//! center at the rect corner nearest the ring center. The
+//! shell drives them through the model `perf_anim` permille
+//! binding; [`quadrant_overlap`] maps permille to per-quadrant
+//! from/to fractions. Only the head/tail quadrants change per
+//! frame, so ring damage stays quadrant-sized.
 
 use mirui::prelude::draw::*;
 use mirui::prelude::*;
-use mirui::render::Paint;
 
 use crate::ui::theme::{palette, Canvas};
 
 /// One 90-degree quadrant of the ring (115x115 band): track
-/// sector plus lit sub-sector between `from` and `to`
-/// (fractions of the quadrant range, clockwise from
-/// `start_deg`). Circle center is the rect corner nearest
-/// the ring center; the rect clips the sector.
+/// arc plus lit sub-arc between `from` and `to` (fractions of
+/// the quadrant range, clockwise from `start_deg`). Circle
+/// center is the rect corner nearest the ring center; the
+/// rect clips the arc.
 #[component]
 #[derive(Default)]
 pub(crate) struct HomePerfQuad {
@@ -69,49 +70,37 @@ pub(crate) fn home_perf_quad_render(
     } else {
         (rect.x + rect.w, rect.y + rect.h)
     };
-    let outer = Fixed::from_int(106);
-    let inner = Fixed::from_int(94);
-    let pt = |r: Fixed, deg: Fixed| Point {
-        x: cx + r * Fixed::cos_deg(deg - Fixed::from_int(90)),
-        y: cy + r * Fixed::sin_deg(deg - Fixed::from_int(90)),
-    };
-    let sector = |a0: Fixed, a1: Fixed| -> Path {
-        let span = a1 - a0;
-        let steps = (span / Fixed::from_f32(7.5)).to_int().max(1);
-        let mut path = Path::new();
-        for i in 0..=steps {
-            let a = a0 + span * Fixed::from_int(i) / Fixed::from_int(steps);
-            if i == 0 {
-                path.move_to(pt(outer, a));
-            } else {
-                path.line_to(pt(outer, a));
-            }
-        }
-        for i in (0..=steps).rev() {
-            let a = a0 + span * Fixed::from_int(i) / Fixed::from_int(steps);
-            path.line_to(pt(inner, a));
-        }
-        path.close();
-        path
-    };
-    let track_path = sector(ring.start_deg, ring.start_deg + Fixed::from_int(90));
-    paint.draw(&DrawCommand::FillPath {
-        path: &track_path,
+    // Analytic ring band: radius 100 with a 12 px stroke
+    // spans the old 94..106 sector annulus with zero heap
+    // allocation (no `Path`). Arc angles: 0 deg = +x/right,
+    // 90 deg = +y/down, increasing clockwise on screen; the
+    // ring `deg` parameter counts clockwise from top, hence
+    // the -90 deg conversion.
+    let radius = Fixed::from_int(100);
+    let width = Fixed::from_int(12);
+    let ninety = Fixed::from_int(90);
+    paint.draw(&DrawCommand::Arc {
+        center: Point { x: cx, y: cy },
         transform: paint.transform(),
-        paint: &Paint::Color(track.into()),
+        radius,
+        start_angle: ring.start_deg - ninety,
+        end_angle: ring.start_deg,
+        color: track,
+        width,
         opa: 255,
-        fill_rule: FillRule::EvenOdd,
     });
     if ring.to > ring.from {
-        let a0 = ring.start_deg + ring.from * Fixed::from_int(90);
-        let a1 = ring.start_deg + ring.to * Fixed::from_int(90);
-        let seg_path = sector(a0, a1);
-        paint.draw(&DrawCommand::FillPath {
-            path: &seg_path,
+        let a0 = ring.start_deg + ring.from * ninety;
+        let a1 = ring.start_deg + ring.to * ninety;
+        paint.draw(&DrawCommand::Arc {
+            center: Point { x: cx, y: cy },
             transform: paint.transform(),
-            paint: &Paint::Color(fill.into()),
+            radius,
+            start_angle: a0 - ninety,
+            end_angle: a1 - ninety,
+            color: fill,
+            width,
             opa: 255,
-            fill_rule: FillRule::EvenOdd,
         });
     }
 }

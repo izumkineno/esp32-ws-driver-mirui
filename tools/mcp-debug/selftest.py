@@ -54,7 +54,10 @@ DEBUG_LOG_BYTES = ("\n".join(
     [""]
 )).encode("utf-8")
 
-received = {"cmd": [], "reboot": 0, "fs_read": 0, "shot": 0, "memdump_reads": 0}
+received = {"cmd": [], "reboot": 0, "fs_read": 0, "shot": 0, "memdump_reads": 0,
+            "fs_mkdir": [], "fs_dirs": set(), "fs_files": {},
+            "fs_chunk_sizes": [], "fs_abort": 0}
+fs_write_state = {"path": None, "buf": bytearray(), "fail_chunk": False}
 
 # Deterministic RGB565Swapped framebuffer: byte0 = high byte (big-endian
 # u16, see server.py _png_from_rgb565 comment). First row is the canonical
@@ -197,6 +200,7 @@ class StubHandler(BaseHTTPRequestHandler):
                 "sd_fail": "", "mp3_state": 0, "mp3_pos_s": 0, "mp3_total_s": 0,
                 "log_head_seq": _current_log_head(), "log_oldest_seq": LOG_OLDEST,
                 "log_flushed_seq": 900, "sd_log_ok": True, "ring_on": True,
+                "ntp_state": 2, "doro_ready": 1, "theme_loaded": 1,
             }))
         if path == "/api/debug/log":
             since = int(q.get("since", "0"))
@@ -268,7 +272,51 @@ class StubHandler(BaseHTTPRequestHandler):
                 ts = LOG_LINES[-1][1] + 10 if LOG_LINES else 1000
                 LOG_LINES.append((seq, ts, MP3STAT_LINE))
                 LOG_LINES.append((seq + 1, ts + 10, MP3STB_LINE))
+            if form.get("cmd") == "doro_reload":
+                seq = _current_log_head()
+                ts = LOG_LINES[-1][1] + 10 if LOG_LINES else 1000
+                nbytes = len(received["fs_files"].get("DORO/DORO.BIN", b""))
+                LOG_LINES.append((seq, ts, "[DORO] loaded bytes=%d clips=3 frames=13" % nbytes))
+            if form.get("cmd") == "theme_reload":
+                seq = _current_log_head()
+                ts = LOG_LINES[-1][1] + 10 if LOG_LINES else 1000
+                blob = received["fs_files"].get("THEME.CFG", b"")
+                keys = sum(1 for ln in blob.decode("utf-8", "replace").splitlines()
+                           if "=" in ln and not ln.lstrip().startswith("#"))
+                LOG_LINES.append((seq, ts, "[THEME] loaded bytes=%d keys=%d" % (len(blob), keys)))
             return self._send(200, json.dumps({"ok": True, "cmd": form.get("cmd")}))
+        if path == "/api/fs/mkdir":
+            form = self._form()
+            received["fs_mkdir"].append(form.get("path"))
+            if form.get("path") in received["fs_dirs"]:
+                return self._send(200, '{"ok":false,"error":"exists"}')
+            received["fs_dirs"].add(form.get("path"))
+            return self._send(200, '{"ok":true}')
+        if path == "/api/fs/write/begin":
+            form = self._form()
+            fs_write_state["path"] = form.get("path")
+            fs_write_state["buf"] = bytearray()
+            return self._send(200, '{"ok":true}')
+        if path == "/api/fs/write/chunk":
+            n = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(n) if n else b""
+            received["fs_chunk_sizes"].append(len(raw))
+            if fs_write_state.get("fail_chunk"):
+                return self._send(200, '{"ok":false,"error":"io"}')
+            fs_write_state["buf"] += raw
+            return self._send(200, '{"ok":true}')
+        if path == "/api/fs/write/finish":
+            self._form()
+            received["fs_files"][fs_write_state["path"]] = bytes(fs_write_state["buf"])
+            fs_write_state["path"] = None
+            fs_write_state["buf"] = bytearray()
+            return self._send(200, '{"ok":true}')
+        if path == "/api/fs/write/abort":
+            self._form()
+            received["fs_abort"] += 1
+            fs_write_state["path"] = None
+            fs_write_state["buf"] = bytearray()
+            return self._send(200, '{"ok":true}')
         if path == "/api/debug/reboot":
             form = self._form()
             if form.get("confirm") != "1":
@@ -414,16 +462,18 @@ def main():
 
         resp = client.request("tools/list")
         names = [t.get("name") for t in (resp.get("result") or {}).get("tools", [])]
-        check("tools/list has the 10 debug tools",
+        check("tools/list has the 12 debug tools",
               names == ["debug_status", "debug_logs", "debug_cmd",
                         "debug_restart", "debug_logfile_search", "debug_memdump",
                         "debug_mp3stat",
-                        "debug_tap", "debug_drag", "debug_screenshot"], names)
+                        "debug_tap", "debug_drag", "debug_screenshot",
+                        "debug_doro_upload", "debug_theme_upload"], names)
 
         is_err, text, _ = client.call("debug_status")
         check("debug_status ok via 2nd host (failover) + X-Token sent",
               not is_err and "192.168.1.50" in text and "log_head_seq" in text and
-              "sd_log_ok" in text, text[:300])
+              "sd_log_ok" in text and "ntp_state" in text and
+              "doro_ready" in text and "theme_loaded" in text, text[:300])
 
         is_err, text, _ = client.call("debug_logs", {"max_lines": 200})
         s1 = seqs_in(text)
@@ -650,6 +700,101 @@ def main():
               stat.get("frames") == 4242 and stat.get("zfill") == 7 and
               stat.get("qdepth_min") == 1 and stat.get("qempty") == 2 and
               stat.get("feed_gap_max_us") == 38000, text[:300])
+
+        # --- doro/theme upload -----------------------------------------
+        doro_blob = bytes(((i * 7 + 11) & 0xFF) for i in range(7000))
+        doro_host = os.path.join(cache_dir, "DORO.BIN")
+        with open(doro_host, "wb") as fh:
+            fh.write(doro_blob)
+        is_err, text, _ = client.call("debug_doro_upload", {})
+        try:
+            doro_res = json.loads(text)
+        except Exception:
+            doro_res = {}
+        check("debug_doro_upload without path -> ok=false JSON (no request)",
+              not is_err and doro_res.get("ok") is False and
+              "path" in (doro_res.get("error") or ""), text[:300])
+
+        is_err, text, _ = client.call("debug_doro_upload", {"path": doro_host})
+        try:
+            doro_res = json.loads(text)
+        except Exception:
+            doro_res = {}
+        check("debug_doro_upload uploads DORO/DORO.BIN in <=3000B chunks, "
+              "mkdir DORO, reloads and polls [DORO] loaded",
+              not is_err and doro_res.get("ok") is True and
+              doro_res.get("remote") == "DORO/DORO.BIN" and
+              doro_res.get("bytes") == len(doro_blob) and
+              doro_res.get("reloaded") is True and
+              (doro_res.get("log") or "").startswith("[DORO] loaded bytes=7000") and
+              received["fs_files"].get("DORO/DORO.BIN") == doro_blob and
+              received["fs_mkdir"] == ["DORO"] and
+              received["fs_chunk_sizes"] and
+              max(received["fs_chunk_sizes"]) <= 3000, text[:300])
+
+        cmds_before = len(received["cmd"])
+        is_err, text, _ = client.call("debug_doro_upload",
+                                      {"path": doro_host, "reload": False})
+        try:
+            doro_res = json.loads(text)
+        except Exception:
+            doro_res = {}
+        check("debug_doro_upload second run ignores mkdir exists, "
+              "reload=false sends no cmd",
+              not is_err and doro_res.get("ok") is True and
+              doro_res.get("reloaded") is False and
+              received["fs_mkdir"] == ["DORO", "DORO"] and
+              len(received["cmd"]) == cmds_before, text[:300])
+
+        theme_text = "surface=#101010\nprimary=FFA6CF\n# comment\nbadline\n"
+        is_err, text, _ = client.call("debug_theme_upload", {"text": theme_text})
+        try:
+            theme_res = json.loads(text)
+        except Exception:
+            theme_res = {}
+        check("debug_theme_upload text uploads THEME.CFG, reloads and "
+              "polls [THEME] loaded",
+              not is_err and theme_res.get("ok") is True and
+              theme_res.get("remote") == "THEME.CFG" and
+              theme_res.get("bytes") == len(theme_text.encode("utf-8")) and
+              theme_res.get("reloaded") is True and
+              (theme_res.get("log") or "").startswith("[THEME] loaded bytes=") and
+              received["fs_files"].get("THEME.CFG") == theme_text.encode("utf-8"),
+              text[:300])
+
+        is_err, text, _ = client.call("debug_theme_upload", {})
+        try:
+            theme_res = json.loads(text)
+        except Exception:
+            theme_res = {}
+        check("debug_theme_upload without path/text -> ok=false JSON",
+              not is_err and theme_res.get("ok") is False, text[:300])
+
+        is_err, text, _ = client.call("debug_theme_upload",
+                                      {"path": doro_host, "text": "x=1\n"})
+        try:
+            theme_res = json.loads(text)
+        except Exception:
+            theme_res = {}
+        check("debug_theme_upload with both path and text -> ok=false JSON",
+              not is_err and theme_res.get("ok") is False, text[:300])
+
+        fs_write_state["fail_chunk"] = True
+        aborts_before = received["fs_abort"]
+        is_err, text, _ = client.call("debug_theme_upload",
+                                      {"text": "surface=000000\n", "reload": False})
+        fs_write_state["fail_chunk"] = False
+        try:
+            theme_res = json.loads(text)
+        except Exception:
+            theme_res = {}
+        check("debug_theme_upload chunk failure aborts write, ok=false",
+              not is_err and theme_res.get("ok") is False and
+              received["fs_abort"] == aborts_before + 1, text[:300])
+
+        is_err, text, _ = client.call("debug_cmd", {"cmd": "doro_reload"})
+        check("debug_cmd accepts doro_reload (whitelist)",
+              not is_err and "doro_reload" in text, text[:200])
 
         unknown_name = "no_such_tool_é"
         is_err, text, _ = client.call(unknown_name)

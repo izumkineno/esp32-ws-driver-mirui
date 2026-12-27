@@ -43,6 +43,11 @@ TIMEOUT_S = 6
 LOGFILE_NAME = "DEBUG.LOG"
 LOGFILE_CAP = 1024 * 1024
 FS_CHUNK = 8192  # device /api/fs/read caps len at 8192
+FS_WRITE_CHUNK = 3000  # device /api/fs/write/chunk bodies are capped (~3000 B)
+DORO_REMOTE = "DORO/DORO.BIN"
+THEME_REMOTE = "THEME.CFG"
+DORO_MARKERS = ("[DORO] loaded", "[DORO] load failed")
+THEME_MARKERS = ("[THEME] loaded", "[THEME] defaults", "[THEME] read failed")
 MEMDUMP_NAME = "MEMDUMP.BIN"
 MEMDUMP_CAP = 2 * 1024 * 1024  # internal SRAM total is ~450 KiB; cap download at 2 MiB
 MEMDUMP_POLL_TIMEOUT_S = 90
@@ -75,7 +80,8 @@ SERVER_NAME = "mirui-debug"
 SERVER_VERSION = "0.1"
 DEFAULT_PROTOCOL = "2024-11-05"
 
-DEBUG_CMDS = ("page", "mp3", "ap", "loglevel", "clearlog", "memdump", "diag", "mp3stat")
+DEBUG_CMDS = ("page", "mp3", "ap", "loglevel", "clearlog", "memdump", "diag",
+              "mp3stat", "doro_reload", "theme_reload")
 
 
 def log(*args):
@@ -143,13 +149,19 @@ class Device:
     def _ordered(self):
         return [self.hosts[self.good]] + [h for i, h in enumerate(self.hosts) if i != self.good]
 
-    def request(self, method, path, form=None):
+    def request(self, method, path, form=None, raw=None, content_type=None):
         """Return (status, headers, body_bytes). HTTP error statuses are
         returned (definitive answer, no failover); only transport-level
-        failures fail over to the next host."""
+        failures fail over to the next host. Body is either `form`
+        (urlencoded dict) or `raw` (bytes sent as-is with `content_type`,
+        default application/octet-stream); pass at most one."""
+        if form is not None and raw is not None:
+            raise DeviceError("request: pass either form or raw, not both")
         data = None
         if form is not None:
             data = urllib.parse.urlencode(form).encode("utf-8")
+        elif raw is not None:
+            data = bytes(raw)
         last_err = None
         tried = []
         for base in self._ordered():
@@ -159,6 +171,9 @@ class Device:
                 req.add_header("X-Token", self.token)
             if form is not None:
                 req.add_header("Content-Type", "application/x-www-form-urlencoded")
+            elif raw is not None:
+                req.add_header("Content-Type",
+                               content_type or "application/octet-stream")
             try:
                 with self._opener.open(req, timeout=TIMEOUT_S) as resp:
                     body = resp.read()
@@ -964,6 +979,218 @@ def tool_mp3stat(sess, args):
     result.update(fields)
     return json.dumps(result, ensure_ascii=False, sort_keys=True)
 
+# --------------------------------------------------------------------------
+# FS upload (Doro pack / theme config) + reload confirmation
+# --------------------------------------------------------------------------
+
+def _fs_json(sess, path, form=None, raw=None, content_type=None):
+    """POST a /api/fs/* endpoint and require a JSON {"ok":true} reply.
+    The device answers HTTP 200 with {"ok":false,"error":...} for FS
+    failures, so the JSON body is the real status."""
+    status, _h, body = sess.device.request(
+        "POST", path, form=form, raw=raw, content_type=content_type)
+    text = body.decode("utf-8", "replace").strip()
+    obj = None
+    if text:
+        try:
+            obj = json.loads(text)
+        except Exception:
+            obj = None
+    if status != 200 or not isinstance(obj, dict) or obj.get("ok") is not True:
+        raise DeviceError("POST %s -> HTTP %d: %s" %
+                          (path, status, text[:200] or "(empty body)"))
+    return obj
+
+
+def _fs_mkdir(sess, path):
+    """mkdir ignoring an already-existing directory (error "exists")."""
+    try:
+        _fs_json(sess, "/api/fs/mkdir", form={"path": path})
+    except DeviceError as e:
+        if "exists" not in str(e):
+            raise
+
+
+def _fs_upload(sess, remote, data, mkdir_parent=None):
+    """Upload `data` to SD `remote` via write/begin + <=3000 B raw chunks
+    + write/finish; aborts the in-progress write on any failure."""
+    if mkdir_parent:
+        _fs_mkdir(sess, mkdir_parent)
+    _fs_json(sess, "/api/fs/write/begin", form={"path": remote})
+    try:
+        for off in range(0, len(data), FS_WRITE_CHUNK):
+            _fs_json(sess, "/api/fs/write/chunk",
+                     raw=data[off:off + FS_WRITE_CHUNK],
+                     content_type="application/octet-stream")
+        _fs_json(sess, "/api/fs/write/finish", form={})
+    except Exception:
+        try:
+            _fs_json(sess, "/api/fs/write/abort", form={})
+        except Exception:
+            pass
+        raise
+
+
+def _poll_log_marker(sess, since, timeout_s, markers):
+    """Poll /api/debug/log from `since` until a line containing any marker
+    appears; return the matched text (from the marker on), or None on
+    timeout. Transient poll failures are retried until the deadline."""
+    dev = sess.device
+    cursor = since
+    deadline = time.monotonic() + timeout_s
+    while True:
+        try:
+            path = "/api/debug/log?since=%d&max=200" % cursor
+            status, _h, body = dev.request("GET", path)
+            if status != 200:
+                raise DeviceError("GET %s -> HTTP %d: %s" %
+                                  (path, status,
+                                   body.decode("utf-8", "replace")[:200]))
+            header, rows = _parse_log_page(body)
+            try:
+                nxt = int(header.get("next", cursor))
+            except (TypeError, ValueError):
+                nxt = cursor
+            if rows:
+                nxt = max(nxt, rows[-1][0] + 1)
+            cursor = nxt
+            sess.last_seq = cursor
+            for _seq, _ts, text in rows:
+                for marker in markers:
+                    found = _memdump_marker_text(text, marker)
+                    if found is not None:
+                        return found
+        except Exception:
+            pass  # retry until the deadline; caller reports the timeout
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.5)
+
+
+def _upload_result(remote, nbytes):
+    return {"ok": False, "remote": remote, "bytes": nbytes,
+            "reloaded": False, "log": None}
+
+
+def _upload_fail(remote, reason, nbytes=0):
+    result = _upload_result(remote, nbytes)
+    result["error"] = str(reason)
+    return json.dumps(result, ensure_ascii=False, sort_keys=True)
+
+
+def _check_bool_arg(name, value, default):
+    if value is None:
+        return default
+    if not isinstance(value, bool):
+        raise DeviceError("argument %r must be a boolean" % name)
+    return value
+
+
+def _upload_tool(sess, remote, data, mkdir_parent, cmd, markers,
+                 reload_enabled, timeout_s):
+    """Shared upload flow. Returns JSON {ok, remote, bytes, reloaded,
+    log[, error]}; never raises. `ok` means the upload itself succeeded;
+    when reload is requested, `reloaded`/`log` report the confirmed
+    device-side reload line (which may itself be a failure line, e.g.
+    '[DORO] load failed ...'), and `error` explains an unconfirmed reload."""
+    result = _upload_result(remote, len(data))
+    try:
+        _fs_upload(sess, remote, data, mkdir_parent=mkdir_parent)
+    except Exception as e:
+        result["error"] = "upload to %s failed: %s" % (remote, e)
+        return json.dumps(result, ensure_ascii=False, sort_keys=True)
+    result["ok"] = True
+    if not reload_enabled:
+        return json.dumps(result, ensure_ascii=False, sort_keys=True)
+    try:
+        since = _log_head_seq(sess)
+    except Exception as e:
+        result["error"] = ("cannot determine log head seq before %s "
+                           "trigger: %s" % (cmd, e))
+        return json.dumps(result, ensure_ascii=False, sort_keys=True)
+    try:
+        status, _h, body = sess.device.request(
+            "POST", "/api/debug/cmd", form={"cmd": cmd})
+    except Exception as e:
+        result["error"] = "%s submit failed: %s" % (cmd, e)
+        return json.dumps(result, ensure_ascii=False, sort_keys=True)
+    text = body.decode("utf-8", "replace").strip()
+    body_obj = None
+    if text.startswith("{"):
+        try:
+            body_obj = json.loads(text)
+        except Exception:
+            body_obj = None
+    if status != 200 or (isinstance(body_obj, dict)
+                         and body_obj.get("ok") is False):
+        result["error"] = ("%s trigger refused by device (HTTP %d): %s" %
+                           (cmd, status, text[:500]))
+        return json.dumps(result, ensure_ascii=False, sort_keys=True)
+    line = _poll_log_marker(sess, since, timeout_s, markers)
+    if line is None:
+        result["error"] = ("timeout waiting for %s log line after %ds "
+                           "(since=%d)" % (" / ".join(markers), timeout_s, since))
+        return json.dumps(result, ensure_ascii=False, sort_keys=True)
+    result["reloaded"] = True
+    result["log"] = line
+    return json.dumps(result, ensure_ascii=False, sort_keys=True)
+
+
+def tool_doro_upload(sess, args):
+    """Upload a host DORO.BIN pack to SD DORO/DORO.BIN (mkdir DORO,
+    ignoring exists), then optionally trigger cmd=doro_reload and poll
+    for '[DORO] loaded' / '[DORO] load failed'. Returns JSON
+    {ok, remote, bytes, reloaded, log[, error]}; never raises."""
+    try:
+        path = args.get("path")
+        if not isinstance(path, str) or not path:
+            raise DeviceError("argument 'path' (host DORO.BIN file) is required")
+        reload_enabled = _check_bool_arg("reload", args.get("reload"), True)
+        timeout_s = _check_int_arg("timeout_s", args.get("timeout_s", 30), 1, 120)
+        try:
+            with open(path, "rb") as fh:
+                data = fh.read()
+        except OSError as e:
+            raise DeviceError("cannot read host file %r: %s" % (path, e))
+    except Exception as e:
+        return _upload_fail(DORO_REMOTE, e)
+    return _upload_tool(sess, DORO_REMOTE, data, "DORO", "doro_reload",
+                        DORO_MARKERS, reload_enabled, timeout_s)
+
+
+def tool_theme_upload(sess, args):
+    """Upload THEME.CFG to the SD root from a host file (`path`) or
+    inline `text` (exactly one required), then optionally trigger
+    cmd=theme_reload and poll for '[THEME] loaded' / '[THEME] defaults'
+    / '[THEME] read failed'. Returns JSON {ok, remote, bytes, reloaded,
+    log[, error]}; never raises."""
+    try:
+        path = args.get("path")
+        text = args.get("text")
+        if path is not None and text is not None:
+            raise DeviceError("provide only one of 'path' and 'text'")
+        if path is not None and (not isinstance(path, str) or not path):
+            raise DeviceError("argument 'path' must be a non-empty string")
+        if text is not None and not isinstance(text, str):
+            raise DeviceError("argument 'text' must be a string")
+        if path is None and text is None:
+            raise DeviceError("one of 'path' (host THEME.CFG file) or "
+                              "'text' (inline config) is required")
+        reload_enabled = _check_bool_arg("reload", args.get("reload"), True)
+        timeout_s = _check_int_arg("timeout_s", args.get("timeout_s", 15), 1, 60)
+        if text is not None:
+            data = text.encode("utf-8")
+        else:
+            try:
+                with open(path, "rb") as fh:
+                    data = fh.read()
+            except OSError as e:
+                raise DeviceError("cannot read host file %r: %s" % (path, e))
+    except Exception as e:
+        return _upload_fail(THEME_REMOTE, e)
+    return _upload_tool(sess, THEME_REMOTE, data, None, "theme_reload",
+                        THEME_MARKERS, reload_enabled, timeout_s)
+
 
 # --------------------------------------------------------------------------
 # Remote UI interaction: touch injection + screenshot
@@ -1315,6 +1542,44 @@ TOOLS = {
                        "description": "Optional nearest-neighbour downscale width (90..360); height scales proportionally."},
          }},
         tool_screenshot,
+    ),
+    "debug_doro_upload": (
+        "Upload a host DORO.BIN pack to SD DORO/DORO.BIN via the file API "
+        "(mkdir DORO ignoring exists, then write/begin + <=3000 B raw chunks "
+        "+ write/finish; aborts on error), then optionally trigger "
+        "cmd=doro_reload and poll the log ring for '[DORO] loaded' or "
+        "'[DORO] load failed' (default timeout 30s). Returns JSON "
+        "{ok, remote, bytes, reloaded, log}; ok means the upload succeeded, "
+        "log is the matched device line (may itself report load failure).",
+        {"type": "object",
+         "required": ["path"],
+         "properties": {
+             "path": {"type": "string", "description": "Host path to the DORO.BIN pack file."},
+             "reload": {"type": "boolean", "default": True,
+                        "description": "Trigger doro_reload and wait for the device log line."},
+             "timeout_s": {"type": "integer", "default": 30, "minimum": 1, "maximum": 120,
+                           "description": "Max seconds to wait for the reload log line."},
+         }},
+        tool_doro_upload,
+    ),
+    "debug_theme_upload": (
+        "Upload THEME.CFG to the SD root via the file API (write/begin + "
+        "<=3000 B raw chunks + write/finish; aborts on error) from a host "
+        "file (`path`) or inline `text` (exactly one required), then "
+        "optionally trigger cmd=theme_reload and poll the log ring for "
+        "'[THEME] loaded' / '[THEME] defaults' / '[THEME] read failed' "
+        "(default timeout 15s). Returns JSON {ok, remote, bytes, reloaded, "
+        "log}; ok means the upload succeeded, log is the matched device line.",
+        {"type": "object",
+         "properties": {
+             "path": {"type": "string", "description": "Host path to the THEME.CFG file (alternative to text)."},
+             "text": {"type": "string", "description": "Inline THEME.CFG contents (alternative to path)."},
+             "reload": {"type": "boolean", "default": True,
+                        "description": "Trigger theme_reload and wait for the device log line."},
+             "timeout_s": {"type": "integer", "default": 15, "minimum": 1, "maximum": 60,
+                           "description": "Max seconds to wait for the reload log line."},
+         }},
+        tool_theme_upload,
     ),
 }
 

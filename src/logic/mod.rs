@@ -12,3 +12,6 @@ pub mod sd_browser;
 pub mod sd_ops;
 pub mod memdump;
 pub mod debug_log;
+pub mod doro;
+pub mod theme_cfg;
+pub mod time_sync;

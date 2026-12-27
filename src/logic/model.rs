@@ -70,6 +70,58 @@ pub const PAGE_PERF: u8 = 8;
 pub const PAGE_SCREEN_TEST: u8 = 9;
 pub const PAGE_BATTERY: u8 = 10;
 pub const PAGE_SYSTEM: u8 = 11;
+/// Doro desk-clock home page (boot page; 0..=11 unchanged).
+pub const PAGE_CLOCK: u8 = 12;
+
+/// NTP sync states packed into `clock_ui` bits 29..31.
+pub const NTP_OFFLINE: u8 = 0;
+pub const NTP_SYNCING: u8 = 1;
+pub const NTP_SYNCED: u8 = 2;
+
+/// Doro actions queued by the UI (`queue_doro_action`) and
+/// consumed by the Doro runtime (`take_doro_action`).
+pub const DORO_ACT_NONE: u32 = 0;
+pub const DORO_ACT_TAP: u32 = 1;
+
+/// Packed `clock_ui` layout: bits 0..5 hour, 5..11 minute,
+/// 11..17 second, 17..21 month (1..12), 21..26 day (1..31),
+/// 26..29 weekday (0=SUN..6=SAT), 29..31 NTP state.
+pub fn clock_ui_pack(hour: u8, minute: u8, second: u8, month: u8, day: u8, weekday: u8, ntp: u8) -> u32 {
+    (u32::from(hour & 0x1f))
+        | (u32::from(minute & 0x3f) << 5)
+        | (u32::from(second & 0x3f) << 11)
+        | (u32::from(month & 0x0f) << 17)
+        | (u32::from(day & 0x1f) << 21)
+        | (u32::from(weekday & 0x07) << 26)
+        | (u32::from(ntp & 0x03) << 29)
+}
+
+pub fn clock_ui_hour(v: u32) -> u8 { (v & 0x1f) as u8 }
+pub fn clock_ui_minute(v: u32) -> u8 { ((v >> 5) & 0x3f) as u8 }
+pub fn clock_ui_second(v: u32) -> u8 { ((v >> 11) & 0x3f) as u8 }
+pub fn clock_ui_month(v: u32) -> u8 { ((v >> 17) & 0x0f) as u8 }
+pub fn clock_ui_day(v: u32) -> u8 { ((v >> 21) & 0x1f) as u8 }
+pub fn clock_ui_weekday(v: u32) -> u8 { ((v >> 26) & 0x07) as u8 }
+pub fn clock_ui_ntp(v: u32) -> u8 { ((v >> 29) & 0x03) as u8 }
+
+/// Packed `doro_ui` layout: bit 0 focus, bit 1 poke (poke clip
+/// active), bits 2..5 bubble index (0..4), bits 5..9 frame index
+/// (0..7), bits 9..15 signed y offset encoded `(y+32)&0x3f`
+/// (y clamped to -32..=31).
+pub fn doro_ui_pack(focus: bool, poke: bool, bubble: u8, frame: u8, y_off: i32) -> u32 {
+    let y = y_off.clamp(-32, 31);
+    u32::from(focus)
+        | (u32::from(poke) << 1)
+        | (u32::from(bubble & 0x07) << 2)
+        | (u32::from(frame & 0x0f) << 5)
+        | (((y + 32) as u32 & 0x3f) << 9)
+}
+
+pub fn doro_ui_focus(v: u32) -> bool { v & 0x01 != 0 }
+pub fn doro_ui_poke(v: u32) -> bool { v & 0x02 != 0 }
+pub fn doro_ui_bubble(v: u32) -> u8 { ((v >> 2) & 0x07) as u8 }
+pub fn doro_ui_frame(v: u32) -> u8 { ((v >> 5) & 0x0f) as u8 }
+pub fn doro_ui_yoff(v: u32) -> i32 { ((v >> 9) & 0x3f) as i32 - 32 }
 
 /// Screen-test sub-page modes (`MonitorModel::screen_mode`).
 pub const SCREEN_MODE_MENU: u8 = 0;
@@ -379,16 +431,30 @@ pub struct MonitorModel {
     /// revision. One observed field keeps reactive bindings minimal.
     #[observe]
     pub screen_ui: u32,
+    /// CLOCK page packed state/time (see `clock_ui_pack`):
+    /// local HH:MM:SS, date and NTP state, published by the time
+    /// service; `update` never overwrites it.
+    #[observe]
+    pub clock_ui: u32,
+    /// Doro animation state (see `doro_ui_pack`): focus/poke,
+    /// bubble and frame indices, y offset. Published by the Doro
+    /// runtime; `update` never overwrites it.
+    #[observe]
+    pub doro_ui: u32,
+    /// Queued Doro action (`DORO_ACT_*`); consumed and cleared by
+    /// `MonitorHandle::take_doro_action`.
+    #[observe]
+    pub doro_action: u32,
 }
 
 impl MonitorModel {
     /// Build the initial model value from a snapshot (plain
-    /// constructor, not a model proxy). Boots into the function
-    /// list so the RESOURCE MONITOR row is the first thing on
-    /// screen; its tap opens the monitor page.
+    /// constructor, not a model proxy). Boots into the Doro desk
+    /// clock; swipe right (or the list header pill) navigates
+    /// between the clock and the function list.
     pub fn from_snapshot(s: &MonitorSnapshot) -> Self {
         Self {
-            page: PAGE_LIST,
+            page: PAGE_CLOCK,
             cpu0_pct: s.cpu0_pct,
             cpu1_pct: s.cpu1_pct,
             heap_used_kib: s.heap_used_kib,
@@ -450,6 +516,9 @@ impl MonitorModel {
             perf_ms10: 0,
             perf_ring: false,
             screen_ui: screen_ui_pack(SCREEN_MODE_MENU, 0, BACKLIGHT_MAX_PCT, 0),
+            clock_ui: clock_ui_pack(0, 0, 0, 0, 0, 0, NTP_OFFLINE),
+            doro_ui: doro_ui_pack(false, false, 0, 0, 0),
+            doro_action: DORO_ACT_NONE,
         }
     }
 }
@@ -494,6 +563,27 @@ impl MonitorModel {
     /// Return to the function list (any tap on the monitor page).
     pub fn goto_list(&mut self) {
         self.page = PAGE_LIST;
+    }
+
+    /// Open the Doro desk clock (boot page; list header tap /
+    /// swipe-left from the function list).
+    pub fn goto_clock(&mut self) {
+        self.page = PAGE_CLOCK;
+    }
+
+    /// Publish packed clock state (`clock_ui_pack`; time service).
+    pub fn set_clock_ui(&mut self, v: u32) {
+        self.clock_ui = v;
+    }
+
+    /// Publish packed Doro animation state (`doro_ui_pack`).
+    pub fn set_doro_ui(&mut self, v: u32) {
+        self.doro_ui = v;
+    }
+
+    /// Queue one Doro action (`DORO_ACT_*`) for the Doro runtime.
+    pub fn queue_doro_action(&mut self, act: u32) {
+        self.doro_action = act;
     }
 
     /// Open the SD file-list page.
@@ -1048,6 +1138,18 @@ impl MonitorHandle {
     pub fn goto_list(&self) {
         self.model.goto_list();
     }
+
+    /// Open the Doro desk clock.
+    pub fn goto_clock(&self) {
+        self.model.goto_clock();
+    }
+
+    pub fn clock_ui(&self) -> u32 { self.model.clock_ui() }
+    pub fn doro_ui(&self) -> u32 { self.model.doro_ui() }
+    pub fn set_clock_ui(&self, v: u32) { self.model.set_clock_ui(v); }
+    pub fn set_doro_ui(&self, v: u32) { self.model.set_doro_ui(v); }
+    pub fn queue_doro_action(&self, act: u32) { self.model.queue_doro_action(act); }
+    pub fn take_doro_action(&self) -> u32 { let a = self.model.doro_action(); if a != DORO_ACT_NONE { self.model.queue_doro_action(DORO_ACT_NONE); } a }
 
     /// Current page route (`PAGE_*`).
     pub fn page(&self) -> u8 {

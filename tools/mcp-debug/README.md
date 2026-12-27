@@ -5,15 +5,15 @@
 
 设备端契约：`/api/debug/status`、`/api/debug/log?since=&max=`、
 `POST /api/debug/cmd`、`POST /api/debug/reboot`（Wave2）；
-文件接口为已上线的 `/api/fs/list|read`（`src/drivers/wifi.rs`）。
+文件接口为已上线的 `/api/fs/list|read|mkdir|write/begin|chunk|finish|abort`（`src/drivers/wifi.rs`）。
 
 ## 工具
 
 | 工具 | 参数 | 说明 |
 |---|---|---|
-| `debug_status` | — | 设备快照 JSON：state/ssid/ip/page、heap/psram、cpu0/cpu1、SD、battery、mp3、log ring seq（容忍缺字段） |
+| `debug_status` | — | 设备快照 JSON：state/ssid/ip/page、heap/psram、cpu0/cpu1、SD、battery、mp3、log ring seq、`ntp_state`（0=offline/1=syncing/2=synced）、`doro_ready`、`theme_loaded`（容忍缺字段） |
 | `debug_logs` | `since?` `tag?` `contains?` `max_lines?=200` | 拉日志环。无 `since` 时续拉会话游标 `last_seq`；gap（since 已被覆盖/清除）时结果明示并从最老可用 seq 续拉。`tag`/`contains` 为客户端过滤，游标仍推进 |
-| `debug_cmd` | `cmd∈page\|mp3\|ap\|loglevel\|clearlog\|memdump`，`arg?` | 白名单校验在 PC 侧先行，不合规不发请求；`POST /api/debug/cmd` 表单（`memdump` 一般应使用专用工具 `debug_memdump`） |
+| `debug_cmd` | `cmd∈page\|mp3\|ap\|loglevel\|clearlog\|memdump\|diag\|mp3stat\|doro_reload\|theme_reload`，`arg?` | 白名单校验在 PC 侧先行，不合规不发请求；`POST /api/debug/cmd` 表单（`memdump` 一般应使用专用工具 `debug_memdump`） |
 | `debug_restart` | `confirm:true`（必填），`force?` | `confirm!=true` 直接报错不发请求；`POST /api/debug/reboot`，409 busy_mp3 转为错误文本 |
 | `debug_logfile_search` | `keyword`，`context?=2`，`max_hits?=20` | 经文件接口分块（8KiB）下载 SD 根 `DEBUG.LOG` 到 `.cache/DEBUG.LOG`（上限 1MiB），按 list 的 size 判断缓存新鲜度，本地 grep 带上下文返回 |
 | `debug_tap` | `x` `y`（0..359，必填） | 在面板坐标（360×360）注入一次点击：`POST /api/debug/cmd` 表单 `cmd=touch&x&y` |
@@ -21,6 +21,8 @@
 | `debug_memdump` | `timeout_s?`（90，1..300） | 触发内部 SRAM 转储到 SD 根 `MEMDUMP.BIN`（`cmd=memdump`），轮询日志环等 `[MEMDUMP] done`，经文件接口下载到 `.cache/memdump-<时间戳>.bin`（上限 2MiB）并严格校验后返回 JSON（`heaps{dram2,dram_bss,dram_dcache:{addr,len,free}}`，保留 `path/size/sha256/uptime_ms/image_start/image_end/regions/done_line`） |
 
 | `debug_screenshot` | `max_w?`（90..360，默认 360） | 截取新帧 360×360 面板画面：经 `/api/debug/shot` 分块（32×8KiB）组装，校验快照代次 `gen` 一致（不一致自动重抓，最多 2 次），返回 PNG 图片块 + 文本摘要（`page=N 360x360 gen=G png=NB coords=panel-360-space`）；`max_w<360` 时对像素值做最近邻降采样，坐标仍为 360 空间 |
+| `debug_doro_upload` | `path`（必填，主机 DORO.BIN 文件），`reload?`（默认 true），`timeout_s?`（默认 30，1..120） | 上传 Doro 包到 SD `DORO/DORO.BIN`：先 `POST /api/fs/mkdir` 建 `DORO`（`exists` 忽略），再 `write/begin` + ≤3000B 原始分块 `write/chunk` + `write/finish`（任一步 JSON `ok!=true` 即调用 `write/abort` 并报错）；`reload=true` 时触发 `cmd=doro_reload`，从触发前捕获的 `log_head_seq` 轮询 `[DORO] loaded`/`[DORO] load failed`，返回 JSON `{ok, remote, bytes, reloaded, log}`（`ok` 表示上传本身成功，`log` 为命中的设备行，本身可能就是失败行） |
+| `debug_theme_upload` | `path?` 或 `text?`（二选一必填），`reload?`（默认 true），`timeout_s?`（默认 15，1..60） | 上传 `THEME.CFG` 到 SD 根目录（begin/分块/finish/abort 与 JSON 校验同上，数据源为主机文件或内联文本）；`reload=true` 时触发 `cmd=theme_reload` 并轮询 `[THEME] loaded`/`[THEME] defaults`/`[THEME] read failed`，返回同样的 JSON 形状 |
 
 `debug_memdump` 校验要点（任一失败以 `isError` 结构化错误返回、不静默成功）：
 
@@ -85,7 +87,8 @@ o2ctl mcp mount mirui-debug --cwd E:/Code/ESP32/esp32-ws-driver-mirui --env MIRU
 
 - `GET /api/fs/list?path=` → JSON `{"ok":true,"exfat":0|1,"items":[{"name","dir":0|1,"size"}]}`；注意错误也是 HTTP 200 + `{"ok":false,"error":"..."}`，401 为 `{"ok":false,"error":"unauthorized"}`。
 - `GET /api/fs/read?path=&off=&len=`（`len` 默认 8192、上限 8192）→ 成功为**原始二进制**（`application/octet-stream`，Content-Length 为实际返回字节，EOF 短读）；错误同样是 200 + JSON。客户端靠 Content-Type / `{"ok":false` 前缀区分。
-- 两个接口均需 `X-Token` 头。
+- `POST /api/fs/mkdir`（表单 `path=`）与 `POST /api/fs/write/begin|chunk|finish|abort`：begin 为表单 `path=`，chunk 为原始二进制 body（≤3000B），finish/abort 无 body；成功 `{"ok":true}`，失败同样 HTTP 200 + `{"ok":false,"error":"exists|io|..."}`。`debug_doro_upload`/`debug_theme_upload` 走此组接口，后续任意一步失败都会 abort 收尾半成品文件。
+- 上述接口均需 `X-Token` 头。
 
 ## 自测
 
@@ -98,4 +101,5 @@ python3 tools/mcp-debug/selftest.py
 过滤、cmd 白名单与转发、restart 未 confirm 被拒、logfile_search 命中与缓存复用，
 断言后打印 PASS/FAIL 并自退（无后台进程残留）。另覆盖 tap/drag 参数校验与表单转发、
 `/api/debug/shot` 分块组装与 PNG 解码（首行红/绿/蓝/白/黑）、`max_w` 降采样、
-代次中途变化时的自动重抓（工具总数 9，含 `debug_memdump`）。
+代次中途变化时的自动重抓，以及 doro/theme 上传（mkdir `exists` 忽略、≤3000B 分块
+组装、chunk 失败 abort、reload 后日志行轮询命中；工具总数 12）。

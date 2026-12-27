@@ -13,8 +13,9 @@ use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use embassy_time::Timer;
 
 use super::model::{
-    MonitorHandle, MonitorSnapshot, PAGE_AUDIO, PAGE_BATTERY, PAGE_FX, PAGE_LIST, PAGE_MONITOR,
-    PAGE_MP3, PAGE_PERF, PAGE_SCREEN_TEST, PAGE_SD, PAGE_SYSTEM, PAGE_TEXT, PAGE_WIFI,
+    MonitorHandle, MonitorSnapshot, PAGE_AUDIO, PAGE_BATTERY, PAGE_CLOCK, PAGE_FX,
+    PAGE_LIST, PAGE_MONITOR, PAGE_MP3, PAGE_PERF, PAGE_SCREEN_TEST, PAGE_SD, PAGE_SYSTEM,
+    PAGE_TEXT, PAGE_WIFI,
 };
 use super::sd_ops::SdRemote;
 
@@ -29,6 +30,8 @@ pub const CMD_TOUCH: u32 = 6;
 pub const CMD_MEMDUMP: u32 = 7;
 pub const CMD_DIAG: u32 = 8;
 pub const CMD_MP3STAT: u32 = 9;
+pub const CMD_DORO_RELOAD: u32 = 10;
+pub const CMD_THEME_RELOAD: u32 = 11;
 
 /// Response codes: 0 = OK, negative = executor error.
 pub const RESP_OK: i32 = 0;
@@ -413,6 +416,7 @@ fn execute(handle: &MonitorHandle, cmd: u32, arg: u32, arg2: u32, arg3: u32, dia
         CMD_PAGE => {
             match arg as u8 {
                 PAGE_LIST => handle.goto_list(),
+                PAGE_CLOCK => handle.goto_clock(),
                 PAGE_MONITOR => handle.goto_monitor(),
                 PAGE_SD => handle.goto_sd(),
                 PAGE_TEXT => handle.goto_text(),
@@ -495,6 +499,14 @@ fn execute(handle: &MonitorHandle, cmd: u32, arg: u32, arg2: u32, arg3: u32, dia
                     crate::dlog!("[MP3STB] {}", line);
                 }
             }
+            RESP_OK
+        }
+        CMD_DORO_RELOAD => {
+            crate::logic::doro::request_reload();
+            RESP_OK
+        }
+        CMD_THEME_RELOAD => {
+            crate::logic::theme_cfg::request_reload();
             RESP_OK
         }
         _ => RESP_ERR,

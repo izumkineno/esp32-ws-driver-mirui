@@ -1,0 +1,19 @@
+# THEME.CFG example - Doro midnight palette (built-in defaults).
+# Copy to the SD card root as THEME.CFG and reload to apply.
+# Format: key=#RRGGBB (the leading # is optional).
+# Missing or invalid keys keep their default value.
+surface=#0B0D22
+surface_variant=#171A3B
+card_hi=#121538
+track=#1E1B45
+outline=#34325E
+on_surface=#FFF6F8
+on_surface_variant=#9B97C4
+primary=#FFA6CF
+on_primary=#1A1030
+secondary=#B9B4FF
+tertiary=#7CE4C5
+success=#7CE4C5
+warning=#FFC46B
+error=#FF78B7
+shadow=#060812

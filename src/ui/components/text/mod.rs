@@ -51,6 +51,8 @@ pub(crate) fn glyph(c: u8) -> [u8; 7] {
         b'<' => [0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02],
         b'>' => [0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08],
         b'?' => [0x0e, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04],
+        b'!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
+        b'~' => [0x00, 0x00, 0x0c, 0x13, 0x06, 0x00, 0x00],
         _ => [0; 7],
     }
 }
@@ -58,13 +60,13 @@ pub(crate) fn glyph(c: u8) -> [u8; 7] {
 /// Normalize a byte for the 5x7 stamp font (SD filenames/text):
 /// lowercase -> uppercase; space kept; newline/CR/tab -> space
 /// (reader line layout); printable set (A-Z 0-9 % : / . - + < > ?)
-/// kept; everything else -> '?'.
+/// plus `!`/`~` kept; everything else -> '?'.
 pub(crate) fn norm_byte(b: u8) -> u8 {
     match b {
         b'a'..=b'z' => b - 32,
         b' ' => b' ',
         b'\n' | b'\r' | b'\t' => b' ',
-        b'A'..=b'Z' | b'0'..=b'9' | b'%' | b':' | b'/' | b'.' | b'-' | b'+' | b'<' | b'>' | b'?' => b,
+        b'A'..=b'Z' | b'0'..=b'9' | b'%' | b':' | b'/' | b'.' | b'-' | b'+' | b'<' | b'>' | b'?' | b'!' | b'~' => b,
         _ => b'?',
     }
 }

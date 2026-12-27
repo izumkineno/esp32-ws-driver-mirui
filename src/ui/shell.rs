@@ -8,12 +8,12 @@ use mirui::prelude::*;
 use mirui::ui::widgets::page_view::CreatePage;
 
 use crate::logic::model::{
-    MonitorModel, PAGE_AUDIO, PAGE_BATTERY, PAGE_FX, PAGE_LIST, PAGE_MONITOR, PAGE_MP3, PAGE_PERF,
-    PAGE_SCREEN_TEST, PAGE_SD, PAGE_SYSTEM, PAGE_TEXT, PAGE_WIFI,
+    MonitorModel, PAGE_AUDIO, PAGE_BATTERY, PAGE_CLOCK, PAGE_FX, PAGE_LIST, PAGE_MONITOR, PAGE_MP3,
+    PAGE_PERF, PAGE_SCREEN_TEST, PAGE_SD, PAGE_SYSTEM, PAGE_TEXT, PAGE_WIFI,
 };
 
 use super::pages::{
-    page_audio, page_battery, page_fx, page_list, page_monitor, page_mp3, page_perf,
+    page_audio, page_battery, page_clock, page_fx, page_list, page_monitor, page_mp3, page_perf,
     page_screen_test, page_sd, page_system, page_text, page_wifi,
 };
 
@@ -44,6 +44,7 @@ pub(crate) fn create_home_page(
         PAGE_PERF => ui! { page_perf(model) },
         PAGE_SCREEN_TEST => ui! { page_screen_test(model) },
         PAGE_SYSTEM => ui! { page_system(model) },
+        PAGE_CLOCK => ui! { page_clock(model) },
         _ => ui! { page_list(model) },
     }
 }

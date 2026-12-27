@@ -9,6 +9,7 @@ use mirui::prelude::*;
 use mirui::ui::theme::WidgetState;
 
 use super::components::text::{glyph, norm_byte, text_width};
+use crate::logic::theme_cfg::ThemePalette;
 
 /// Panel size and round-panel center in surface-absolute logical
 /// coordinates (the paint `Rect` already folds in the safe-area top
@@ -39,31 +40,37 @@ fn rgb(hex: u32) -> Color {
     )
 }
 
-/// The app theme ("midnight"): deep navy surface, cyan primary
-/// accents, plus the custom `ui.track` / `ui.card_hi` / `ui.warning`
-/// tokens the shared component kit resolves through `palette()`.
-pub(crate) fn app_theme() -> Theme {
+/// Build the app `Theme` from a resolved [`ThemePalette`]: every
+/// built-in role plus the custom `ui.track` / `ui.card_hi` /
+/// `ui.warning` tokens the shared component kit resolves through
+/// `palette()`.
+pub(crate) fn theme_from_palette(p: &ThemePalette) -> Theme {
     Theme::dark()
-        .with_info(ThemeInfo::new(
-            "midnight",
-            "Midnight",
-            "Deep navy panel palette",
-        ))
-        .with(ColorToken::Primary, rgb(0x5EDCFF))
-        .with(ColorToken::OnPrimary, rgb(0x06131F))
-        .with(ColorToken::Secondary, rgb(0xB39CFF))
-        .with(ColorToken::Tertiary, rgb(0x5EEAD4))
-        .with(ColorToken::Surface, rgb(0x09111F))
-        .with(ColorToken::OnSurface, rgb(0xF0F6FF))
-        .with(ColorToken::SurfaceVariant, rgb(0x142238))
-        .with(ColorToken::OnSurfaceVariant, rgb(0x93A8C4))
-        .with(ColorToken::Outline, rgb(0x2B4162))
-        .with(ColorToken::Success, rgb(0x4ADE80))
-        .with(ColorToken::Error, rgb(0xFF7A90))
-        .with(ColorToken::Shadow, rgb(0x040918))
-        .with(ColorToken::custom("ui.track"), rgb(0x1E324C))
-        .with(ColorToken::custom("ui.card_hi"), rgb(0x1B2F4B))
-        .with(ColorToken::custom("ui.warning"), rgb(0xFBBF24))
+        .with_info(ThemeInfo::new("doro", "Doro", "Doro midnight palette"))
+        .with(ColorToken::Primary, rgb(p.primary))
+        .with(ColorToken::OnPrimary, rgb(p.on_primary))
+        .with(ColorToken::Secondary, rgb(p.secondary))
+        .with(ColorToken::Tertiary, rgb(p.tertiary))
+        .with(ColorToken::OnSecondary, rgb(p.on_primary))
+        .with(ColorToken::OnTertiary, rgb(p.on_primary))
+        .with(ColorToken::Surface, rgb(p.surface))
+        .with(ColorToken::OnSurface, rgb(p.on_surface))
+        .with(ColorToken::SurfaceVariant, rgb(p.surface_variant))
+        .with(ColorToken::OnSurfaceVariant, rgb(p.on_surface_variant))
+        .with(ColorToken::Outline, rgb(p.outline))
+        .with(ColorToken::Success, rgb(p.success))
+        .with(ColorToken::Error, rgb(p.error))
+        .with(ColorToken::Shadow, rgb(p.shadow))
+        .with(ColorToken::custom("ui.track"), rgb(p.track))
+        .with(ColorToken::custom("ui.card_hi"), rgb(p.card_hi))
+        .with(ColorToken::custom("ui.warning"), rgb(p.warning))
+}
+
+/// The app theme: the Doro midnight palette (built-in defaults;
+/// a `THEME.CFG` on the SD card replaces it at runtime via
+/// [`theme_from_palette`]).
+pub(crate) fn app_theme() -> Theme {
+    theme_from_palette(&ThemePalette::default())
 }
 
 /// Resolved palette snapshot for one paint pass: built-in roles

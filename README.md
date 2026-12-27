@@ -1,9 +1,15 @@
 # esp32-ws-driver-mirui
 
 Standalone ESP32-S3 firmware (mirui-core) for the Waveshare
-ESP32-S3-Touch-LCD-1.85C (360x360 ST77916/CST816S): an interactive
-function-list first page plus a resource monitor page (dual CPU,
-heap, PSRAM, flash, SD card, battery).
+ESP32-S3-Touch-LCD-1.85C (360x360 ST77916/CST816S). It boots into
+a Doro desk-clock home page (`PAGE_CLOCK`): NTP-synced time, an
+animated Doro sprite loaded from the SD card, and a tap-to-focus
+large Doro with speech bubbles (8 s auto-return). Swipe right to
+reach the function list (including the resource monitor page:
+dual CPU, heap, PSRAM, flash, SD card, battery); swipe left, or
+tap the `< DORO` list header, to return to the clock. All UI
+colors come from a configurable palette (`THEME.CFG` on the SD
+card, built-in Doro midnight defaults otherwise).
 
 Strict layering (each concern in its own folder):
 
@@ -15,9 +21,12 @@ Strict layering (each concern in its own folder):
   `power` (battery ADC + flash partition table via ROM).
 - `src/logic/` — application logic: `model` (snapshot + mirui
   model/handle), `monitor` (pure calculations: CPU busy %,
-  battery charge curve and trend gauge).
-- `src/ui/` — presentation: `home` (paint-only list + monitor
-  pages), `text` (5x7 bitmap glyphs), `mod` (install/font).
+  battery charge curve and trend gauge), `time_sync` (NTP
+  auto-sync, UTC+8), `doro` (DORO.BIN loader + frame animation
+  state machine), `theme_cfg` (`THEME.CFG` palette loader).
+- `src/ui/` — presentation: `pages/clock` (Doro desk-clock page),
+  `home` (paint-only list + monitor pages), `theme` (palette ->
+  mirui Theme), `text` (5x7 bitmap glyphs), `mod` (install/font).
 - `src/main.rs` — thin entry: wires esp sources through logic
   into ui, publishes a 1 Hz snapshot.
 
@@ -29,6 +38,18 @@ SD capacity comes from a 1-bit GPIO bitbang probe (CMD0/8,
 ACMD41, CMD2/3/9) cached on success and retried every 5 s while
 absent — `none` means no card answered. Flash used is the booted
 firmware partition size from the ESP partition table.
+
+Clock/theme notes: WiFi starts automatically at boot so NTP can
+sync (UTC+8; servers are tried in order, refresh failures keep
+the last synced anchor). The Doro animation pack and the theme
+file live on the SD card as `/DORO/DORO.BIN` and `/THEME.CFG`;
+missing or invalid assets fall back to a procedural placeholder
+and the built-in palette (`tools/doro/THEME.CFG.example` lists
+all keys and defaults). Both files can be uploaded and
+hot-reloaded from the host via the debug MCP tools
+(`debug_doro_upload`, `debug_theme_upload`, and `debug_cmd` with
+`doro_reload`/`theme_reload`); see `docs/doro-clock.md` for the
+formats and behavior.
 
 Build (PowerShell, from this directory):
 

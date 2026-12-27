@@ -27,5 +27,5 @@ pub(crate) fn home_footer_render(
     let mut c = Canvas::new(paint);
     let p = palette(&theme, c.state());
     c.fill(0, 0, c.w(), c.h(), p.surface, 0);
-    draw_hint_footer(&mut c, &p, b"DRAG TO SCROLL");
+    draw_hint_footer(&mut c, &p, b"SWIPE LEFT - DORO");
 }

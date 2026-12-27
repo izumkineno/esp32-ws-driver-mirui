@@ -1,8 +1,9 @@
 //! Shared page header: centered top label (plain or pill), scale-2
 //! title, and a chord-safe divider with a primary accent segment.
 //! The list page's `HomeHeader` band component renders it with the
-//! plain `DEVICE` label; every other page calls `draw_page_header`
-//! with `top_pill = true` for its back affordance.
+//! `< DORO` pill (tap returns to the desk clock); every other
+//! page calls `draw_page_header` with `top_pill = true` for its
+//! back affordance.
 
 use mirui::prelude::*;
 
@@ -55,5 +56,5 @@ pub(crate) fn home_header_render(
     let mut c = Canvas::new(paint);
     let p = palette(&theme, c.state());
     c.fill(0, 0, c.w(), c.h(), p.surface, 0);
-    draw_page_header(&mut c, &p, b"FUNCTIONS", b"DEVICE", false);
+    draw_page_header(&mut c, &p, b"FUNCTIONS", b"< DORO", true);
 }

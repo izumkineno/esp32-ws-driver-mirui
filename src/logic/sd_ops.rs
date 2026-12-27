@@ -61,11 +61,12 @@ static REQ_PATH2_LEN: AtomicU32 = AtomicU32::new(0);
 static RESP_CODE: AtomicU32 = AtomicU32::new(0);
 static RESP_LEN: AtomicU32 = AtomicU32::new(0);
 /// Mailbox owner tag: 0 = async `execute` (WiFi tasks), 1 =
-/// main-loop `submit` (debug_log). Keeps `poll_result` from
-/// consuming an FM op's DONE before its waiter reads it (and
-/// vice versa: `execute` claiming a DONE left by `submit` drops
-/// that result, which the debug_log state machine times out and
-/// retries).
+/// main-loop `submit` (debug_log/doro/theme). Keeps
+/// `poll_result` from consuming an FM op's DONE before its
+/// waiter reads it, and keeps `execute` from stealing a
+/// main-loop DONE: it waits (bounded) while the slot is owned
+/// and may only claim a DONE with SRC == 0 (left by a timed-out
+/// async waiter).
 static REQ_SRC: AtomicU32 = AtomicU32::new(0);
 
 static BUF_IN: AtomicUsize = AtomicUsize::new(0);
@@ -122,22 +123,48 @@ pub async fn execute(
     if BUF_IN.load(Ordering::Relaxed) == 0 {
         return (RESP_BUSY, 0);
     }
-    // Claim the slot (IDLE, or DONE left by a timed-out waiter).
-    loop {
-        match REQ_STATE.load(Ordering::Relaxed) {
-            ST_IDLE | ST_DONE => {
+    // Claim the slot, waiting (bounded, ~2 s) while a main-loop
+    // submit or another async op owns it. The main loop drains
+    // the slot independently (`service` + `poll_result`), so a
+    // waited-for slot frees up without this task holding any
+    // lock; only a DONE tagged SRC == 1 must never be stolen,
+    // because the main-loop poller still needs its result.
+    let mut claimed = false;
+    for _ in 0..2000 {
+        match REQ_STATE.load(Ordering::Acquire) {
+            ST_IDLE => {
                 if REQ_STATE
-                    .compare_exchange(ST_IDLE, ST_FILLING, Ordering::Relaxed, Ordering::Relaxed)
+                    .compare_exchange(ST_IDLE, ST_FILLING, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok()
-                    || REQ_STATE
-                        .compare_exchange(ST_DONE, ST_FILLING, Ordering::Relaxed, Ordering::Relaxed)
-                        .is_ok()
                 {
+                    claimed = true;
                     break;
                 }
             }
-            _ => return (RESP_BUSY, 0),
+            ST_DONE if REQ_SRC.load(Ordering::Acquire) == 0 => {
+                if REQ_STATE
+                    .compare_exchange(ST_DONE, ST_FILLING, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    // Re-check after the claim: if SRC flipped
+                    // to 1 between the check above and the CAS
+                    // (a full submit cycle landed in between),
+                    // hand the DONE back untouched and wait.
+                    // Nothing has been overwritten yet.
+                    if REQ_SRC.load(Ordering::Acquire) == 1 {
+                        REQ_STATE.store(ST_DONE, Ordering::Release);
+                    } else {
+                        claimed = true;
+                        break;
+                    }
+                }
+            }
+            _ => {}
         }
+        Timer::after_millis(1).await;
+    }
+    if !claimed {
+        return (RESP_BUSY, 0);
     }
     // SAFETY: we hold the only claim; the executor reads only
     // after it observes ST_PENDING (release store below).

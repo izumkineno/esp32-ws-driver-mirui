@@ -177,9 +177,10 @@ async fn main(spawner: Spawner) -> ! {
         uptime_s: 0,
     };
     let handle = crate::ui::install(&mut app, initial);
-    // WiFi peripheral is parked here and consumed on first entry
-    // to the WiFi debug page (lazy radio bring-up, see
-    // `drivers::wifi` module docs).
+    handle.queue_wifi_action(crate::logic::model::WIFI_ACT_START);
+    // WiFi peripheral is parked here and consumed by the
+    // auto-start queued above on the first loop iteration
+    // (boot bring-up for NTP; see `drivers::wifi` docs).
     let mut wifi_periph = Some(board_parts.wifi);
 
     let mut window_busy_us: u64 = 0;
@@ -196,10 +197,12 @@ async fn main(spawner: Spawner) -> ! {
     let mut shrink_done = false;
     let mut perf_frames: u32 = 0;
     let mut perf_window_start_us: u64 = boot_us;
-    let mut perf_prev_page: u8 = crate::logic::model::PAGE_LIST;
+    let mut perf_prev_page: u8 = crate::logic::model::PAGE_CLOCK;
     let mut last_backlight_pct: u8 = crate::logic::model::BACKLIGHT_MAX_PCT;
     let mut last_dead_bg: Option<u8> = None;
     loop {
+        // NTP clock publish (rate-limited to 1 Hz inside).
+        logic::time_sync::service(&handle);
         // PERF TEST drive (wsesp32-rs forced-refresh口径): on
         // the perf page, advance the wall-clock looping anim
         // (2000 ms period, 0->full wrap) every iteration —
@@ -362,6 +365,12 @@ async fn main(spawner: Spawner) -> ! {
         // the same slot sd_remote.service() drains above (their
         // ops execute on the next tick's service call).
         logic::debug_log::service(&mut sd_remote);
+        let mounted = browser.is_mounted();
+        let epoch = browser.mount_epoch();
+        logic::doro::service(&mut sd_remote, &handle, mounted, epoch);
+        if let Some(pal) = logic::theme_cfg::service(&mut sd_remote, mounted, epoch) {
+            let _ = app.set_theme(crate::ui::theme::theme_from_palette(&pal));
+        }
         }
         logic::debug_ops::service(
             &handle,
