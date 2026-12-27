@@ -4,8 +4,8 @@
 use mirui::prelude::*;
 
 use crate::logic::model::{
-    MonitorModel, LIST_ROW_H, LIST_VIEWPORT_H, PAGE_LIST, SD_ACT_AUDIO, SD_ACT_MOUNT,
-    WIFI_ACT_START,
+    MonitorModel, BLE_ACT_START, LIST_ROW_H, LIST_VIEWPORT_H, PAGE_LIST, SD_ACT_AUDIO,
+    SD_ACT_MOUNT, WIFI_ACT_START,
 };
 use crate::ui::components::footer::HomeFooter;
 use crate::ui::components::header::HomeHeader;
@@ -72,6 +72,9 @@ pub(crate) fn page_list(model: model!(MonitorModel)) -> Entity {
                                     model.queue_sd_action(SD_ACT_AUDIO, 0);
                                 } else if row == 8 {
                                     model.goto_perf();
+                                } else if row == 9 {
+                                    model.goto_ble();
+                                    model.queue_ble_action(BLE_ACT_START, 0);
                                 }
                             }
                         }

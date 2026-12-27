@@ -50,7 +50,7 @@
 use esp_hal::{
     delay::Delay,
     i2c::master::{Config as I2cConfig, I2c},
-    peripherals::{Peripherals, ADC1, DMA_CH2, FLASH, GPIO38, GPIO47, GPIO48, GPIO8, I2S0, WIFI},
+    peripherals::{Peripherals, ADC1, BT, DMA_CH2, FLASH, GPIO38, GPIO47, GPIO48, GPIO8, I2S0, WIFI},
     ram,
     spi::{
         master::{Config as SpiConfig, Spi},
@@ -115,6 +115,9 @@ pub struct BoardPeripherals {
     /// entry to the WiFi debug page; the radio heap is not spent
     /// at boot).
     pub wifi: WIFI<'static>,
+    /// BT radio token for `drivers::ble` (lazy init on first entry
+    /// to the BLE page; the controller heap is not spent at boot).
+    pub bt: BT<'static>,
 }
 
 /// Monotonic uptime in nanoseconds for mirui's clock hook
@@ -131,7 +134,7 @@ pub fn board_uptime_ns() -> u64 {
 /// One-shot PSRAM slice (same pattern as `drivers::wifi`'s private
 /// helper): never freed, zero-filled so any `T: Sized` is sound to
 /// hand out as `&'static mut [T]`. Keeps big buffers out of the
-/// tight 307,736 B internal heap.
+/// tight 270,872 B internal heap.
 pub(crate) fn alloc_psram_slice<T>(len: usize) -> &'static mut [T] {
     let layout = alloc::alloc::Layout::array::<T>(len).expect("layout");
     let ptr = unsafe {
@@ -226,13 +229,14 @@ pub(crate) fn heap_counts(cap: esp_alloc::MemoryCapability) -> (u32, u32, u32) {
 
 /// Single source of the internal heap arena addresses and byte
 /// lengths, in registration order: reclaimed (64 KiB) first, then the
-/// ordinary BSS arena (209,432 B = 128 KiB + 33,896 B freed by moving
+/// ordinary BSS arena (172,568 B = 128 KiB + 33,896 B freed by moving
 /// WiFi perf-only IRAM code (24,232 B) and `.data` rodata.cst/switch
 /// tables (9,664 B) to flash + 44,464 B from the P1/P3/P4/P2 levers
 /// and Stage 4/5: 16,384 B display TX bounce, 8,192 B CPU0 stack trim,
 /// 4,096 B CPU1 stack, 5,552 B for two WiFi StackResources,
 /// 8,192 B from halving the display DMA TX bounce 16 KiB -> 8 KiB,
-/// and 2,048 B from halving the CPU1 flush stack 4 KiB -> 2 KiB),
+/// and 2,048 B from halving the CPU1 flush stack 4 KiB -> 2 KiB,
+/// minus 36,864 B returned to the linked span for the BLE+coex BSS),
 /// then the 32 KiB reclaimed D-cache arena (`.dcache_reclaimed_uninit`,
 /// ESP_HAL_CONFIG_DATA_CACHE_SIZE = 32KB). Growing BSS_HEAP by the
 /// original freed 33,896 B kept the CPU0 stack span at its baseline
@@ -243,13 +247,16 @@ pub(crate) fn heap_counts(cap: esp_alloc::MemoryCapability) -> (u32, u32, u32) {
 /// growth is funded 1:1 by the bounce shrink, leaving the CPU0
 /// stack span unchanged; Stage 5's additional 2,048 B growth is
 /// funded 1:1 by the CPU1 stack shrink, likewise leaving the CPU0
-/// stack span unchanged (~63,032 B measured). Never create
-/// references to the arenas; callers receive raw pointers only.
+/// stack span unchanged (~63,032 B measured). BLE+coex added ~28.6 KiB
+/// of linked BSS and shrank the CPU0 stack span to 34,408 B; trimming
+/// BSS_HEAP by 36,864 B restores the span to ~71,272 B (internal heap
+/// total 270,872 B). Never create references to the arenas; callers
+/// receive raw pointers only.
 pub(crate) fn internal_heaps() -> [(*mut u8, usize); 3] {
     #[ram(reclaimed)]
     static mut RECLAIMED_HEAP: core::mem::MaybeUninit<[u32; 64 * 1024 / 4]> =
         core::mem::MaybeUninit::uninit();
-    static mut BSS_HEAP: core::mem::MaybeUninit<[u32; (128 * 1024 + 33_896 + 16_384 + 8_192 + 4_096 + 5_552 + 8_192 + 2_048) / 4]> =
+    static mut BSS_HEAP: core::mem::MaybeUninit<[u32; (128 * 1024 + 33_896 + 16_384 + 8_192 + 4_096 + 5_552 + 8_192 + 2_048 - 36_864) / 4]> =
         core::mem::MaybeUninit::uninit();
     #[link_section = ".dcache_reclaimed_uninit"]
     static mut DCACHE_HEAP: core::mem::MaybeUninit<[u32; 32 * 1024 / 4]> =
@@ -395,16 +402,19 @@ pub fn init(peripherals: Peripherals) -> BoardPeripherals {
 
     // (1) Internal heaps FIRST (plan §4.6a deviation from esp_slint's
     // PSRAM-first order; see module docs). The main region is sized
-    // 209,432 B (307,736 B internal total: 64 KiB reclaimed + 209,432 B
+    // 172,568 B (270,872 B internal total: 64 KiB reclaimed + 172,568 B
     // BSS + 32 KiB reclaimed D-cache at 0x3FCF0000..0x3FCF8000) so the
     // lazy WiFi bring-up fits: esp-radio needs ~50-60 KiB beyond the
-    // ~60 KiB UI baseline.
+    // ~60 KiB UI baseline. The earlier 209,432 B sizing left the CPU0
+    // stack span at 34,408 B once BLE+coex added ~28.6 KiB of linked
+    // BSS; reclaiming 36,864 B restores the span to ~71,272 B (the
+    // ESP_RTOS_CONFIG_SWITCH_STACK_SIZE=1024 env also saves 2 KiB).
     // (72/80 KiB were tried first: with the WiFi driver's BSS the
     // main stack fell under esp-hal's 8 KiB assert / boot-guard
     // write; HTTP+DHCP buffers live in PSRAM for the same reason.)
     // The first extra 32 KiB over the original 64 KiB sizing was the
     // former display CHUNK_BUF, moved to PSRAM (ffe31de). Enlarging
-    // this arena shrinks the remainder stack 1:1. Current geometry
+    // this arena shrinks the remainder stack 1:1. Geometry history
     // (memdump 2026-12-26, after the T3 audio ring -> PSRAM move
     // freed 32752 B of .bss into the span): span 96040 B, measured
     // post-playback watermark peak 54604 B (headroom 40.5 KiB).
@@ -434,7 +444,10 @@ pub fn init(peripherals: Peripherals) -> BoardPeripherals {
     // stack span by 8,192 B to ~63,000 B; Stage 4's bounce halving
     // raises it a further 8,192 B to 305,688 B, stack span unchanged;
     // Stage 5's CPU1 stack halving raises it a further 2,048 B to
-    // 307,736 B, stack span unchanged.
+    // 307,736 B, stack span unchanged. BLE+coex added ~28.6 KiB of
+    // linked BSS (span 34,408 B); trimming BSS_HEAP by 36,864 B to
+    // 172,568 B restores the CPU0 stack span to ~71,272 B and leaves
+    // 270,872 B of internal heap.
     // SAFETY: the arenas from `internal_heaps` are exclusively owned by
     // the heap and registered exactly once here, before any allocation.
     for (ptr, len) in internal_heaps() {
@@ -581,6 +594,7 @@ pub fn init(peripherals: Peripherals) -> BoardPeripherals {
         i2s_ws: peripherals.GPIO38,
         flash: peripherals.FLASH,
         wifi: peripherals.WIFI,
+        bt: peripherals.BT,
     }
 }
 

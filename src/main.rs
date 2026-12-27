@@ -182,6 +182,10 @@ async fn main(spawner: Spawner) -> ! {
     // auto-start queued above on the first loop iteration
     // (boot bring-up for NTP; see `drivers::wifi` docs).
     let mut wifi_periph = Some(board_parts.wifi);
+    // BT peripheral is parked likewise and consumed on the first
+    // entry to the BLE page (lazy controller bring-up, see
+    // `drivers::ble` module docs).
+    let mut ble_periph = Some(board_parts.bt);
 
     let mut window_busy_us: u64 = 0;
     let boot_us = esp::board::board_uptime_ns() / 1000;
@@ -192,6 +196,10 @@ async fn main(spawner: Spawner) -> ! {
     let mut last_wifi_state: u32 = 0;
     let mut last_wifi_ip: u32 = 0;
     let mut last_wifi_token: u32 = 0;
+    let mut last_ble_state: u8 = 0;
+    let mut last_ble_count: u32 = 0;
+    let mut last_ble_sel: u32 = 0xFF;
+    let mut last_ble_saved: u8 = 0;
     let mut last_log_us = boot_us;
     let mut last_tick_us = boot_us;
     let mut shrink_done = false;
@@ -438,6 +446,70 @@ async fn main(spawner: Spawner) -> ! {
                 last_wifi_token = tok;
                 handle.set_wifi_token(tok);
             }
+        }
+        // BLE actions queued by the UI, then mirror the driver
+        // state/count/active peer into the model on change. Kept
+        // outside the PAGE_PERF skip alongside WiFi mirroring so
+        // debug/MCP page switches and scans stay responsive.
+        let (bact, bidx) = handle.take_ble_action();
+        if bact == crate::logic::model::BLE_ACT_START {
+            if let Some(bt) = ble_periph.take() {
+                {
+                    let (used, free, cap) = esp::board::heap_counts(
+                        esp_alloc::MemoryCapability::Internal,
+                    );
+                    crate::dlog!(
+                        "[HEAP] before_ble_start used={} free={} cap={}",
+                        used,
+                        free,
+                        cap
+                    );
+                }
+                drivers::ble::start(spawner, bt);
+                {
+                    let (used, free, cap) = esp::board::heap_counts(
+                        esp_alloc::MemoryCapability::Internal,
+                    );
+                    crate::dlog!(
+                        "[HEAP] after_ble_start used={} free={} cap={}",
+                        used,
+                        free,
+                        cap
+                    );
+                }
+            }
+            drivers::ble::set_scan(true);
+        } else if bact == crate::logic::model::BLE_ACT_SCAN_ON {
+            drivers::ble::set_scan(true);
+        } else if bact == crate::logic::model::BLE_ACT_SCAN_OFF {
+            drivers::ble::set_scan(false);
+        } else if bact == crate::logic::model::BLE_ACT_CONNECT {
+            drivers::ble::request_connect(bidx as u8);
+        } else if bact == crate::logic::model::BLE_ACT_FORGET {
+            drivers::ble::set_forget();
+        } else if bact == crate::logic::model::BLE_ACT_STOP {
+            drivers::ble::set_scan(false);
+            drivers::ble::disconnect();
+        }
+        let bst = drivers::ble::state();
+        if bst != last_ble_state {
+            last_ble_state = bst;
+            handle.set_ble_state(bst);
+        }
+        let bcnt = drivers::ble::peer_count() as u32;
+        if bcnt != last_ble_count {
+            last_ble_count = bcnt;
+            handle.set_ble_count(bcnt);
+        }
+        let bsel = drivers::ble::active_peer() as u32;
+        if bsel != last_ble_sel {
+            last_ble_sel = bsel;
+            handle.set_ble_sel(bsel);
+        }
+        let bsv = u8::from(drivers::ble::saved_present());
+        if bsv != last_ble_saved {
+            last_ble_saved = bsv;
+            handle.set_ble_saved(bsv);
         }
         // Sample internal-heap used every iteration, not only at the
         // 1 s publish, so the peak is the highest value observed at

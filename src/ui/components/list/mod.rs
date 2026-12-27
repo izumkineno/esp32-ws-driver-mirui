@@ -17,7 +17,7 @@ use crate::ui::theme::*;
 
 /// List row labels (left, right affordance, bright). Every row is
 /// live; the texture bake keeps the affordance flag for dim rows.
-const LIST_ITEMS: [(&[u8], &[u8], bool); 9] = [
+const LIST_ITEMS: [(&[u8], &[u8], bool); 10] = [
     (b"RESOURCE MONITOR", b">", true),
     (b"BATTERY INFO", b">", true),
     (b"SD VIEWER", b">", true),
@@ -27,6 +27,7 @@ const LIST_ITEMS: [(&[u8], &[u8], bool); 9] = [
     (b"WIFI DEBUG", b">", true),
     (b"SOUND", b">", true),
     (b"PERF TEST", b">", true),
+    (b"BLUETOOTH", b">", true),
 ];
 
 const ROW_TEX_W: usize = 360;

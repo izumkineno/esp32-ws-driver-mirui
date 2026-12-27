@@ -13,8 +13,8 @@ ESP_HAL_CONFIG_USE_RWTEXT_LD_HOOK = "true"
 # esp-hal placement: keep switch tables (.rodata.cst*) in flash instead of
 # .data/RWDATA, and route perf-only WiFi fast-path code to flash instead of
 # IRAM (.rwtext.wifi). Both free 33,896 B internal SRAM; BSS_HEAP in
-# src/esp/board.rs is grown by that amount so the CPU0 stack reserve
-# is unchanged.
+# src/esp/board.rs still includes that amount (minus the 36,864 B reclaimed
+# for BLE+coex BSS) so the CPU0 stack reserve is preserved.
 ESP_HAL_CONFIG_PLACE_SWITCH_TABLES_IN_RAM = "false"
 ESP_HAL_CONFIG_PLACE_WIFI_FAST_PATH_IN_FLASH = "true"
 # Reclaim the low 32 KiB of the 64 KiB D-cache SRAM (esp-hal default
@@ -22,8 +22,9 @@ ESP_HAL_CONFIG_PLACE_WIFI_FAST_PATH_IN_FLASH = "true"
 # 0x3FCF0000..0x3FCF8000 becomes the `.dcache_reclaimed_uninit` heap
 # arena registered in src/esp/board.rs.
 ESP_HAL_CONFIG_DATA_CACHE_SIZE = "32KB"
-# Three internal arenas (reclaimed 64K + BSS 209,432 B + D-cache 32K)
-# plus the 8 MiB PSRAM region = 4 total; esp-alloc defaults to 3.
+# Three internal arenas (reclaimed 64K + BSS 172,568 B + D-cache 32K
+# = 270,872 B total) plus the 8 MiB PSRAM region = 4 total; esp-alloc
+# defaults to 3.
 ESP_ALLOC_CONFIG_MAX_REGIONS = "4"
 # Stage 2 (P1): cap advertised TCP RX burst to the 16-frame RX queue
 # (esp-radio default 0 = whole socket buffer); shrinks transfer peak.
@@ -32,6 +33,11 @@ ESP_RADIO_CONFIG_WIFI_MAX_BURST_SIZE = "16"
 # 1492 B heap held while Wi-Fi is up); refused TX frames are dropped
 # and TCP retransmits instead. Saves ~1492 B steady heap.
 ESP_RADIO_CONFIG_WIFI_TX_RETRY = "false"
+# Shrink the scheduler switch stack 1536 -> 1024 B per CPU, freeing
+# 2 KiB of dram_seg for the BLE+coex BSS. Paired with the 36,864 B
+# BSS_HEAP reclaim in src/esp/board.rs, the CPU0 stack span is restored
+# to ~71,272 B (see the heap note in src/esp/board.rs).
+ESP_RTOS_CONFIG_SWITCH_STACK_SIZE = "1024"
 
 [unstable]
 build-std = ["core", "alloc"]

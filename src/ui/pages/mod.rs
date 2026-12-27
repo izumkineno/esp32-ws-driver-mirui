@@ -5,6 +5,7 @@
 
 pub(crate) mod audio;
 pub(crate) mod battery;
+pub(crate) mod ble;
 pub(crate) mod clock;
 pub(crate) mod fx;
 pub(crate) mod list;
@@ -19,6 +20,7 @@ pub(crate) mod wifi;
 
 pub(crate) use audio::{home_audio_render, page_audio};
 pub(crate) use battery::{home_battery_render, page_battery};
+pub(crate) use ble::{home_ble_render, page_ble};
 pub(crate) use clock::{
     clock_background_render, clock_big_render, clock_bubble_render, clock_doro_focus_render,
     clock_doro_small_render, clock_focus_time_render, clock_halo_focus_render,
