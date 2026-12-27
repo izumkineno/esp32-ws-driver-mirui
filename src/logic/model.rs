@@ -74,6 +74,8 @@ pub const PAGE_SYSTEM: u8 = 11;
 pub const PAGE_CLOCK: u8 = 12;
 /// Bluetooth LE scan/connect page (list row 9 tap).
 pub const PAGE_BLE: u8 = 13;
+/// Microphone record/save/play test page (list row 10 tap).
+pub const PAGE_MIC: u8 = 14;
 
 /// Clock time-source states packed into `clock_ui` bits 29..31:
 /// 0 = offline (no valid time), 1 = syncing, 2 = NTP synced,
@@ -260,6 +262,42 @@ pub const BLE_ACT_SCAN_OFF: u32 = 4;
 pub const BLE_ACT_CONNECT: u32 = 5;
 pub const BLE_ACT_FORGET: u32 = 6;
 
+/// Microphone test actions queued by the UI (`queue_mic_action`)
+/// and consumed by `logic::mic::service` on the main loop.
+pub const MIC_ACT_NONE: u32 = 0;
+pub const MIC_ACT_RECORD: u32 = 1;
+pub const MIC_ACT_PLAY: u32 = 2;
+pub const MIC_ACT_STOP: u32 = 3;
+
+/// Microphone test page states packed into `MonitorModel::mic_ui`.
+pub const MIC_ST_IDLE: u8 = 0;
+pub const MIC_ST_RECORDING: u8 = 1;
+pub const MIC_ST_SAVING: u8 = 2;
+pub const MIC_ST_SAVED: u8 = 3;
+pub const MIC_ST_PLAYING: u8 = 4;
+pub const MIC_ST_DONE: u8 = 5;
+pub const MIC_ST_ERROR: u8 = 6;
+
+/// Packed `mic_ui`: state bits 0..3, position ms bits 3..16
+/// (0..=8191), total duration ms bits 16..29 (0..=8191).
+pub fn mic_ui_pack(state: u8, pos_ms: u32, total_ms: u32) -> u32 {
+    u32::from(state & 0x07)
+        | ((pos_ms & 0x1fff) << 3)
+        | ((total_ms & 0x1fff) << 16)
+}
+
+pub fn mic_ui_state(v: u32) -> u8 {
+    (v & 0x07) as u8
+}
+
+pub fn mic_ui_pos_ms(v: u32) -> u32 {
+    (v >> 3) & 0x1fff
+}
+
+pub fn mic_ui_total_ms(v: u32) -> u32 {
+    (v >> 16) & 0x1fff
+}
+
 /// SD list geometry: row pitch and viewport height (px).
 pub const SD_ROW_H: i32 = 44;
 pub const SD_VIEW_H: i32 = 264;
@@ -277,7 +315,7 @@ pub const BATTERY_STATE_FULL: u8 = 3;
 /// the last row bottom flush with the viewport bottom.
 pub const LIST_ROW_H: u32 = 60;
 pub const LIST_VIEWPORT_H: u32 = 240;
-pub const LIST_ITEM_COUNT: u32 = 10;
+pub const LIST_ITEM_COUNT: u32 = 11;
 pub const LIST_MAX_SCROLL: u32 = LIST_ITEM_COUNT * LIST_ROW_H - LIST_VIEWPORT_H;
 
 /// Rubber-band overscroll cap (px) past either bound while
@@ -478,6 +516,14 @@ pub struct MonitorModel {
     /// `MonitorHandle::take_doro_action`.
     #[observe]
     pub doro_action: u32,
+    /// MIC TEST page packed state (see `mic_ui_pack`): state,
+    /// position ms and total ms. Published by `logic::mic`.
+    #[observe]
+    pub mic_ui: u32,
+    /// Queued mic action (`MIC_ACT_*`); consumed and cleared by
+    /// `MonitorHandle::take_mic_action`.
+    #[observe]
+    pub mic_action: u32,
 }
 
 impl MonitorModel {
@@ -558,6 +604,8 @@ impl MonitorModel {
             clock_ui: clock_ui_pack(0, 0, 0, 0, 0, 0, NTP_OFFLINE),
             doro_ui: doro_ui_pack(false, false, 0, 0, 0),
             doro_action: DORO_ACT_NONE,
+            mic_ui: mic_ui_pack(MIC_ST_IDLE, 0, 0),
+            mic_action: MIC_ACT_NONE,
         }
     }
 }
@@ -673,6 +721,21 @@ impl MonitorModel {
     /// Open the BLE page (list row 9 tap).
     pub fn goto_ble(&mut self) {
         self.page = PAGE_BLE;
+    }
+
+    /// Open the MIC TEST page (list row 10 tap).
+    pub fn goto_mic(&mut self) {
+        self.page = PAGE_MIC;
+    }
+
+    /// Queue one mic test action (`MIC_ACT_*`) for `logic::mic`.
+    pub fn queue_mic_action(&mut self, act: u32) {
+        self.mic_action = act;
+    }
+
+    /// Publish packed mic test state (`mic_ui_pack`) from main loop.
+    pub fn set_mic_ui(&mut self, v: u32) {
+        self.mic_ui = v;
     }
 
     /// Open the PERF TEST page (list row 8 tap).
@@ -1256,6 +1319,11 @@ impl MonitorHandle {
     pub fn set_wifi_ip(&self, v: u32) { self.model.set_wifi_ip(v); }
     pub fn set_wifi_token(&self, v: u32) { self.model.set_wifi_token(v); }
     pub fn goto_ble(&self) { self.model.goto_ble(); }
+    pub fn goto_mic(&self) { self.model.goto_mic(); }
+    pub fn mic_ui(&self) -> u32 { self.model.mic_ui() }
+    pub fn set_mic_ui(&self, v: u32) { self.model.set_mic_ui(v); }
+    pub fn queue_mic_action(&self, act: u32) { self.model.queue_mic_action(act); }
+    pub fn take_mic_action(&self) -> u32 { let a = self.model.mic_action(); if a != MIC_ACT_NONE { self.model.queue_mic_action(MIC_ACT_NONE); } a }
     pub fn queue_ble_action(&self, act: u32, idx: u32) { self.model.queue_ble_action(act, idx); }
     pub fn take_ble_action(&self) -> (u32, u32) { let a = self.model.ble_action(); let i = self.model.ble_action_idx(); if a != BLE_ACT_NONE { self.model.queue_ble_action(BLE_ACT_NONE, 0); } (a, i) }
     pub fn set_ble_state(&self, v: u8) { self.model.set_ble_state(v); }

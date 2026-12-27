@@ -68,6 +68,7 @@ pub fn install<B: Surface, F: RendererFactory<B>>(
     app.with_widget(pages::home_fx_render::view());
     app.with_widget(pages::home_wifi_render::view());
     app.with_widget(pages::home_ble_render::view());
+    app.with_widget(pages::home_mic_render::view());
     app.with_widget(pages::home_screen_test_render::view());
     app.with_widget(pages::perf_background_render::view());
     app.with_widget(pages::perf_header_render::view());

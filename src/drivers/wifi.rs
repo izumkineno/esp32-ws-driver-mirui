@@ -943,6 +943,8 @@ async fn http_server(ap_stack: Stack<'static>, sta_stack: Stack<'static>) {
             handle_debug_log(&request[..length])
         } else if request.starts_with(b"GET /api/debug/shot") {
             handle_debug_shot(&request[..length]).await
+        } else if request.starts_with(b"GET /api/debug/mic") {
+            handle_debug_mic(&request[..length])
         } else if request.starts_with(b"POST /api/debug/cmd") {
             handle_debug_cmd(&request[..length]).await
         } else if request.starts_with(b"POST /api/debug/reboot") {
@@ -1710,6 +1712,30 @@ async fn handle_debug_shot(request: &[u8]) -> (String, HttpBody) {
     (h, HttpBody::Static(slice))
 }
 
+fn handle_debug_mic(request: &[u8]) -> (String, HttpBody) {
+    use crate::drivers::mic;
+    if !token_ok(request) {
+        return debug_err("401 Unauthorized", "unauthorized");
+    }
+    let off = query_number(request, b"off", 0) as usize;
+    let len = query_number(request, b"len", 8192).min(8192) as usize;
+    let Some((total, chunk)) = mic::capture_download_chunk(off, len) else {
+        return debug_err("409 Conflict", "not_ready");
+    };
+    let mut h = String::from(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: ",
+    );
+    let _ = core::fmt::Write::write_fmt(
+        &mut h,
+        format_args!(
+            "{}\r\nX-Mic-Total: {}\r\nConnection: close\r\n\r\n",
+            chunk.len(),
+            total
+        ),
+    );
+    (h, HttpBody::Static(chunk))
+}
+
 async fn handle_debug_cmd(request: &[u8]) -> (String, HttpBody) {
     use crate::logic::debug_ops as ops;
     if !token_ok(request) {
@@ -1745,6 +1771,26 @@ async fn handle_debug_cmd(request: &[u8]) -> (String, HttpBody) {
                 s.push_str("\"}");
                 (fs_json_header("200 OK"), HttpBody::Dynamic(s))
             }
+            Some(code) if code == ops::RESP_BUSY => debug_err("409 Conflict", "busy"),
+            Some(code) => {
+                let mut s = String::from("{\"ok\":false,\"code\":");
+                let _ = write!(s, "{}", code);
+                s.push('}');
+                (fs_json_header("400 Bad Request"), HttpBody::Dynamic(s))
+            }
+            None => debug_err("504 Gateway Timeout", "timeout"),
+        };
+    }
+    if cmd_name == b"mic" {
+        let arg = form_u32(body, b"arg");
+        if !ops::submit(ops::CMD_MIC, arg) {
+            return debug_err("409 Conflict", "busy");
+        }
+        return match ops::await_result(2000).await {
+            Some(0) => (
+                fs_json_header("200 OK"),
+                HttpBody::Static(br#"{"ok":true,"mic":"queued"}"#),
+            ),
             Some(code) if code == ops::RESP_BUSY => debug_err("409 Conflict", "busy"),
             Some(code) => {
                 let mut s = String::from("{\"ok\":false,\"code\":");

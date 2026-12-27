@@ -15,6 +15,7 @@
 //!   sampler. Devices: TCA9554 at 0x20 (boot only, before install),
 //!   CST816S at 0x15, PCF85063A RTC at 0x51.
 //! - Backlight PWM: LEDC LowSpeed ch0 on GPIO5.
+//! - ICS-43434 digital mic: I2S1 RX BCLK=GPIO15, WS=GPIO2, DIN=GPIO39.
 //! - PSRAM: octal PSRAM behind `peripherals.PSRAM`.
 //!
 //! Porting notes (migration): pin numbers, the TCA9554 reset sequencing
@@ -54,7 +55,7 @@
 use esp_hal::{
     delay::Delay,
     i2c::master::{Config as I2cConfig, I2c},
-    peripherals::{Peripherals, ADC1, BT, DMA_CH2, FLASH, GPIO38, GPIO47, GPIO48, GPIO8, I2S0, WIFI},
+    peripherals::{Peripherals, ADC1, BT, DMA_CH2, DMA_CH3, FLASH, GPIO15, GPIO2, GPIO38, GPIO39, GPIO47, GPIO48, GPIO8, I2S0, I2S1, WIFI},
     ram,
     spi::{
         master::{Config as SpiConfig, Spi},
@@ -122,6 +123,14 @@ pub struct BoardPeripherals {
     /// BT radio token for `drivers::ble` (lazy init on first entry
     /// to the BLE page; the controller heap is not spent at boot).
     pub bt: BT<'static>,
+    /// ICS-43434 mic tokens (I2S1 RX: BCLK=GPIO15, WS=GPIO2,
+    /// DIN=GPIO39) for the lazy `drivers::mic::mic_task`; no boot-time
+    /// init, token handoff only.
+    pub mic_i2s: I2S1<'static>,
+    pub mic_dma: DMA_CH3<'static>,
+    pub mic_bclk: GPIO15<'static>,
+    pub mic_ws: GPIO2<'static>,
+    pub mic_din: GPIO39<'static>,
 }
 
 /// Monotonic uptime in nanoseconds for mirui's clock hook
@@ -605,6 +614,11 @@ pub fn init(peripherals: Peripherals) -> BoardPeripherals {
         flash: peripherals.FLASH,
         wifi: peripherals.WIFI,
         bt: peripherals.BT,
+        mic_i2s: peripherals.I2S1,
+        mic_dma: peripherals.DMA_CH3,
+        mic_bclk: peripherals.GPIO15,
+        mic_ws: peripherals.GPIO2,
+        mic_din: peripherals.GPIO39,
     }
 }
 

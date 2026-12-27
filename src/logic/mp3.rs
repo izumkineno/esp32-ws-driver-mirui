@@ -56,7 +56,7 @@ const LOG_PERIOD_US: u64 = 2_000_000;
 /// Producer DSP state (DC block, shelves, limiter envelope).
 /// Reset on every track start (`reset_stats`).
 #[derive(Clone, Copy)]
-struct DspState {
+pub(crate) struct DspState {
     hp_x1: i32,
     hp_y1: i32,
     bass_lp: i32,
@@ -64,7 +64,7 @@ struct DspState {
     env: i32,
 }
 
-const DSP_IDLE: DspState = DspState {
+pub(crate) const DSP_IDLE: DspState = DspState {
     hp_x1: 0,
     hp_y1: 0,
     bass_lp: 0,
@@ -75,7 +75,7 @@ const DSP_IDLE: DspState = DspState {
 /// One sample through DC-block -> bass shelf -> treble shelf ->
 /// gain -> peak limiter. Fixed point (i64 products); shelves are
 /// one-pole LP/HP mixes (~200 Hz / ~4 kHz at 44.1 kHz).
-fn dsp_push(
+pub(crate) fn dsp_push(
     st: &mut DspState,
     x: i32,
     bass_add: i32,

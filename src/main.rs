@@ -97,6 +97,15 @@ async fn main(spawner: Spawner) -> ! {
     ) {
         let _ = spawner.spawn(token);
     }
+    if let Ok(token) = crate::drivers::mic::mic_task(
+        board_parts.mic_i2s,
+        board_parts.mic_dma,
+        board_parts.mic_bclk,
+        board_parts.mic_ws,
+        board_parts.mic_din,
+    ) {
+        let _ = spawner.spawn(token);
+    }
     let flash_used_kib = esp::power::flash_used_kib();
     let flash_total_kib = {
         let part_bytes = esp::power::flash_partition().1;
@@ -391,6 +400,7 @@ async fn main(spawner: Spawner) -> ! {
             },
             &|| crate::logic::mp3::stats_line(),
         );
+        logic::mic::service(&mut sd_remote, &mut browser, &handle);
         esp::surface::service_snapshot();
         // WiFi debug actions queued by the UI, then mirror the
         // driver connection state into the model on change.

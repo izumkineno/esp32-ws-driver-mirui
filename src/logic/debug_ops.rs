@@ -14,7 +14,7 @@ use embassy_time::Timer;
 
 use super::model::{
     MonitorHandle, MonitorSnapshot, PAGE_AUDIO, PAGE_BATTERY, PAGE_BLE, PAGE_CLOCK, PAGE_FX,
-    PAGE_LIST, PAGE_MONITOR, PAGE_MP3, PAGE_PERF, PAGE_SCREEN_TEST, PAGE_SD, PAGE_SYSTEM,
+    PAGE_LIST, PAGE_MIC, PAGE_MONITOR, PAGE_MP3, PAGE_PERF, PAGE_SCREEN_TEST, PAGE_SD, PAGE_SYSTEM,
     PAGE_TEXT, PAGE_WIFI,
 };
 use super::sd_ops::SdRemote;
@@ -32,6 +32,7 @@ pub const CMD_DIAG: u32 = 8;
 pub const CMD_MP3STAT: u32 = 9;
 pub const CMD_DORO_RELOAD: u32 = 10;
 pub const CMD_THEME_RELOAD: u32 = 11;
+pub const CMD_MIC: u32 = 12;
 
 /// Response codes: 0 = OK, negative = executor error.
 pub const RESP_OK: i32 = 0;
@@ -429,6 +430,7 @@ fn execute(handle: &MonitorHandle, cmd: u32, arg: u32, arg2: u32, arg3: u32, dia
                 PAGE_BATTERY => handle.goto_battery(),
                 PAGE_SYSTEM => handle.goto_system(),
                 PAGE_BLE => handle.goto_ble(),
+                PAGE_MIC => handle.goto_mic(),
                 _ => return RESP_ERR,
             }
             RESP_OK
@@ -509,6 +511,13 @@ fn execute(handle: &MonitorHandle, cmd: u32, arg: u32, arg2: u32, arg3: u32, dia
         CMD_THEME_RELOAD => {
             crate::logic::theme_cfg::request_reload();
             RESP_OK
+        }
+        CMD_MIC => {
+            let ms = if arg == 0 { crate::logic::mic::DEFAULT_MS } else { arg };
+            if !(crate::logic::mic::MIN_MS..=crate::logic::mic::MAX_MS).contains(&ms) {
+                return RESP_ERR;
+            }
+            if crate::logic::mic::start(ms) { RESP_OK } else { RESP_BUSY }
         }
         _ => RESP_ERR,
     }

@@ -10,6 +10,7 @@ everything down. Exit code 0 iff all checks pass. Stdlib only.
 import base64
 import json
 import hashlib
+import math
 import os
 import struct
 import subprocess
@@ -55,6 +56,7 @@ DEBUG_LOG_BYTES = ("\n".join(
 )).encode("utf-8")
 
 received = {"cmd": [], "reboot": 0, "fs_read": 0, "shot": 0, "memdump_reads": 0,
+            "mic_reads": 0,
             "fs_mkdir": [], "fs_dirs": set(), "fs_files": {},
             "fs_chunk_sizes": [], "fs_abort": 0}
 fs_write_state = {"path": None, "buf": bytearray(), "fail_chunk": False}
@@ -82,6 +84,24 @@ MP3STAT_LINE = ("[MP3STAT] frames=4242 state=1 dec_max_us=5100 fill_max_us=900 "
                 "tick_gap_max_us=41000 qfree_min=3 perr=0")
 MP3STB_LINE = ("[MP3STB] zfill=7 qempty=2 feed_gap_max_us=38000 "
                "qdepth_min=1 fed=123456")
+
+# --- synthetic mic capture fixture (independent of server.py) --------------
+# mode: "normal" | "err" | "samples_off" | "peak_off"
+mic_state = {"pcm": b"", "mode": "normal"}
+
+def _synth_mic(duration_ms):
+    """Deterministic 440 Hz sine, mono s16le at 16 kHz. Returns
+    (pcm_bytes, peak, rms_floor_sqrt, clipped) mirroring the device
+    stats contract (rms = isqrt(sum_sq // n), clipped = |s| > 32767)."""
+    n = duration_ms * 16
+    samples = [int(round(8000 * math.sin(2 * math.pi * 440 * i / 16000)))
+               for i in range(n)]
+    peak = max((abs(s) for s in samples), default=0)
+    sum_sq = sum(s * s for s in samples)
+    rms = math.isqrt(sum_sq // n) if n else 0
+    clipped = sum(1 for s in samples if abs(s) > 32767)
+    pcm = struct.pack("<%dh" % n, *samples) if n else b""
+    return pcm, peak, rms, clipped
 
 def _fixture_fnv1a32(data):
     h = 0x811C9DC5
@@ -235,6 +255,16 @@ class StubHandler(BaseHTTPRequestHandler):
             length = min(int(q.get("len", "8192")), 8192)
             chunk = blob[off:off + length]
             return self._send(200, chunk, "application/octet-stream")
+        if path == "/api/debug/mic":
+            received["mic_reads"] += 1
+            blob = mic_state["pcm"]
+            if not blob:
+                return self._send(409, '{"ok":false,"error":"not_ready"}')
+            off = int(q.get("off", "0"))
+            length = min(int(q.get("len", "8192")), 8192)
+            chunk = blob[off:off + length]
+            return self._send(200, chunk, "application/octet-stream", extra={
+                "X-Mic-Total": str(len(blob))})
         if path == "/api/debug/shot":
             received["shot"] += 1
             off = int(q.get("off", "0"))
@@ -284,6 +314,24 @@ class StubHandler(BaseHTTPRequestHandler):
                 keys = sum(1 for ln in blob.decode("utf-8", "replace").splitlines()
                            if "=" in ln and not ln.lstrip().startswith("#"))
                 LOG_LINES.append((seq, ts, "[THEME] loaded bytes=%d keys=%d" % (len(blob), keys)))
+            if form.get("cmd") == "mic":
+                seq = _current_log_head()
+                ts = LOG_LINES[-1][1] + 10 if LOG_LINES else 1000
+                try:
+                    ms = int(form.get("arg") or 2000)
+                except (TypeError, ValueError):
+                    ms = 2000
+                if mic_state["mode"] == "err":
+                    mic_state["pcm"] = b""
+                    LOG_LINES.append((seq, ts, "[MIC] err code=1"))
+                else:
+                    pcm, peak, rms, clipped = _synth_mic(ms)
+                    mic_state["pcm"] = pcm
+                    samples_log = ms * 16 + (1 if mic_state["mode"] == "samples_off" else 0)
+                    peak_log = peak + 1 if mic_state["mode"] == "peak_off" else peak
+                    LOG_LINES.append((seq, ts,
+                        "[MIC] done samples=%d peak=%d rms=%d clipped=%d" %
+                        (samples_log, peak_log, rms, clipped)))
             return self._send(200, json.dumps({"ok": True, "cmd": form.get("cmd")}))
         if path == "/api/fs/mkdir":
             form = self._form()
@@ -405,6 +453,10 @@ def touch_count():
     return len([c for c in received["cmd"] if c.get("cmd") == "touch"])
 
 
+def mic_cmd_count():
+    return len([c for c in received["cmd"] if c.get("cmd") == "mic"])
+
+
 def decode_png(png):
     """Return (w, h, first_row_rgb_triples) for a filter-0 RGB PNG."""
     assert png[:8] == b"\x89PNG\r\n\x1a\n", png[:8]
@@ -462,10 +514,10 @@ def main():
 
         resp = client.request("tools/list")
         names = [t.get("name") for t in (resp.get("result") or {}).get("tools", [])]
-        check("tools/list has the 12 debug tools",
+        check("tools/list has the 13 debug tools",
               names == ["debug_status", "debug_logs", "debug_cmd",
                         "debug_restart", "debug_logfile_search", "debug_memdump",
-                        "debug_mp3stat",
+                        "debug_mic", "debug_mp3stat",
                         "debug_tap", "debug_drag", "debug_screenshot",
                         "debug_doro_upload", "debug_theme_upload"], names)
 
@@ -700,6 +752,98 @@ def main():
               stat.get("frames") == 4242 and stat.get("zfill") == 7 and
               stat.get("qdepth_min") == 1 and stat.get("qempty") == 2 and
               stat.get("feed_gap_max_us") == 38000, text[:300])
+
+        # --- mic ----------------------------------------------------------
+        mic_state["mode"] = "normal"
+        reads_before = received["mic_reads"]
+        is_err, text, _ = client.call("debug_mic", {"duration_ms": 250})
+        try:
+            mic = json.loads(text)
+        except Exception:
+            mic = {}
+        wav_path = mic.get("path") or ""
+        try:
+            with open(wav_path, "rb") as fh:
+                wav = fh.read()
+        except OSError:
+            wav = b""
+        dev_stats = mic.get("device") or {}
+        meas_stats = mic.get("measured") or {}
+        check("debug_mic duration_ms=250 succeeds with JSON fields and "
+              "matching device/measured peak/rms",
+              not is_err and mic.get("samples") == 4000 and
+              mic.get("duration_ms") == 250 and
+              mic.get("sample_rate") == 16000 and mic.get("channels") == 1 and
+              mic.get("bits") == 16 and mic.get("pcm_bytes") == 8000 and
+              mic.get("size") == len(wav) == 8044 and
+              dev_stats.get("peak") == meas_stats.get("peak") and
+              isinstance(meas_stats.get("rms"), (int, float)) and
+              abs(meas_stats["rms"] - dev_stats.get("rms", 10 ** 9)) <= 2.0 and
+              bool(mic.get("pcm_sha256")) and bool(mic.get("wav_sha256")) and
+              mic.get("pcm_sha256") == hashlib.sha256(wav[44:]).hexdigest() and
+              mic.get("wav_sha256") == hashlib.sha256(wav).hexdigest() and
+              (mic.get("done_line") or "").startswith("[MIC] done samples=4000") and
+              received["mic_reads"] >= reads_before + 1,
+              (text[:300], received["mic_reads"], reads_before))
+        wav_fmt = struct.unpack("<IHHIIHH", wav[16:36]) if len(wav) >= 44 else ()
+        wav_data_len = struct.unpack("<I", wav[40:44])[0] if len(wav) >= 44 else -1
+        check("debug_mic WAV under temp cache: 44B RIFF/WAVE/fmt/data header, "
+              "16000 Hz mono 16-bit, 44+8000 bytes",
+              bool(wav_path) and
+              os.path.dirname(os.path.abspath(wav_path)) == os.path.abspath(cache_dir) and
+              os.path.basename(wav_path).startswith("mic-") and
+              wav_path.endswith(".wav") and len(wav) == 44 + 250 * 16 * 2 and
+              wav[:4] == b"RIFF" and struct.unpack("<I", wav[4:8])[0] == 36 + 8000 and
+              wav[8:12] == b"WAVE" and wav[12:16] == b"fmt " and
+              wav_fmt == (16, 1, 1, 16000, 32000, 2, 16) and
+              wav[36:40] == b"data" and wav_data_len == 8000,
+              (wav_path, len(wav), wav_fmt, wav_data_len))
+
+        mic_state["mode"] = "err"
+        reads_before = received["mic_reads"]
+        is_err, text, _ = client.call("debug_mic", {"duration_ms": 250})
+        check("debug_mic [MIC] err code=1 -> isError, no /api/debug/mic read",
+              is_err and "[MIC] err code=1" in text and
+              received["mic_reads"] == reads_before and client.proc.poll() is None,
+              (text[:300], received["mic_reads"], reads_before))
+
+        mic_state["mode"] = "samples_off"
+        reads_before = received["mic_reads"]
+        is_err, text, _ = client.call("debug_mic", {"duration_ms": 250})
+        check("debug_mic done samples off by one -> isError, no download",
+              is_err and received["mic_reads"] == reads_before and
+              client.proc.poll() is None,
+              (text[:300], received["mic_reads"], reads_before))
+        mic_state["mode"] = "normal"
+
+        cmds_before = mic_cmd_count()
+        is_err, text, _ = client.call("debug_mic", {"duration_ms": 100})
+        check("debug_mic rejects duration_ms=100 without sending cmd=mic",
+              is_err and mic_cmd_count() == cmds_before, text[:200])
+
+        mic_state["mode"] = "peak_off"
+        wav_files_before = [n for n in os.listdir(cache_dir)
+                            if n.startswith("mic-") and n.endswith(".wav")]
+        is_err, text, _ = client.call("debug_mic", {"duration_ms": 250})
+        check("debug_mic stats mismatch (done peak != PCM peak) -> isError, no WAV written",
+              is_err and
+              len([n for n in os.listdir(cache_dir)
+                   if n.startswith("mic-") and n.endswith(".wav")]) == len(wav_files_before) and
+              client.proc.poll() is None,
+              text[:300])
+        mic_state["mode"] = "normal"
+
+        reads_before = received["mic_reads"]
+        is_err, text, _ = client.call("debug_mic", {"duration_ms": 250})
+        try:
+            mic = json.loads(text)
+        except Exception:
+            mic = {}
+        check("debug_mic valid capture still succeeds after error cases (server alive)",
+              not is_err and mic.get("samples") == 4000 and
+              bool(mic.get("path")) and os.path.isfile(mic.get("path") or "") and
+              received["mic_reads"] >= reads_before + 1 and client.proc.poll() is None,
+              text[:300])
 
         # --- doro/theme upload -----------------------------------------
         doro_blob = bytes(((i * 7 + 11) & 0xFF) for i in range(7000))

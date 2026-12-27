@@ -11,6 +11,7 @@ pub mod mp3;
 pub mod sd_browser;
 pub mod sd_ops;
 pub mod memdump;
+pub mod mic;
 pub mod debug_log;
 pub mod doro;
 pub mod theme_cfg;

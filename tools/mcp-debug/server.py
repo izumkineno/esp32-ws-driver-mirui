@@ -19,6 +19,7 @@ import binascii
 import hashlib
 import json
 import os
+import math
 import struct
 import sys
 import re
@@ -75,6 +76,16 @@ SHOT_W = 360
 SHOT_H = 360
 SHOT_TOTAL = 259200  # 360*360*2 RGB565 bytes
 SHOT_CHUNK = 8192  # device /api/debug/shot caps len at 8192
+MIC_SAMPLE_RATE_HZ = 16000
+MIC_SAMPLES_PER_MS = 16
+MIC_DEFAULT_MS = 2000
+MIC_MIN_MS = 250
+MIC_MAX_MS = 5000
+MIC_POLL_TIMEOUT_S = 20
+MIC_CHUNK = 8192  # device /api/debug/mic caps len at 8192
+_MIC_DONE_RE = re.compile(
+    r"\[MIC\] done samples=(\d+) peak=(\d+) rms=(\d+) clipped=(\d+)")
+_MIC_ERR_RE = re.compile(r"\[MIC\] err code=(\d+)")
 
 SERVER_NAME = "mirui-debug"
 SERVER_VERSION = "0.1"
@@ -855,6 +866,244 @@ def tool_memdump(sess, args):
     }, indent=2, ensure_ascii=False, sort_keys=True)
 
 
+def _poll_mic_done(sess, since, timeout_s):
+    """Poll /api/debug/log from `since` until '[MIC] done ...'. Returns
+    (stats_dict, done_line_text, cursor). A '[MIC] err code=' line fails
+    fast with a structured poll-stage error; transient poll failures are
+    retried until the deadline. Sample-count validation is raised by the
+    caller after this returns, never inside (and so never retried by)
+    this poll loop."""
+    dev = sess.device
+    cursor = since
+    deadline = time.monotonic() + timeout_s
+    recent = []
+    last_err = None
+    abort_line = None
+    abort_code = None
+    while abort_line is None:
+        try:
+            path = "/api/debug/log?since=%d&max=200" % cursor
+            status, _h, body = dev.request("GET", path)
+            if status != 200:
+                raise DeviceError("GET %s -> HTTP %d: %s" %
+                                  (path, status, body.decode("utf-8", "replace")[:200]))
+            header, rows = _parse_log_page(body)
+            try:
+                nxt = int(header.get("next", cursor))
+            except (TypeError, ValueError):
+                nxt = cursor
+            if rows:
+                nxt = max(nxt, rows[-1][0] + 1)
+            cursor = nxt
+            sess.last_seq = cursor
+            last_err = None
+            for _seq, _ts, text in rows:
+                if "[MIC] " in text:
+                    recent.append(text)
+                    del recent[:-20]
+                m_err = _MIC_ERR_RE.search(text)
+                if m_err is not None:
+                    abort_line = text[m_err.start():].strip()
+                    abort_code = int(m_err.group(1))
+                    break
+                idx = text.find("[MIC] done")
+                if idx >= 0:
+                    done_line = text[idx:].strip()
+                    m = _MIC_DONE_RE.fullmatch(done_line)
+                    if m is not None:
+                        stats = {"samples": int(m.group(1)),
+                                 "peak": int(m.group(2)),
+                                 "rms": int(m.group(3)),
+                                 "clipped": int(m.group(4))}
+                        return stats, done_line, cursor
+        except DeviceError as e:
+            last_err = str(e)
+        except Exception as e:
+            last_err = repr(e)
+        if abort_line is not None:
+            break
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.2)
+    if abort_line is not None:
+        raise _structured_error({
+            "error": "mic capture aborted on device", "stage": "poll",
+            "since": since, "cursor": cursor, "line": abort_line,
+            "code": abort_code, "recent_lines": recent,
+        })
+    raise _structured_error({
+        "error": "timeout waiting for '[MIC] done'", "stage": "poll",
+        "timeout_s": timeout_s, "since": since, "cursor": cursor,
+        "last_error": last_err, "recent_lines": recent,
+    })
+
+
+def _download_mic_pcm(sess, expected_bytes):
+    """Download the completed capture via /api/debug/mic in <=8192B
+    chunks. Returns the raw little-endian s16 PCM bytes; every failure
+    is a structured download-stage DeviceError."""
+    dev = sess.device
+    data = bytearray()
+    off = 0
+    while off < expected_bytes:
+        want = min(MIC_CHUNK, expected_bytes - off)
+        path = "/api/debug/mic?off=%d&len=%d" % (off, want)
+        status, headers, body = dev.request("GET", path)
+        if status != 200:
+            raise _structured_error({
+                "error": "mic download failed", "stage": "download",
+                "http_status": status, "off": off, "requested": want,
+                "expected_bytes": expected_bytes,
+                "response": body.decode("utf-8", "replace")[:200]})
+        total_hdr = _shot_header(headers, "X-Mic-Total")
+        if total_hdr is not None:
+            try:
+                total = int(total_hdr)
+            except (TypeError, ValueError):
+                raise _structured_error({
+                    "error": "mic download bad X-Mic-Total header",
+                    "stage": "download", "off": off, "requested": want,
+                    "expected_bytes": expected_bytes,
+                    "x_mic_total": str(total_hdr)[:200]})
+            if total != expected_bytes:
+                raise _structured_error({
+                    "error": "mic download X-Mic-Total mismatch",
+                    "stage": "download", "off": off, "requested": want,
+                    "expected_bytes": expected_bytes, "x_mic_total": total})
+        if not body:
+            raise _structured_error({
+                "error": "mic download empty chunk before expected end",
+                "stage": "download", "off": off, "requested": want,
+                "expected_bytes": expected_bytes})
+        if len(body) > want:
+            raise _structured_error({
+                "error": "mic download body longer than requested",
+                "stage": "download", "off": off, "requested": want,
+                "expected_bytes": expected_bytes, "got": len(body)})
+        data.extend(body)
+        off += len(body)
+    if len(data) != expected_bytes:
+        raise _structured_error({
+            "error": "mic download length mismatch", "stage": "download",
+            "expected_bytes": expected_bytes, "got": len(data)})
+    return bytes(data)
+
+
+def _analyze_mic_pcm(pcm):
+    """Host stats over raw little-endian s16 samples: peak, float RMS,
+    DC offset, nonzero ratio and near-rail sample count."""
+    n = len(pcm) // 2
+    peak = 0
+    sum_sq = 0
+    sum_s = 0
+    nonzero = 0
+    rail = 0
+    if n:
+        for s in struct.unpack("<%dh" % n, pcm[:n * 2]):
+            a = s if s >= 0 else -s
+            if a > peak:
+                peak = a
+            sum_sq += s * s
+            sum_s += s
+            if s != 0:
+                nonzero += 1
+            if a >= 32767:
+                rail += 1
+    rms = math.sqrt(sum_sq / n) if n else 0.0
+    dc = (sum_s / n) if n else 0.0
+    ratio = (nonzero / n) if n else 0.0
+    return {"peak": peak, "rms": rms, "dc": dc,
+            "nonzero_ratio": ratio, "rail_samples": rail}
+
+
+def _mic_wav_bytes(pcm):
+    """Standard 44-byte PCM WAV header (mono, 16-bit LE, 16000 Hz)
+    followed by the raw PCM data."""
+    header = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF", 36 + len(pcm), b"WAVE",
+        b"fmt ", 16, 1, 1, MIC_SAMPLE_RATE_HZ, MIC_SAMPLE_RATE_HZ * 2, 2, 16,
+        b"data", len(pcm))
+    return header + pcm
+
+
+def tool_mic(sess, args):
+    duration_ms = _check_int_arg("duration_ms", args.get("duration_ms", MIC_DEFAULT_MS),
+                                 MIC_MIN_MS, MIC_MAX_MS)
+    since = _log_head_seq(sess)
+    # Trigger over the same mailbox channel as debug_cmd/debug_memdump.
+    form = {"cmd": "mic", "arg": str(duration_ms)}
+    status, _h, body = sess.device.request("POST", "/api/debug/cmd", form=form)
+    text = body.decode("utf-8", "replace").strip()
+    body_obj = None
+    if text.startswith("{"):
+        try:
+            body_obj = json.loads(text)
+        except Exception:
+            body_obj = None
+    low = text.lower()
+    refused = (status != 200 or (isinstance(body_obj, dict) and body_obj.get("ok") is False)
+               or low.startswith(("busy", "refused", "error")))
+    if refused:
+        raise _structured_error({
+            "error": "mic trigger refused by device", "stage": "trigger",
+            "cmd": "mic", "duration_ms": duration_ms, "http_status": status,
+            "since": since, "response": text[:500],
+        })
+    stats, done_line, _cursor = _poll_mic_done(sess, since, MIC_POLL_TIMEOUT_S)
+    expected_samples = duration_ms * MIC_SAMPLES_PER_MS
+    if stats["samples"] != expected_samples:
+        raise _structured_error({
+            "error": "mic done samples=%d != expected %d for duration_ms=%d" %
+                     (stats["samples"], expected_samples, duration_ms),
+            "stage": "validate", "duration_ms": duration_ms,
+            "expected_samples": expected_samples,
+            "device": {"peak": stats["peak"], "rms": stats["rms"],
+                       "clipped": stats["clipped"]},
+            "done_line": done_line[:200]})
+    expected_bytes = expected_samples * 2
+    pcm = _download_mic_pcm(sess, expected_bytes)
+    measured = _analyze_mic_pcm(pcm)
+    measured_out = {"peak": measured["peak"],
+                    "rms": round(measured["rms"], 2),
+                    "dc": round(measured["dc"], 2),
+                    "nonzero_ratio": round(measured["nonzero_ratio"], 4),
+                    "rail_samples": measured["rail_samples"]}
+    if measured["peak"] != stats["peak"] or abs(measured["rms"] - stats["rms"]) > 2.0:
+        raise _structured_error({
+            "error": "mic stats mismatch: host peak/rms != device peak/rms",
+            "stage": "verify", "duration_ms": duration_ms,
+            "device": {"peak": stats["peak"], "rms": stats["rms"],
+                       "clipped": stats["clipped"]},
+            "measured": measured_out, "done_line": done_line[:200]})
+    wav = _mic_wav_bytes(pcm)
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
+    dest = os.path.join(CACHE_DIR, "mic-%s.wav" % stamp)
+    suffix = 1
+    while os.path.exists(dest):
+        dest = os.path.join(CACHE_DIR, "mic-%s-%d.wav" % (stamp, suffix))
+        suffix += 1
+    with open(dest, "wb") as f:
+        f.write(wav)
+    return json.dumps({
+        "path": dest,
+        "size": len(wav),
+        "pcm_bytes": len(pcm),
+        "samples": stats["samples"],
+        "duration_ms": duration_ms,
+        "sample_rate": MIC_SAMPLE_RATE_HZ,
+        "channels": 1,
+        "bits": 16,
+        "device": {"peak": stats["peak"], "rms": stats["rms"],
+                   "clipped": stats["clipped"]},
+        "measured": measured_out,
+        "pcm_sha256": hashlib.sha256(pcm).hexdigest(),
+        "wav_sha256": hashlib.sha256(wav).hexdigest(),
+        "done_line": done_line,
+    }, indent=2, ensure_ascii=False, sort_keys=True)
+
+
 def _parse_mp3stat_line(raw):
     """Parse '[MP3STAT] k=v ...' into {k: int}; non-k=v/non-int tokens skipped."""
     fields = {}
@@ -1487,6 +1736,22 @@ TOOLS = {
                            "description": "Max seconds to wait for the '[MEMDUMP] done' log line."},
          }},
         tool_memdump,
+    ),
+    "debug_mic": (
+        "Capture ICS-43434 mono 16 kHz s16le audio to device PSRAM (cmd=mic), "
+        "wait for the '[MIC] done'/'[MIC] err' log line, download the raw PCM "
+        "via /api/debug/mic, verify host vs device peak/RMS stats, save a "
+        "44-byte-header WAV (mono, 16-bit, 16000 Hz) as mic-<timestamp>.wav "
+        "in the .cache output dir, and return JSON with path/size/pcm_bytes/"
+        "samples/duration_ms/sample_rate/channels/bits, device and measured "
+        "stats, pcm/wav sha256 and done_line. Device errors, sample-count or "
+        "stats mismatches return isError and write no WAV.",
+        {"type": "object",
+         "properties": {
+             "duration_ms": {"type": "integer", "default": 2000, "minimum": 250, "maximum": 5000,
+                             "description": "Capture duration in milliseconds (250..5000)."},
+         }},
+        tool_mic,
     ),
     "debug_mp3stat": (
         "Trigger the firmware mp3stat debug command (cmd=mp3stat via the debug "

@@ -19,6 +19,7 @@
 | `debug_tap` | `x` `y`（0..359，必填） | 在面板坐标（360×360）注入一次点击：`POST /api/debug/cmd` 表单 `cmd=touch&x&y` |
 | `debug_drag` | `x0` `y0` `x1` `y1`（0..359，必填），`fling_vy?`（-2600..2600） | 注入拖拽：`cmd=touch&x&y&x2&y2`；`fling_vy` 提供时才带 `fling=` 字段（px/s，有符号） |
 | `debug_memdump` | `timeout_s?`（90，1..300） | 触发内部 SRAM 转储到 SD 根 `MEMDUMP.BIN`（`cmd=memdump`），轮询日志环等 `[MEMDUMP] done`，经文件接口下载到 `.cache/memdump-<时间戳>.bin`（上限 2MiB）并严格校验后返回 JSON（`heaps{dram2,dram_bss,dram_dcache:{addr,len,free}}`，保留 `path/size/sha256/uptime_ms/image_start/image_end/regions/done_line`） |
+| `debug_mic` | `duration_ms?`（默认 2000，250..5000） | 触发 ICS-43434 一次采集（`cmd=mic&arg=<ms>`，mono 16kHz s16le 进设备 PSRAM），轮询日志环等 `[MIC] done`/`[MIC] err`，经 `/api/debug/mic` 按 8KiB 分块下载原始 PCM，校验 host 实测 peak/rms 与设备上报一致后写 `.cache/mic-<时间戳>.wav`（44B 头），返回 JSON（`path/size/pcm_bytes/samples/duration_ms/sample_rate/channels/bits/device{peak,rms,clipped}/measured{peak,rms,dc,nonzero_ratio,rail_samples}/pcm_sha256/wav_sha256/done_line`） |
 
 | `debug_screenshot` | `max_w?`（90..360，默认 360） | 截取新帧 360×360 面板画面：经 `/api/debug/shot` 分块（32×8KiB）组装，校验快照代次 `gen` 一致（不一致自动重抓，最多 2 次），返回 PNG 图片块 + 文本摘要（`page=N 360x360 gen=G png=NB coords=panel-360-space`）；`max_w<360` 时对像素值做最近邻降采样，坐标仍为 360 空间 |
 | `debug_doro_upload` | `path`（必填，主机 DORO.BIN 文件），`reload?`（默认 true），`timeout_s?`（默认 30，1..120） | 上传 Doro 包到 SD `DORO/DORO.BIN`：先 `POST /api/fs/mkdir` 建 `DORO`（`exists` 忽略），再 `write/begin` + ≤3000B 原始分块 `write/chunk` + `write/finish`（任一步 JSON `ok!=true` 即调用 `write/abort` 并报错）；`reload=true` 时触发 `cmd=doro_reload`，从触发前捕获的 `log_head_seq` 轮询 `[DORO] loaded`/`[DORO] load failed`，返回 JSON `{ok, remote, bytes, reloaded, log}`（`ok` 表示上传本身成功，`log` 为命中的设备行，本身可能就是失败行） |
@@ -30,6 +31,14 @@
 - 文件须为 MDMP v1：恰好 7 区且名称/顺序为 `dram_data,dram_wifi,dram_bss,dram_noinit,cpu0_stack,dram2,dram_dcache`，除 `dram_noinit` 可空外均非空；前五区连续、全部落在 ESP32-S3 DRAM 物理区间 `0x3FC88000..0x3FCF0000` 内，`dram2` 在其后且不重叠，`dram_dcache` 位于回收 D-cache 物理区间 `0x3FCF0000..0x3FD00000` 且与前面区域不重叠；日志中的 `dram2`、`dram_dcache` 堆区间须分别与对应区完全一致，`dram_bss` 堆须完全包含于 `dram_bss` 区（三者 `len>0`、`0<=free<=len`）。校验不硬编码固件的堆地址/大小，只用 start 行三元组与上述物理区间。
 - 每区尾随 LE u32 FNV-1a32 必须正确，文件须恰好在最后一区结束处 EOF（截断、多余尾字节均失败）；分块滚动写入意味着各区是转储过程中滚动采样到的实时状态，区与区之间天然存在时间偏差，不能当作同一瞬间的快照。
 - 下载的 `.cache/memdump-*.bin` 是整块内部 SRAM 的私有快照（含堆与栈内容）：仅本机保存，不得提交仓库或外发分享。无 PSRAM 内容，需 SD 卡在位。
+
+`debug_mic` 协议与校验（失败均以 `isError` 结构化错误返回、不静默成功）：
+
+- 触发：先在 PC 侧校验 `duration_ms`（整数、250..5000，默认 2000；非法不发请求），记录当前 `log_head_seq` 后 `POST /api/debug/cmd` 表单 `cmd=mic&arg=<ms>`。非 200、`ok:false`、409 busy、401/400/504 均在触发阶段拒绝。
+- 完成信号在日志环（20s 轮询）：成功行 `[MIC] done samples=<n> peak=<n> rms=<n> clipped=<n>`，失败行 `[MIC] err code=<n>`（立即失败、不下载）。`done` 的 `samples` 必须等于 `duration_ms*16`，否则下载前拒绝。
+- 下载：`GET /api/debug/mic?off=<off>&len=<min(8192,剩余)>` 分块取原始 PCM（期望 `samples*2` 字节），响应头 `X-Mic-Total` 须等于期望总长；空块、超长块、非 200（如 409 `not_ready`）均按下载错误拒绝，最终长度须恰好等于期望值。接口走 `X-Token` 门禁。
+- 校验与文件：host 对 s16le 样本重算 `peak`/`rms`（另报 `dc`/`nonzero_ratio`/`rail_samples`），须满足 host peak 等于设备 peak 且 `|host rms - 设备 rms| <= 2.0`，否则不写文件；静音（peak=0）不算失败。通过后写标准 44 字节头 WAV（RIFF/`fmt ` PCM=1、单声道、16000Hz、byte_rate=32000、block_align=2、16-bit、`data` 段）到 `.cache/mic-<YYYYMMDD-HHMMSS>.wav`（同秒重名加 `-1`/`-2` 后缀），文件长 `44+pcm_bytes`，返回 JSON 含 `pcm_sha256` 与 `wav_sha256`。
+- 调用：`debug_mic` 参数 `{"duration_ms": 2000}`（可省略，默认 2000）。单次采集期间设备忙，重复触发返回 busy。WAV 为本机检查音频用（`.cache/` 已忽略），不经 SD 落盘。
 
 
 所有工具错误都以 `isError=true` 的文本返回，服务器进程不退出。
@@ -101,5 +110,7 @@ python3 tools/mcp-debug/selftest.py
 过滤、cmd 白名单与转发、restart 未 confirm 被拒、logfile_search 命中与缓存复用，
 断言后打印 PASS/FAIL 并自退（无后台进程残留）。另覆盖 tap/drag 参数校验与表单转发、
 `/api/debug/shot` 分块组装与 PNG 解码（首行红/绿/蓝/白/黑）、`max_w` 降采样、
-代次中途变化时的自动重抓，以及 doro/theme 上传（mkdir `exists` 忽略、≤3000B 分块
-组装、chunk 失败 abort、reload 后日志行轮询命中；工具总数 12）。
+代次中途变化时的自动重抓、doro/theme 上传（mkdir `exists` 忽略、≤3000B 分块
+组装、chunk 失败 abort、reload 后日志行轮询命中），以及 `debug_mic`（成功 WAV 头与
+JSON 字段、`[MIC] err` 与 samples 不符均不下载、非法时长不发请求、统计不符不写 WAV、
+错误后仍可成功；工具总数 13）。

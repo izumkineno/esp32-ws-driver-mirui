@@ -9,6 +9,7 @@ pub(crate) mod ble;
 pub(crate) mod clock;
 pub(crate) mod fx;
 pub(crate) mod list;
+pub(crate) mod mic;
 pub(crate) mod monitor;
 pub(crate) mod mp3;
 pub(crate) mod perf;
@@ -28,6 +29,7 @@ pub(crate) use clock::{
 };
 pub(crate) use fx::{home_fx_render, page_fx};
 pub(crate) use list::page_list;
+pub(crate) use mic::{home_mic_render, page_mic};
 pub(crate) use monitor::{home_monitor_render, page_monitor};
 pub(crate) use mp3::{home_mp3_render, page_mp3};
 pub(crate) use perf::{

@@ -312,6 +312,42 @@ impl SdRemote {
         }
     }
 
+    /// Resolve an arbitrary file path (not limited to the browser's
+    /// reportable TXT/MP3 filter) through the mounted writer.
+    /// Main-loop only; leaves the mailbox slot untouched.
+    pub fn find_file(&mut self, browser: &mut SdBrowser, path: &[u8]) -> Option<Found> {
+        let epoch = browser.mount_epoch();
+        let (_, probe) = browser.fs_probe()?;
+        if !self.writer_open || self.writer_epoch != epoch {
+            if self.writer.open(probe).is_err() {
+                self.writer_open = false;
+                return None;
+            }
+            self.writer_open = true;
+            self.writer_epoch = epoch;
+        }
+        self.writer.resolve(probe, path).ok()
+    }
+
+    /// Read bytes from a file resolved by [`Self::find_file`].
+    /// Main-loop only; returns the SD error discriminant on failure.
+    pub fn read_file_at(
+        &mut self,
+        browser: &mut SdBrowser,
+        f: &Found,
+        offset: u32,
+        out: &mut [u8],
+    ) -> Result<usize, u32> {
+        let epoch = browser.mount_epoch();
+        let (_, probe) = browser.fs_probe().ok_or(WErr::NotMount as u32)?;
+        if !self.writer_open || self.writer_epoch != epoch {
+            return Err(WErr::NotMount as u32);
+        }
+        self.writer
+            .read_range(probe, f, u64::from(offset), out)
+            .map_err(|e| e as u32)
+    }
+
     /// Run at most one queued op. Returns fresh card info when a
     /// mutation forced a browser refresh.
     pub fn service(

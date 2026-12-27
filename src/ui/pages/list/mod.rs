@@ -75,6 +75,8 @@ pub(crate) fn page_list(model: model!(MonitorModel)) -> Entity {
                                 } else if row == 9 {
                                     model.goto_ble();
                                     model.queue_ble_action(BLE_ACT_START, 0);
+                                } else if row == 10 {
+                                    model.goto_mic();
                                 }
                             }
                         }

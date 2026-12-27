@@ -17,6 +17,7 @@ Strict layering (each concern in its own folder):
 
 - `src/drivers/` — device drivers: `display` (ST77916 QSPI),
   `touch` (CST816S), `rtc` (PCF85063A), `backlight` (LEDC),
+  `mic` (ICS-43434 digital mic, I2S1 RX, lazy init),
   `sd_card` (1-bit SDMMC bitbang probe).
 - `src/esp/` — ESP32-S3 platform glue: `board` (peripheral/heap/
   PSRAM init), `surface` (mirui Surface binding the drivers),
@@ -59,6 +60,20 @@ hot-reloaded from the host via the debug MCP tools
 (`debug_doro_upload`, `debug_theme_upload`, and `debug_cmd` with
 `doro_reload`/`theme_reload`); see `docs/doro-clock.md` for the
 formats and behavior.
+
+The ICS-43434 microphone (`src/drivers/mic.rs`, I2S1 RX: BCLK=GPIO15,
+WS=GPIO2, DIN=GPIO39) is initialized lazily on the first capture request;
+each capture runs one request-scoped DMA transfer and stops RX when its
+samples are collected, with a 16 kHz mono s16 capture buffered in PSRAM
+(no I2S or allocation at boot). The list row `MIC TEST` opens the loop-test
+page (`src/ui/pages/mic/`): `REC` records 3 s to `/MIC.WAV` on the SD card
+through the SD mailbox, `PLAY` streams and resamples it to the PCM5101
+speaker path (`audio_out`), and `STOP`/leaving the page halts playback.
+From the host, the `debug_mic` MCP tool triggers a 250..5000 ms capture,
+downloads the raw PCM over the token-gated debug HTTP API, checks the
+device-reported peak/RMS against the downloaded samples, and saves a WAV
+under `tools/mcp-debug/.cache/`; see `tools/mcp-debug/README.md` for the
+`debug_mic` protocol.
 
 Build (PowerShell, from this directory):
 

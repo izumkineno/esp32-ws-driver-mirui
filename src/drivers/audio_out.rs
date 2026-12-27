@@ -460,6 +460,33 @@ pub fn take_zfill() -> u32 {
     ZFILL.swap(0, Ordering::Relaxed)
 }
 
+/// Producer-side discard: zero the word-count header of every
+/// committed queue slot so the feeder skips pending frames instead
+/// of playing them. FRAME_TAIL is left to the consumer, avoiding
+/// races with an in-progress ring fill.
+pub fn drop_pending() {
+    let base = unsafe { FRAME_BUF };
+    if base.is_null() {
+        return;
+    }
+    let head = FRAME_HEAD.load(Ordering::Acquire);
+    let tail = FRAME_TAIL.load(Ordering::Acquire);
+    let mut n = head.wrapping_sub(tail).min(FRAME_Q as u32);
+    let mut idx = (tail % FRAME_Q as u32) as usize;
+    while n > 0 {
+        // SAFETY: slot is committed between tail and head; the
+        // consumer reads word0 only when it starts that slot.
+        unsafe {
+            *base.add(idx * FRAME_WORDS) = 0;
+        }
+        idx += 1;
+        if idx >= FRAME_Q {
+            idx = 0;
+        }
+        n -= 1;
+    }
+}
+
 /// Signal the feeder to re-anchor its logical timeline to the
 /// current DMA position (track start, called from
 /// `logic::mp3::reset_stats` alongside `reset_stats`).
