@@ -48,24 +48,25 @@ pub const LCD_HEIGHT: usize = 360;
 
 /// GDMA bounce capacities. TX holds one gather chunk (see
 /// `write_window`) so pixel data issues one DMA transfer per chunk
-/// of up to 45 full-width rows (360 px * 2 B = 720 B/row, 32400 B)
+/// of up to 22 full-width rows (360 px * 2 B = 720 B/row, 15840 B)
 /// instead of one per row; RX only serves the 4-byte ID probe
-/// during init. Each GDMA descriptor covers <= 4095 B, so a 32 KiB
-/// TX bounce needs >= 9 descriptors (8 * 4095 = 32760 B); 16 are
-/// provided for headroom, which also covers burst alignment
-/// shrinking the per-descriptor chunk below 4095 B.
+/// during init. The descriptor set is auto-sized by `dma_tx_buffer!`
+/// for the 16 KiB bounce (at <= 4095 B per descriptor; burst
+/// alignment may shrink the per-descriptor chunk below 4095 B),
+/// so the chunk-row cap above remains the binding limit.
 ///
 /// `DMA_MAX_XFER_BYTES` is esp-hal's hard per-transfer cap:
 /// `SpiDma` rejects larger writes with
 /// `Error::MaxDmaTransferSizeExceeded` (`MAX_DMA_SIZE` = 32736,
 /// esp-hal-1.1.1 `src/spi/master/dma.rs:29,382-384`), which is
-/// *below* the 32 KiB capacities here. Chunk row counts are
-/// therefore derived from this cap: the literal
-/// `32768 / (w * 2)` rows would produce a 32768 B chunk whenever
-/// `w * 2` divides 32768 (e.g. w = 64/128/256 with enough height)
-/// and fail mid-rect. At full width both formulas give 45 rows.
+/// *above* the 16 KiB capacities here. Chunk row counts are
+/// therefore derived from the smallest of `CHUNK_BUF_BYTES`,
+/// `DMA_TX_BUF_BYTES` and this cap, so a chunk can never exceed
+/// either the gather staging or the DMA bounce (and would stay
+/// under the cap if the capacities were ever raised past it).
+/// At full width this gives 22 rows.
 const DMA_MAX_XFER_BYTES: usize = 32736;
-const CHUNK_BUF_BYTES: usize = 32 * 1024;
+const CHUNK_BUF_BYTES: usize = 16 * 1024;
 const DMA_TX_BUF_BYTES: usize = CHUNK_BUF_BYTES;
 const DMA_RX_BUF_BYTES: usize = 64;
 
@@ -77,7 +78,7 @@ const DMA_RX_BUF_BYTES: usize = 64;
 /// `dma_tx_buffer!`). The staging buffer itself lives in PSRAM
 /// (lazily allocated on first use, after board heap registration):
 /// it is never DMA-accessed directly, only CPU-copied both ways
-/// (fb -> staging -> bounce), so 32 KiB of internal .bss is freed
+/// (fb -> staging -> bounce), so 16 KiB of internal .bss is freed
 /// for the heap/stack-guard budget at the cost of one extra PSRAM
 /// round-trip per gathered chunk (full-width rects stream straight
 /// from fb and never touch it).
@@ -298,7 +299,7 @@ impl St77916Display {
     /// CS low mid-rect, which would corrupt the next command).
     /// Consecutive rows are sent as one synchronous DMA transfer
     /// (`SpiDmaBus` copies the chunk into the bounce buffer and
-    /// waits), so a full-width rect costs 8 transfers instead of
+    /// waits), so a full-width rect costs 17 transfers instead of
     /// 360. Full-width rows are contiguous in `fb` and stream
     /// straight from it; partial-width rows are gathered into
     /// `CHUNK_BUF` first.
@@ -354,15 +355,17 @@ impl St77916Display {
 
         let row_stride = LCD_WIDTH * 2;
         let row_bytes_len = w * 2;
-        // Rows per DMA chunk. The count is derived from the smaller
-        // of the gather capacity and esp-hal's per-transfer cap
-        // (`DMA_MAX_XFER_BYTES` < `CHUNK_BUF_BYTES`; see the const
-        // docs), so `chunk_bytes` below can never exceed either
-        // buffer. `w >= 1` here (non-empty rect) and post-clip
+        // Rows per DMA chunk. The count is derived from the smallest
+        // of the gather capacity, the DMA bounce capacity and
+        // esp-hal's per-transfer cap (see the const docs), so
+        // `chunk_bytes` below can never exceed either buffer or
+        // the cap. `w >= 1` here (non-empty rect) and post-clip
         // `w <= LCD_WIDTH`, so `row_bytes_len <= 720` and this is
-        // >= 45 in practice; `max(1, ..)` only guards the division.
-        let rows_per_chunk =
-            core::cmp::min(CHUNK_BUF_BYTES, DMA_MAX_XFER_BYTES) / row_bytes_len;
+        // >= 22 in practice; `max(1, ..)` only guards the division.
+        let rows_per_chunk = core::cmp::min(
+            core::cmp::min(CHUNK_BUF_BYTES, DMA_TX_BUF_BYTES),
+            DMA_MAX_XFER_BYTES,
+        ) / row_bytes_len;
         let rows_per_chunk = rows_per_chunk.max(1);
         let chunk_buf = chunk_buf();
         let mut row = 0usize;
@@ -436,8 +439,9 @@ pub const FB_LEN: usize = LCD_WIDTH * LCD_HEIGHT * 2;
 pub const FLUSH_MAX_RECTS: usize = 8;
 /// CPU1 stack size. The worker's live frames are shallow
 /// (`write_window` stages chunks in the PSRAM chunk buffer, not on
-/// the stack), so the esp-hal example's 8 KiB leaves ample headroom.
-pub(crate) const FLUSH_CORE_STACK_BYTES: usize = 8192;
+/// the stack; high-water is ~1 KiB), so the esp-hal example's
+/// 8 KiB can be halved to 4 KiB with ample headroom.
+pub(crate) const FLUSH_CORE_STACK_BYTES: usize = 4096;
 
 const FLUSH_DONE_NONE: u8 = 0;
 const FLUSH_DONE_OK: u8 = 1;
@@ -610,21 +614,47 @@ pub fn start_flush_core(
     FlushHandle(queue)
 }
 
-/// CPU1 flush-worker stack bytes ever touched (capacity minus the
-/// untouched watermark run from the stack bottom). Diagnostic
-/// read only; the worker owns the stack, scanned words are
-/// read_volatile so no reference to live frames is created.
+/// CPU1 flush-worker stack bytes ever touched (high-water:
+/// capacity minus everything above the top of the longest
+/// untouched watermark run). Diagnostic read only; the worker
+/// owns the stack, scanned words are read_volatile so no
+/// reference to live frames is created.
+///
+/// The scan cannot stop at the first non-pattern word from the
+/// bottom: esp-hal's stack-bottom guard / entry-closure area
+/// sits at the low end (the upward scan used to stop there, at
+/// offset ~60, and report ~8 KiB used for a ~1 KiB high-water).
+/// The untouched region is instead the *longest* contiguous run
+/// of `STACK_PATTERN` words anywhere in the stack — between
+/// that low guard area and the deepest live frame — so the
+/// used bytes are capacity minus `end_of_longest_run * 4` (the
+/// active frames lie above the run). Runs shorter than 16
+/// words are treated as coincidental pattern words in live
+/// data, not an untouched gap: then the full capacity is
+/// returned as a conservative fallback.
 pub(crate) fn flush_stack_used_bytes() -> u32 {
- let base = core::ptr::addr_of!(FLUSH_CORE_STACK) as *const u32;
- let mut words = 0u32;
- while words < (FLUSH_CORE_STACK_BYTES / 4) as u32 {
- let w = unsafe { core::ptr::read_volatile(base.add(words as usize)) };
- if w != crate::esp::board::STACK_PATTERN {
- break;
- }
- words += 1;
- }
- (FLUSH_CORE_STACK_BYTES as u32).saturating_sub(words * 4)
+    let base = core::ptr::addr_of!(FLUSH_CORE_STACK) as *const u32;
+    let pattern = crate::esp::board::STACK_PATTERN;
+    let total_words = (FLUSH_CORE_STACK_BYTES / 4) as u32;
+    let mut longest_len = 0u32;
+    let mut longest_end = 0u32;
+    let mut run_len = 0u32;
+    for i in 0..total_words {
+        let w = unsafe { core::ptr::read_volatile(base.add(i as usize)) };
+        if w == pattern {
+            run_len += 1;
+            if run_len > longest_len {
+                longest_len = run_len;
+                longest_end = i + 1;
+            }
+        } else {
+            run_len = 0;
+        }
+    }
+    if longest_len < 16 {
+        return FLUSH_CORE_STACK_BYTES as u32;
+    }
+    (FLUSH_CORE_STACK_BYTES as u32).saturating_sub(longest_end * 4)
 }
 
 /// CPU1 worker: spin-wait for jobs, flush them one by one. Never

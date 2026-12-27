@@ -46,7 +46,6 @@ use embassy_time::{Duration, Timer};
 use embedded_io_async::Write;
 use esp_hal::peripherals::WIFI;
 use esp_hal::rng::Rng;
-use static_cell::StaticCell;
 use esp_radio::wifi::{
     ap::AccessPointConfig, scan::ScanConfig, sta::StationConfig, AuthenticationMethodConfig,
     Config, ConnectionError, ControllerConfig, DisconnectReason, Interface, Password,
@@ -276,11 +275,21 @@ fn apply_config(
     }
 }
 
-macro_rules! mk_static {
-    ($t:ty, $value:expr) => {{
-        static CELL: StaticCell<$t> = StaticCell::new();
-        CELL.uninit().write($value)
-    }};
+/// One-shot PSRAM-backed `StackResources<3>` for one embassy-net
+/// stack (never freed; the net tasks run until reboot). Each call
+/// allocates independently (one for AP, one for STA).
+fn stack_resources_psram() -> &'static mut StackResources<3> {
+    let ptr = crate::esp::board::alloc_psram_slice::<core::mem::MaybeUninit<StackResources<3>>>(1)
+        .as_mut_ptr()
+        .cast::<StackResources<3>>();
+    // SAFETY: `ptr` is a freshly allocated, properly aligned
+    // one-element PSRAM allocation that is never freed or aliased
+    // (single CPU0 caller in `start`); it is initialized before
+    // the `&mut` reference to it is formed.
+    unsafe {
+        ptr.write(StackResources::<3>::new());
+        &mut *ptr
+    }
 }
 
 /// Bring the radio up (once): AP immediately on with the station
@@ -328,16 +337,18 @@ pub fn start(spawner: Spawner, wifi: WIFI<'static>) {
     });
     let sta_net = embassy_net::Config::dhcpv4(Default::default());
     // StackResources<3>: 2 live sockets per stack (DHCP + 1 TCP) + 1 margin.
+    // Socket state is CPU0-only and non-DMA, so it lives in PSRAM
+    // (`stack_resources_psram`) instead of internal BSS.
     let (ap_stack, ap_runner) = embassy_net::new(
         ap_interface,
         ap_net,
-        mk_static!(StackResources<3>, StackResources::<3>::new()),
+        stack_resources_psram(),
         seed,
     );
     let (sta_stack, sta_runner) = embassy_net::new(
         sta_interface,
         sta_net,
-        mk_static!(StackResources<3>, StackResources::<3>::new()),
+        stack_resources_psram(),
         seed,
     );
     set_state(WIFI_ST_AP_ON);
