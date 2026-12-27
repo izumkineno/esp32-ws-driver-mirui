@@ -307,10 +307,22 @@ pub fn start(spawner: Spawner, wifi: WIFI<'static>) {
     let initial = Config::AccessPointStation(StationConfig::default(), ap_config());
     let mut controller = match WifiController::new(
         wifi,
-        // Static RX buffers are an internal-only hard reservation
-        // (~1.6 KiB each); 6 is the AMPDU rx_ba_win floor.
+        // Stage 3a (P3): static RX buffers are an internal-only hard
+        // reservation (~1.6 KiB each, held until deinit). 4 static +
+        // rx_ba_win 4 keeps static >= ba_win (esp-radio's AMPDU RX
+        // recommendation) and ba_win < dynamic_rx (16) / 2*static (8),
+        // saving ~3.2 KiB steady heap for a smaller Block-Ack window
+        // (lower peak RX throughput / AP-compat margin).
+        // Stage 2 (P1): cap dynamic/queue peaks at 16 (defaults 32) to
+        // shrink the transfer-time heap peak; burst size 16 in .cargo
+        // config keeps the advertised RX window within the queue.
         ControllerConfig::default()
-            .with_static_rx_buf_num(6)
+            .with_static_rx_buf_num(4)
+            .with_rx_ba_win(4)
+            .with_dynamic_rx_buf_num(16)
+            .with_dynamic_tx_buf_num(16)
+            .with_rx_queue_size(16)
+            .with_tx_queue_size(16)
             .with_initial_config(initial),
     ) {
         Ok(c) => c,
@@ -1484,9 +1496,15 @@ fn debug_status_json() -> String {
         output.push_str(",\"ip\":\"\"");
     }
     let (flushed_seq, sd_log_ok) = crate::logic::debug_log::status();
+    let (heap_used_bytes, heap_free_bytes, heap_capacity_bytes) =
+        crate::esp::board::heap_counts(esp_alloc::MemoryCapability::Internal);
+    let stack0_used_bytes = crate::esp::board::stack_cpu0_used_bytes();
+    let stack0_capacity_bytes = crate::esp::board::stack_cpu0_capacity_bytes();
+    let stack1_used_bytes = crate::drivers::display::flush_stack_used_bytes();
+    let stack1_capacity_bytes = crate::drivers::display::FLUSH_CORE_STACK_BYTES as u32;
     let _ = write!(
         output,
-        ",\"page\":{},\"heap_kib\":{},\"psram_kib\":{},\"psram_total_kib\":{},\"cpu0\":{},\"cpu1\":{},\"sd_present\":{},\"sd_free_mib\":{},\"sd_total_mib\":{},\"batt_mv\":{},\"batt_pct\":{},\"uptime_s\":{},\"flash_used_kib\":{},\"flash_total_kib\":{},\"sd_fail\":{},\"disc_reason\":{},\"mp3_state\":{},\"mp3_pos_s\":{},\"mp3_total_s\":{},\"log_head_seq\":{},\"log_oldest_seq\":{},\"log_flushed_seq\":{},\"sd_log_ok\":{},\"ring_on\":{}}}",
+        ",\"page\":{},\"heap_kib\":{},\"psram_kib\":{},\"psram_total_kib\":{},\"cpu0\":{},\"cpu1\":{},\"sd_present\":{},\"sd_free_mib\":{},\"sd_total_mib\":{},\"batt_mv\":{},\"batt_pct\":{},\"uptime_s\":{},\"flash_used_kib\":{},\"flash_total_kib\":{},\"sd_fail\":{},\"disc_reason\":{},\"mp3_state\":{},\"mp3_pos_s\":{},\"mp3_total_s\":{},\"log_head_seq\":{},\"log_oldest_seq\":{},\"log_flushed_seq\":{},\"sd_log_ok\":{},\"ring_on\":{},\"heap_used_bytes\":{},\"heap_free_bytes\":{},\"heap_capacity_bytes\":{},\"stack0_used_bytes\":{},\"stack0_capacity_bytes\":{},\"stack1_used_bytes\":{},\"stack1_capacity_bytes\":{}}}",
         mirror(M::Page),
         mirror(M::HeapUsed),
         mirror(M::PsramUsed),
@@ -1511,6 +1529,13 @@ fn debug_status_json() -> String {
         flushed_seq,
         sd_log_ok as u8,
         crate::esp::dbglog::ring_on() as u8,
+        heap_used_bytes,
+        heap_free_bytes,
+        heap_capacity_bytes,
+        stack0_used_bytes,
+        stack0_capacity_bytes,
+        stack1_used_bytes,
+        stack1_capacity_bytes,
     );
     output
 }

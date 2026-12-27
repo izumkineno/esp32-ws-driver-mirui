@@ -334,6 +334,24 @@ fn reset_stats(p: &mut Mp3Player) {
     }
 }
 
+/// Release the internal-RAM decoder + PCM scratch (27,392 B)
+/// held across Finished/Error so idle heap returns to the
+/// pre-play baseline. The PSRAM input window is kept for reuse
+/// on reopen. The next Playing/toggle/fresh request
+/// re-allocates via `ensure_alloc` and re-inits via the
+/// finished/error reopen path in `tick`. `#[inline(never)]`
+/// keeps the Box drops out of tick's stack frame.
+#[inline(never)]
+fn release_heavy_buffers(p: &mut Mp3Player) {
+    let dec = p.decoder.take();
+    let pcm = p.pcm.take();
+    if dec.is_some() || pcm.is_some() {
+        drop(dec);
+        drop(pcm);
+        crate::dlog!("[MP3] released decoder+pcm");
+    }
+}
+
 /// Total duration from the first frame's Xing/Info header (exact
 /// frame count), when present. `win` starts at or before the
 /// first frame (ID3 junk before the sync is skipped by the scan).
@@ -666,12 +684,17 @@ pub async fn tick(browser: &mut SdBrowser, handle: &MonitorHandle) {
         }
         ST_PLAYING => {}
         ST_FINISHED | ST_ERROR => {
-            // Terminal states published by a previous tick: mirror
-            // and stop. Reopening happens only on the user's
-            // TOGGLE edge (expected back to Playing, handled
-            // below), never spontaneously -- that was a livelock
-            // (reopen -> decode -> Finished -> reopen ...).
+            // Terminal states published by a previous tick: mirror,
+            // release the heavy internal buffers, and stop.
+            // Reopening happens only on the user's TOGGLE edge
+            // (expected back to Playing, handled below), never
+            // spontaneously -- that was a livelock (reopen ->
+            // decode -> Finished -> reopen ...). The next
+            // Playing/toggle/fresh request re-allocates via
+            // `ensure_alloc` and restarts via the
+            // finished/error/cursor-none reopen path in step 3.
             p.state = handle.model.mp3_state();
+            release_heavy_buffers(p);
             audio_silence(p);
             sync(p, handle);
             return;

@@ -131,7 +131,7 @@ pub fn board_uptime_ns() -> u64 {
 /// One-shot PSRAM slice (same pattern as `drivers::wifi`'s private
 /// helper): never freed, zero-filled so any `T: Sized` is sound to
 /// hand out as `&'static mut [T]`. Keeps big buffers out of the
-/// tight 297,496 B internal heap.
+/// tight 307,736 B internal heap.
 pub(crate) fn alloc_psram_slice<T>(len: usize) -> &'static mut [T] {
     let layout = alloc::alloc::Layout::array::<T>(len).expect("layout");
     let ptr = unsafe {
@@ -208,26 +208,48 @@ impl Plugin for PhaseLogPlugin {
     }
 }
 
+/// Direct allocator counters for one capability class: sums of the
+/// per-region used/free/size fields esp-alloc maintains itself.
+/// Nothing here is derived from a fixed total.
+pub(crate) fn heap_counts(cap: esp_alloc::MemoryCapability) -> (u32, u32, u32) {
+    let stats = esp_alloc::HEAP.stats();
+    let (mut used, mut free, mut cap_bytes) = (0u32, 0u32, 0u32);
+    for region in stats.region_stats.iter().flatten() {
+        if region.capabilities.contains(cap) {
+            used += region.used as u32;
+            free += region.free as u32;
+            cap_bytes += region.size as u32;
+        }
+    }
+    (used, free, cap_bytes)
+}
+
 /// Single source of the internal heap arena addresses and byte
 /// lengths, in registration order: reclaimed (64 KiB) first, then the
-/// ordinary BSS arena (199,192 B = 128 KiB + 33,896 B freed by moving
+/// ordinary BSS arena (209,432 B = 128 KiB + 33,896 B freed by moving
 /// WiFi perf-only IRAM code (24,232 B) and `.data` rodata.cst/switch
-/// tables (9,664 B) to flash + 34,224 B from the P1/P3/P4/P2 levers:
-/// 16,384 B display TX bounce, 8,192 B CPU0 stack trim, 4,096 B CPU1
-/// stack, and 5,552 B for two WiFi StackResources), then the 32 KiB
-/// reclaimed D-cache arena (`.dcache_reclaimed_uninit`,
+/// tables (9,664 B) to flash + 44,464 B from the P1/P3/P4/P2 levers
+/// and Stage 4/5: 16,384 B display TX bounce, 8,192 B CPU0 stack trim,
+/// 4,096 B CPU1 stack, 5,552 B for two WiFi StackResources,
+/// 8,192 B from halving the display DMA TX bounce 16 KiB -> 8 KiB,
+/// and 2,048 B from halving the CPU1 flush stack 4 KiB -> 2 KiB),
+/// then the 32 KiB reclaimed D-cache arena (`.dcache_reclaimed_uninit`,
 /// ESP_HAL_CONFIG_DATA_CACHE_SIZE = 32KB). Growing BSS_HEAP by the
 /// original freed 33,896 B kept the CPU0 stack span at its baseline
 /// ~71,192 B (measured pre-resize stack would have grown to
 /// 105,096 B); the further 34,224 B growth (26,080 B of freed statics
 /// incl. alignment plus the deliberate 8,192 B stack trim) trims that
-/// reserve by 8,144 B to 63,048 B. Never create references to the
-/// arenas; callers receive raw pointers only.
+/// reserve by 8,144 B to 63,048 B; Stage 4's additional 8,192 B
+/// growth is funded 1:1 by the bounce shrink, leaving the CPU0
+/// stack span unchanged; Stage 5's additional 2,048 B growth is
+/// funded 1:1 by the CPU1 stack shrink, likewise leaving the CPU0
+/// stack span unchanged (~63,032 B measured). Never create
+/// references to the arenas; callers receive raw pointers only.
 pub(crate) fn internal_heaps() -> [(*mut u8, usize); 3] {
     #[ram(reclaimed)]
     static mut RECLAIMED_HEAP: core::mem::MaybeUninit<[u32; 64 * 1024 / 4]> =
         core::mem::MaybeUninit::uninit();
-    static mut BSS_HEAP: core::mem::MaybeUninit<[u32; (128 * 1024 + 33_896 + 16_384 + 8_192 + 4_096 + 5_552) / 4]> =
+    static mut BSS_HEAP: core::mem::MaybeUninit<[u32; (128 * 1024 + 33_896 + 16_384 + 8_192 + 4_096 + 5_552 + 8_192 + 2_048) / 4]> =
         core::mem::MaybeUninit::uninit();
     #[link_section = ".dcache_reclaimed_uninit"]
     static mut DCACHE_HEAP: core::mem::MaybeUninit<[u32; 32 * 1024 / 4]> =
@@ -373,7 +395,7 @@ pub fn init(peripherals: Peripherals) -> BoardPeripherals {
 
     // (1) Internal heaps FIRST (plan §4.6a deviation from esp_slint's
     // PSRAM-first order; see module docs). The main region is sized
-    // 199,192 B (297,496 B internal total: 64 KiB reclaimed + 199,192 B
+    // 209,432 B (307,736 B internal total: 64 KiB reclaimed + 209,432 B
     // BSS + 32 KiB reclaimed D-cache at 0x3FCF0000..0x3FCF8000) so the
     // lazy WiFi bring-up fits: esp-radio needs ~50-60 KiB beyond the
     // ~60 KiB UI baseline.
@@ -409,7 +431,10 @@ pub fn init(peripherals: Peripherals) -> BoardPeripherals {
     // growth by 33,896 B freed bytes (see `internal_heaps`) raises it
     // to 263,272 B, likewise preserving the stack span; the further
     // 34,224 B growth raises it to 297,496 B and reduces the CPU0
-    // stack span by 8,192 B to ~63,000 B.
+    // stack span by 8,192 B to ~63,000 B; Stage 4's bounce halving
+    // raises it a further 8,192 B to 305,688 B, stack span unchanged;
+    // Stage 5's CPU1 stack halving raises it a further 2,048 B to
+    // 307,736 B, stack span unchanged.
     // SAFETY: the arenas from `internal_heaps` are exclusively owned by
     // the heap and registered exactly once here, before any allocation.
     for (ptr, len) in internal_heaps() {

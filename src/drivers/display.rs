@@ -48,10 +48,10 @@ pub const LCD_HEIGHT: usize = 360;
 
 /// GDMA bounce capacities. TX holds one gather chunk (see
 /// `write_window`) so pixel data issues one DMA transfer per chunk
-/// of up to 22 full-width rows (360 px * 2 B = 720 B/row, 15840 B)
+/// of up to 11 full-width rows (360 px * 2 B = 720 B/row, 7920 B)
 /// instead of one per row; RX only serves the 4-byte ID probe
 /// during init. The descriptor set is auto-sized by `dma_tx_buffer!`
-/// for the 16 KiB bounce (at <= 4095 B per descriptor; burst
+/// for the 8 KiB bounce (at <= 4095 B per descriptor; burst
 /// alignment may shrink the per-descriptor chunk below 4095 B),
 /// so the chunk-row cap above remains the binding limit.
 ///
@@ -59,15 +59,16 @@ pub const LCD_HEIGHT: usize = 360;
 /// `SpiDma` rejects larger writes with
 /// `Error::MaxDmaTransferSizeExceeded` (`MAX_DMA_SIZE` = 32736,
 /// esp-hal-1.1.1 `src/spi/master/dma.rs:29,382-384`), which is
-/// *above* the 16 KiB capacities here. Chunk row counts are
-/// therefore derived from the smallest of `CHUNK_BUF_BYTES`,
-/// `DMA_TX_BUF_BYTES` and this cap, so a chunk can never exceed
-/// either the gather staging or the DMA bounce (and would stay
-/// under the cap if the capacities were ever raised past it).
-/// At full width this gives 22 rows.
+/// *above* the 8 KiB TX bounce / 16 KiB gather capacities here.
+/// Chunk row counts are therefore derived from the smallest of
+/// `CHUNK_BUF_BYTES`, `DMA_TX_BUF_BYTES` and this cap, so a chunk
+/// can never exceed either the gather staging or the DMA bounce
+/// (and would stay under the cap if the capacities were ever
+/// raised past it). At full width this gives 11 rows (33 chunks
+/// per full frame).
 const DMA_MAX_XFER_BYTES: usize = 32736;
 const CHUNK_BUF_BYTES: usize = 16 * 1024;
-const DMA_TX_BUF_BYTES: usize = CHUNK_BUF_BYTES;
+const DMA_TX_BUF_BYTES: usize = 8 * 1024;
 const DMA_RX_BUF_BYTES: usize = 64;
 
 /// `write_window` gather staging (CPU1-only after the flush-core
@@ -299,7 +300,7 @@ impl St77916Display {
     /// CS low mid-rect, which would corrupt the next command).
     /// Consecutive rows are sent as one synchronous DMA transfer
     /// (`SpiDmaBus` copies the chunk into the bounce buffer and
-    /// waits), so a full-width rect costs 17 transfers instead of
+    /// waits), so a full-width rect costs 33 transfers instead of
     /// 360. Full-width rows are contiguous in `fb` and stream
     /// straight from it; partial-width rows are gathered into
     /// `CHUNK_BUF` first.
@@ -361,7 +362,7 @@ impl St77916Display {
         // `chunk_bytes` below can never exceed either buffer or
         // the cap. `w >= 1` here (non-empty rect) and post-clip
         // `w <= LCD_WIDTH`, so `row_bytes_len <= 720` and this is
-        // >= 22 in practice; `max(1, ..)` only guards the division.
+        // >= 11 in practice; `max(1, ..)` only guards the division.
         let rows_per_chunk = core::cmp::min(
             core::cmp::min(CHUNK_BUF_BYTES, DMA_TX_BUF_BYTES),
             DMA_MAX_XFER_BYTES,
@@ -439,9 +440,12 @@ pub const FB_LEN: usize = LCD_WIDTH * LCD_HEIGHT * 2;
 pub const FLUSH_MAX_RECTS: usize = 8;
 /// CPU1 stack size. The worker's live frames are shallow
 /// (`write_window` stages chunks in the PSRAM chunk buffer, not on
-/// the stack; high-water is ~1 KiB), so the esp-hal example's
-/// 8 KiB can be halved to 4 KiB with ample headroom.
-pub(crate) const FLUSH_CORE_STACK_BYTES: usize = 4096;
+/// the stack; measured high-water is ~1 KiB — 1024 B used of the
+/// previous 4 KiB stack), so the esp-hal example's 8 KiB can be
+/// quartered to 2 KiB. Kept only while the 8-rect full-flush and
+/// error-path torture gate holds the watermark at <= ~1.5 KiB,
+/// leaving ~512 B+ headroom; any regression reverts to 4 KiB.
+pub(crate) const FLUSH_CORE_STACK_BYTES: usize = 2048;
 
 const FLUSH_DONE_NONE: u8 = 0;
 const FLUSH_DONE_OK: u8 = 1;

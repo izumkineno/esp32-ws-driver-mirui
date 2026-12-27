@@ -50,22 +50,6 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
 // This creates the application descriptor required by the esp-idf bootloader.
 esp_bootloader_esp_idf::esp_app_desc!();
 
-/// Direct allocator counters for one capability class: sums of the
-/// per-region used/free/size fields esp-alloc maintains itself.
-/// Nothing here is derived from a fixed total.
-fn heap_counts(cap: esp_alloc::MemoryCapability) -> (u32, u32, u32) {
-    let stats = esp_alloc::HEAP.stats();
-    let (mut used, mut free, mut cap_bytes) = (0u32, 0u32, 0u32);
-    for region in stats.region_stats.iter().flatten() {
-        if region.capabilities.contains(cap) {
-            used += region.used as u32;
-            free += region.free as u32;
-            cap_bytes += region.size as u32;
-        }
-    }
-    (used, free, cap_bytes)
-}
-
 /// Bytes to tenths of KiB, rounded to nearest (0.1 KiB steps keep
 /// the monitor from jumping in whole-KiB truncation steps).
 fn kib10(bytes: u32) -> u32 {
@@ -87,8 +71,8 @@ async fn main(spawner: Spawner) -> ! {
     crate::dlog!(
         "[INFO][{}] BOOT heap_total={} psram_total={} bytes",
         module_path!(),
-        heap_counts(esp_alloc::MemoryCapability::Internal).2,
-        heap_counts(esp_alloc::MemoryCapability::External).2
+        esp::board::heap_counts(esp_alloc::MemoryCapability::Internal).2,
+        esp::board::heap_counts(esp_alloc::MemoryCapability::External).2
     );
 
     // Data sources (peripherals extracted by board::init): battery
@@ -145,15 +129,20 @@ async fn main(spawner: Spawner) -> ! {
             }
         }
     };
+    {
+        let (used, free, cap) =
+            esp::board::heap_counts(esp_alloc::MemoryCapability::Internal);
+        crate::dlog!("[HEAP] after_app_build used={} free={} cap={}", used, free, cap);
+    }
     app.add_plugin(esp::board::BoardClockPlugin);
 
     let b_mv = battery.read_mv();
     let (b_pct, b_state) = gauge.update(b_mv);
     let sram_nonheap_bytes = esp::board::sram_nonheap_bytes();
     let (heap_used_bytes, heap_free_bytes, heap_cap_bytes) =
-        heap_counts(esp_alloc::MemoryCapability::Internal);
+        esp::board::heap_counts(esp_alloc::MemoryCapability::Internal);
     let (psram_used_bytes, _, psram_cap_bytes) =
-        heap_counts(esp_alloc::MemoryCapability::External);
+        esp::board::heap_counts(esp_alloc::MemoryCapability::External);
     let mut heap_used_bytes = heap_used_bytes;
     let mut heap_peak_used_bytes = heap_used_bytes;
     let heap_used_kib = heap_used_bytes / 1024;
@@ -203,6 +192,7 @@ async fn main(spawner: Spawner) -> ! {
     let mut last_wifi_token: u32 = 0;
     let mut last_log_us = boot_us;
     let mut last_tick_us = boot_us;
+    let mut shrink_done = false;
     let mut perf_frames: u32 = 0;
     let mut perf_window_start_us: u64 = boot_us;
     let mut perf_prev_page: u8 = crate::logic::model::PAGE_LIST;
@@ -250,6 +240,13 @@ async fn main(spawner: Spawner) -> ! {
         window_busy_us += step_us;
         match result {
             Ok(StepOutcome::Presented) => {
+                if !shrink_done {
+                    shrink_done = true;
+                    app.shrink_storages();
+                    let (used, free, cap) =
+                        esp::board::heap_counts(esp_alloc::MemoryCapability::Internal);
+                    crate::dlog!("[HEAP] after_shrink used={} free={} cap={}", used, free, cap);
+                }
                 if handle.page() == crate::logic::model::PAGE_PERF {
                     // Perf test: forced refresh — count the frame
                     // and yield 1 ms (starvation guard so the
@@ -353,7 +350,29 @@ async fn main(spawner: Spawner) -> ! {
             if !wifi_started {
                 wifi_started = true;
                 if let Some(w) = wifi_periph.take() {
+                    {
+                        let (used, free, cap) = esp::board::heap_counts(
+                            esp_alloc::MemoryCapability::Internal,
+                        );
+                        crate::dlog!(
+                            "[HEAP] before_wifi_start used={} free={} cap={}",
+                            used,
+                            free,
+                            cap
+                        );
+                    }
                     drivers::wifi::start(spawner, w);
+                    {
+                        let (used, free, cap) = esp::board::heap_counts(
+                            esp_alloc::MemoryCapability::Internal,
+                        );
+                        crate::dlog!(
+                            "[HEAP] after_wifi_start used={} free={} cap={}",
+                            used,
+                            free,
+                            cap
+                        );
+                    }
                 }
             }
             drivers::wifi::set_ap(true);
@@ -383,7 +402,7 @@ async fn main(spawner: Spawner) -> ! {
         // peaks (WiFi bring-up, MP3 decode) last many iterations and
         // are captured; an allocation that exists only inside one
         // iteration can still be missed.
-        heap_used_bytes = heap_counts(esp_alloc::MemoryCapability::Internal).0;
+        heap_used_bytes = esp::board::heap_counts(esp_alloc::MemoryCapability::Internal).0;
         if heap_used_bytes > heap_peak_used_bytes {
             heap_peak_used_bytes = heap_used_bytes;
         }
@@ -440,9 +459,9 @@ async fn main(spawner: Spawner) -> ! {
             let mv = battery.read_mv();
             let (pct, state) = gauge.update(mv);
             let (heap_used_now, heap_free_now, heap_cap_now) =
-                heap_counts(esp_alloc::MemoryCapability::Internal);
+                esp::board::heap_counts(esp_alloc::MemoryCapability::Internal);
             let (psram_used_now, _, psram_cap_now) =
-                heap_counts(esp_alloc::MemoryCapability::External);
+                esp::board::heap_counts(esp_alloc::MemoryCapability::External);
             if handle.page() == crate::logic::model::PAGE_MONITOR {
                 stack0_used_bytes =
                     stack0_used_bytes.max(esp::board::stack_cpu0_used_bytes());
